@@ -374,9 +374,10 @@ impl Running {
 
 /// The names of the corporate networks that are on, for the notification.
 fn corp_names(app: &AppHandle) -> String {
+    let live = super::live_corps(app);
     let state = app.state::<App>();
     let store = state.store.lock().unwrap();
-    store.data.corps.iter().filter(|corp| corp.enabled).map(|corp| corp.name.as_str()).collect::<Vec<_>>().join(", ")
+    store.data.corps.iter().filter(|corp| live.contains(&corp.id)).map(|corp| corp.name.as_str()).collect::<Vec<_>>().join(", ")
 }
 
 /// The engines of the VPN mode accept the app's own uid (Xray runs inside the

@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { RouterLink } from "vue-router";
 
-import { api, type Mode } from "../lib/api";
+import type { Mode } from "../lib/api";
 import { formatDuration, formatSpeed } from "../lib/format";
 import { dedupeParts, parseServerName, protocolName } from "../lib/serverName";
 import { useAppStore } from "../stores/app";
@@ -13,7 +13,7 @@ import ServerAvatar from "./ServerAvatar.vue";
 import ServerTitle from "./ServerTitle.vue";
 import ServiceCheckModal from "./ServiceCheckModal.vue";
 import SpeedTestModal from "./SpeedTestModal.vue";
-import ToggleSwitch from "./ToggleSwitch.vue";
+import CorpPowerButton from "./CorpPowerButton.vue";
 import TrafficChart from "./TrafficChart.vue";
 
 /**
@@ -84,26 +84,19 @@ const arcOffset = computed(() => {
 
 /** The mode; under the switch on a phone, with the check too in the wide pane. */
 const mode = computed(() => store.tunSupported && store.settings !== null);
-/** The corporate networks under the switch, each with its own: on with the
- * VPN, or up alone without it. Their tunnels' state while running. */
+/** The corporate networks under the switch, each with its own power
+ * button: connected now (with the VPN or alone), its tunnel's state. */
 const corps = computed(() => {
   if (!store.snapshot?.corpAvailable) return [];
-  const running = connected.value ? (store.connection?.corps ?? {}) : {};
+  const running = store.status === "disconnected" ? {} : (store.connection?.corps ?? {});
   return (store.snapshot?.corps ?? []).map((network) => ({
     id: network.id,
     name: network.name,
-    enabled: network.enabled,
+    withVpn: network.enabled,
     status: running[network.id] ?? null,
-    where: network.kind === "checkPoint" ? "Check Point" : "OpenVPN",
+    kind: network.kind === "checkPoint" ? "Check Point" : "OpenVPN",
   }));
 });
-const switching = ref<string | null>(null);
-async function switchCorp(id: string, on: boolean) {
-  switching.value = id;
-  await store.run(() => api.corpSwitch(id, on));
-  switching.value = null;
-}
-const CORP_DOT = { connecting: "bg-muted animate-pulse", up: "bg-accent", down: "bg-danger" } as const;
 
 const MODES: { value: Mode; label: string }[] = [
   { value: "proxy", label: "home.modeProxyShort" },
@@ -193,26 +186,16 @@ const MODES: { value: Mode; label: string }[] = [
         <!-- The corporate networks, each with its own switch. -->
         <div v-if="corps.length" class="section lines">
           <div v-for="corp in corps" :key="corp.id" class="sline">
-            <span
-              class="size-2 shrink-0 rounded-full"
-              :class="corp.status ? CORP_DOT[corp.status.state] : 'bg-line'"
-              aria-hidden="true"
-            />
             <RouterLink to="/routing" class="sline-body link-plain">
               <div class="sline-title">{{ corp.name }}</div>
               <div class="sline-text">
                 <template v-if="corp.status">
                   {{ t(`corp.state.${corp.status.state}`) }}<template v-if="corp.status.address"> · {{ corp.status.address }}</template>
                 </template>
-                <template v-else>{{ corp.where }}</template>
+                <template v-else>{{ corp.kind }}<template v-if="corp.withVpn"> · {{ t("corp.withVpnShort") }}</template></template>
               </div>
             </RouterLink>
-            <ToggleSwitch
-              :model-value="corp.enabled"
-              :label="corp.name"
-              :disabled="busy || switching !== null"
-              @update:model-value="(on: boolean) => switchCorp(corp.id, on)"
-            />
+            <CorpPowerButton :id="corp.id" :name="corp.name" :status="corp.status" />
           </div>
         </div>
 

@@ -170,13 +170,15 @@ pub(crate) async fn prepare_corps(app: &AppHandle, server: Option<&Server>, sett
         return Ok(Vec::new());
     }
     let state = app.state::<App>();
+    // The networks this run is for, which `start` set out before the run.
+    let wanted: Vec<String> = state.connection.lock().unwrap().corps.keys().cloned().collect();
     let corps: Vec<(CorpNetwork, Option<Option<Server>>)> = {
         let store = state.store.lock().unwrap();
         store
             .data
             .corps
             .iter()
-            .filter(|corp| corp.enabled)
+            .filter(|corp| wanted.contains(&corp.id))
             .map(|corp| {
                 let front = match &corp.via {
                     Via::Server(id) if server.is_none_or(|server| *id != server.id) => {
@@ -254,19 +256,50 @@ fn set_connection(app: &AppHandle, update: impl FnOnce(&mut ConnectionInfo)) {
     emit_state(app);
 }
 
-/// Connects to the selected server with the corporate networks that are on,
-/// replacing any running connection.
+/// The corporate networks of the live connection (none when disconnected).
+pub fn live_corps(app: &AppHandle) -> Vec<String> {
+    let state = app.state::<App>();
+    let connection = state.connection.lock().unwrap();
+    if connection.status == Status::Disconnected {
+        return Vec::new();
+    }
+    connection.corps.keys().cloned().collect()
+}
+
+/// The main switch: the selected server with the corporate networks set to
+/// come with the VPN and those up already, replacing any running connection.
 pub async fn connect(app: &AppHandle) -> CmdResult<()> {
-    start(app, true).await
+    let mut corps = live_corps(app);
+    {
+        let state = app.state::<App>();
+        let store = state.store.lock().unwrap();
+        for corp in store.data.corps.iter().filter(|corp| corp.enabled) {
+            if !corps.contains(&corp.id) {
+                corps.push(corp.id.clone());
+            }
+        }
+    }
+    start(app, true, corps).await
 }
 
-/// Connects the corporate networks that are on, without the VPN: everything
-/// else goes straight out. Replaces any running connection.
-pub async fn connect_corps(app: &AppHandle) -> CmdResult<()> {
-    start(app, false).await
+/// Connects corporate networks `corps` without the VPN: everything else
+/// goes straight out. Replaces any running connection.
+pub async fn connect_corps(app: &AppHandle, corps: Vec<String>) -> CmdResult<()> {
+    start(app, false, corps).await
 }
 
-async fn start(app: &AppHandle, with_server: bool) -> CmdResult<()> {
+/// The same connection with corporate networks `corps` in place of its own:
+/// with the VPN if it has it; without, it ends when none is left.
+pub async fn connect_with_corps(app: &AppHandle, corps: Vec<String>) -> CmdResult<()> {
+    let with_server = app.state::<App>().connection.lock().unwrap().server_id.is_some();
+    if !with_server && corps.is_empty() {
+        disconnect(app).await;
+        return Ok(());
+    }
+    start(app, with_server, corps).await
+}
+
+async fn start(app: &AppHandle, with_server: bool, corps: Vec<String>) -> CmdResult<()> {
     let state = app.state::<App>();
     let mut running = state.running.lock().await;
     crate::monitor::stop(app);
@@ -278,7 +311,8 @@ async fn start(app: &AppHandle, with_server: bool) -> CmdResult<()> {
 
     let (server, settings, corps) = {
         let store = state.store.lock().unwrap();
-        let corps: Vec<String> = store.data.corps.iter().filter(|corp| corp.enabled).map(|corp| corp.id.clone()).collect();
+        // Networks deleted meanwhile are left out.
+        let corps: Vec<String> = corps.into_iter().filter(|id| store.data.corps.iter().any(|corp| &corp.id == id)).collect();
         (store.selected_server().cloned(), store.data.settings.clone(), corps)
     };
     let server = if with_server {
@@ -291,7 +325,7 @@ async fn start(app: &AppHandle, with_server: bool) -> CmdResult<()> {
         };
         Some(server)
     } else if corps.is_empty() || !crate::corp::available(app) {
-        let err = CmdError::new("noCorp", "no corporate network is on");
+        let err = CmdError::new("noCorp", "no corporate network to connect");
         set_connection(app, |info| {
             *info = ConnectionInfo { error: Some(err.clone()), ..Default::default() }
         });
@@ -352,31 +386,17 @@ pub async fn disconnect(app: &AppHandle) {
 }
 
 /// Applies changed settings or a newly selected server to a live connection.
-/// The same kind of connection again: with the VPN server, or the corporate
-/// networks alone (which ends once none of them is on).
+/// The same connection again, with the same corporate networks: settings or
+/// a network changed.
 pub async fn reconnect_if_connected(app: &AppHandle) -> CmdResult<()> {
-    let state = app.state::<App>();
-    let (connected, with_server) = {
-        let connection = state.connection.lock().unwrap();
-        (connection.status == Status::Connected, connection.server_id.is_some())
-    };
+    let connected = app.state::<App>().connection.lock().unwrap().status == Status::Connected;
     if !connected {
         return Ok(());
     }
-    if with_server {
-        return connect(app).await;
-    }
-    let any_corp = state.store.lock().unwrap().data.corps.iter().any(|corp| corp.enabled);
-    if any_corp {
-        connect_corps(app).await
-    } else {
-        disconnect(app).await;
-        Ok(())
-    }
+    connect_with_corps(app, live_corps(app)).await
 }
 
-/// Connects again when run `generation` is still the live one, once a
-/// connect in progress (maybe that very run's) is through.
+/// Connects again when run `generation` is still the live one.
 pub(crate) async fn reconnect_run(app: &AppHandle, generation: u64) {
     let state = app.state::<App>();
     {

@@ -201,6 +201,8 @@ export interface CorpNetwork {
 export interface CorpUpdate {
   id: string;
   enabled: boolean;
+  /** A new name; kept when blank. */
+  name?: string;
   username: string;
   /** null keeps the saved one. */
   password: string | null;
@@ -377,6 +379,8 @@ export const api = {
   /** Turns a corporate network on or off now; with nothing running it comes
    * up alone, without the VPN. */
   corpSwitch: (id: string, on: boolean) => invoke<void>("corp_switch", { id, on }),
+  /** Whether the main switch brings the network up with the VPN. */
+  corpWithVpn: (id: string, on: boolean) => invoke<void>("corp_with_vpn", { id, on }),
   /** The current one-time code, to compare with the authenticator. */
   corpOtpCode: (id: string) => invoke<{ code: string; remaining: number } | null>("corp_otp_code", { id }),
   connect: () => invoke<void>("connect"),

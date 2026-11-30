@@ -131,6 +131,7 @@ pub fn run() {
             corp::corp_save,
             corp::corp_delete,
             corp::corp_switch,
+            corp::corp_with_vpn,
             corp::corp_otp_code,
             commands::connect,
             commands::disconnect,

@@ -183,18 +183,18 @@ fn tools() -> Value {
     json!([
         {
             "name": "status",
-            "description": "The VPN connection and every corporate network: whether it is on, its tunnel's state (connecting, up, down) and address, and why it is down.",
+            "description": "The VPN connection and every corporate network: whether it is connected now and its tunnel's state (connecting, up, down), address and error; and whether the main switch brings it up with the VPN (withVpn).",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": { "readOnlyHint": true },
         },
         {
             "name": "corp_connect",
-            "description": "Turns a corporate network on, as its switch in UniRay does: with the VPN connected it joins it, otherwise it comes up alone (the rest of the traffic goes straight out). Waits up to a minute for the tunnel and says how it went.",
+            "description": "Connects a corporate network now, as its button under UniRay's main switch does: with the VPN connected it joins it, otherwise it comes up alone (the rest of the traffic goes straight out). Waits up to a minute for the tunnel and says how it went.",
             "inputSchema": network,
         },
         {
             "name": "corp_disconnect",
-            "description": "Turns a corporate network off. With the VPN off and no other corporate network on, the connection ends.",
+            "description": "Disconnects a corporate network. With the VPN off and no other corporate network connected, the connection ends.",
             "inputSchema": network,
             "annotations": { "destructiveHint": false, "idempotentHint": true },
         },
@@ -282,7 +282,8 @@ fn status(app: &AppHandle) -> Value {
                 "id": corp.id,
                 "name": corp.name,
                 "kind": match corp.kind { uniray_core::corp::CorpKind::OpenVpn => "OpenVPN", uniray_core::corp::CorpKind::CheckPoint => "Check Point" },
-                "on": corp.enabled,
+                "connected": tunnel.is_some(),
+                "withVpn": corp.enabled,
                 "tunnel": tunnel.map(|tunnel| json!({ "state": tunnel.state, "address": tunnel.address, "error": tunnel.error })),
             })
         })

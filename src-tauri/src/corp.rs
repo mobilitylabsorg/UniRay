@@ -164,7 +164,10 @@ pub async fn corp_import(app: AppHandle, files: Vec<(String, String)>, id: Optio
         })
         .map_err(CmdError::io)??;
     emit_state(&app);
-    core::reconnect_if_connected(&app).await
+    match &id {
+        Some(id) if is_live(&app, id) => core::reconnect_if_connected(&app).await,
+        _ => Ok(()),
+    }
 }
 
 /// A Check Point gateway as the user gives it. `cert` is the certificate's
@@ -247,7 +250,7 @@ pub async fn corp_checkpoint(app: AppHandle, setup: CheckPointSetup) -> CmdResul
         })
         .map_err(CmdError::io)??;
     emit_state(&app);
-    if changed {
+    if changed && setup.id.as_deref().is_some_and(|id| is_live(&app, id)) {
         core::reconnect_if_connected(&app).await?;
     }
     Ok(())
@@ -259,6 +262,9 @@ pub async fn corp_checkpoint(app: AppHandle, setup: CheckPointSetup) -> CmdResul
 pub struct CorpUpdate {
     pub id: String,
     pub enabled: bool,
+    /// A new name; kept when `None` or blank.
+    #[serde(default)]
+    pub name: Option<String>,
     pub username: String,
     pub password: Option<String>,
     pub use_pushed: bool,
@@ -342,6 +348,9 @@ pub async fn corp_save(app: AppHandle, update: CorpUpdate) -> CmdResult<()> {
             let corp = find(&mut store.data.corps, &update.id)?;
             let before = corp.clone();
             corp.enabled = update.enabled;
+            if let Some(name) = update.name.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
+                corp.name = name.to_owned();
+            }
             corp.username = update.username.trim().to_owned();
             if let Some(password) = update.password {
                 corp.password = password;
@@ -374,42 +383,66 @@ pub async fn corp_save(app: AppHandle, update: CorpUpdate) -> CmdResult<()> {
                     corp.cert_password = password;
                 }
             }
-            Ok::<bool, CmdError>(*corp != before)
+            // Coming with the VPN or not changes nothing in a live tunnel.
+            Ok::<bool, CmdError>(CorpNetwork { enabled: before.enabled, ..corp.clone() } != before)
         })
         .map_err(CmdError::io)??;
     emit_state(&app);
-    if changed {
+    if changed && is_live(&app, &update.id) {
         core::reconnect_if_connected(&app).await?;
     }
     Ok(())
 }
 
-/// Turns network `id` on or off now. With nothing running, turning one on
-/// connects the corporate networks alone, without the VPN; the last one off
-/// ends such a connection. A connection with the VPN takes it in or leaves it
-/// out.
+/// Connects or disconnects network `id` now, as its button under the main
+/// switch does: it joins or leaves the live connection, with the VPN or
+/// without it (then the rest goes straight out, and the last one off ends
+/// the connection). Whether it comes with the VPN (`enabled`) stays as set.
 #[tauri::command]
 pub async fn corp_switch(app: AppHandle, id: String, on: bool) -> CmdResult<()> {
     switch(&app, &id, on).await
 }
 
 pub async fn switch(app: &AppHandle, id: &str, on: bool) -> CmdResult<()> {
-    let changed = app
-        .state::<App>()
-        .update(|store| -> CmdResult<bool> {
-            let corp = find(&mut store.data.corps, id)?;
-            let changed = corp.enabled != on;
-            corp.enabled = on;
-            Ok(changed)
+    let known = app.state::<App>().store.lock().unwrap().data.corps.iter().any(|corp| corp.id == id);
+    if !known {
+        return Err(CmdError::new("notFound", "no such corporate network"));
+    }
+    let status = app.state::<App>().connection.lock().unwrap().status;
+    let mut live = core::live_corps(app);
+    if live.iter().any(|known| known == id) == on {
+        return Ok(());
+    }
+    match status {
+        core::Status::Disconnected => core::connect_corps(app, vec![id.to_owned()]).await,
+        core::Status::Connected => {
+            if on {
+                live.push(id.to_owned());
+            } else {
+                live.retain(|known| known != id);
+            }
+            core::connect_with_corps(app, live).await
+        }
+        _ => Err(CmdError::new("busy", "the connection is changing; try again in a moment")),
+    }
+}
+
+/// Whether the main switch brings network `id` up with the VPN.
+#[tauri::command]
+pub fn corp_with_vpn(app: AppHandle, id: String, on: bool) -> CmdResult<()> {
+    app.state::<App>()
+        .update(|store| -> CmdResult<()> {
+            find(&mut store.data.corps, &id)?.enabled = on;
+            Ok(())
         })
         .map_err(CmdError::io)??;
-    emit_state(app);
-    let status = app.state::<App>().connection.lock().unwrap().status;
-    match status {
-        core::Status::Connected if changed => core::reconnect_if_connected(app).await,
-        core::Status::Disconnected if on => core::connect_corps(app).await,
-        _ => Ok(()),
-    }
+    emit_state(&app);
+    Ok(())
+}
+
+/// Network `id` is in the live connection: a change to it takes a reconnect.
+fn is_live(app: &AppHandle, id: &str) -> bool {
+    core::live_corps(app).iter().any(|live| live == id)
 }
 
 #[tauri::command]
@@ -422,7 +455,7 @@ pub async fn corp_delete(app: AppHandle, id: String) -> CmdResult<()> {
         })
         .map_err(CmdError::io)?;
     emit_state(&app);
-    if had.is_some_and(|corp| corp.enabled) {
+    if had.is_some_and(|corp| is_live(&app, &corp.id)) {
         core::reconnect_if_connected(&app).await?;
     }
     Ok(())

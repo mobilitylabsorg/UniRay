@@ -6,6 +6,7 @@ import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 
 import AppIcon from "./AppIcon.vue";
+import CorpPowerButton from "./CorpPowerButton.vue";
 import ToggleSwitch from "./ToggleSwitch.vue";
 import { api, type CorpNetwork, type CorpVia, type OtpMode } from "../lib/api";
 import { useAppStore } from "../stores/app";
@@ -21,7 +22,7 @@ const fileTypes = computed(() =>
 const props = defineProps<{ corp: CorpNetwork }>();
 const corp = computed<CorpNetwork | null>(() => props.corp);
 const isCheckPoint = computed(() => corp.value?.kind === "checkPoint");
-const status = computed(() => store.connection?.corps[props.corp.id] ?? null);
+const status = computed(() => (store.status === "disconnected" ? null : (store.connection?.corps[props.corp.id] ?? null)));
 /** Servers that can stand in front of the corporate one: those Xray runs. */
 const fronts = computed(() => store.servers.filter((server) => !["wireguard", "amneziawg", "naive"].includes(server.protocol)));
 
@@ -71,6 +72,9 @@ function viaOf(key: string): CorpVia {
   return key === "main" ? { kind: "main" } : { kind: "direct" };
 }
 
+// The network's name in the lists.
+const name = ref("");
+
 // OpenVPN's one-time code: its use, a new key (empty keeps the saved one).
 const otpMode = ref<OtpMode>("off");
 const otpSecret = ref("");
@@ -78,6 +82,7 @@ const OTP_MODES: OtpMode[] = ["off", "code", "append", "challenge"];
 
 function fill(next: CorpNetwork | null) {
   if (!next) return;
+  name.value = next.name;
   username.value = next.username;
   password.value = "";
   // A profile with a static-challenge wants the code as its answer.
@@ -104,6 +109,7 @@ const dirty = computed(() => {
   const saved = corp.value;
   if (!saved) return false;
   return (
+    (name.value.trim() !== "" && name.value.trim() !== saved.name) ||
     username.value !== saved.username ||
     password.value !== "" ||
     usePushed.value !== saved.usePushed ||
@@ -135,6 +141,7 @@ async function save(enabled = corp.value?.enabled ?? true) {
     api.corpSave({
       id: props.corp.id,
       enabled,
+      name: name.value.trim(),
       username: username.value,
       password: password.value === "" ? null : password.value,
       usePushed: usePushed.value,
@@ -150,9 +157,9 @@ async function save(enabled = corp.value?.enabled ?? true) {
   saving.value = false;
 }
 
-/** On or off now, as the switch under the main one (see corp_switch). */
-async function switchOn(on: boolean) {
-  await store.run(() => api.corpSwitch(props.corp.id, on));
+/** Whether the main switch brings it up with the VPN. */
+async function setWithVpn(on: boolean) {
+  await store.run(() => api.corpWithVpn(props.corp.id, on));
 }
 
 async function remove() {
@@ -250,7 +257,7 @@ onBeforeUnmount(() => clearInterval(otpTimer));
 
   <div v-if="corp" class="card group-card overflow-hidden">
     <div class="row pr-2">
-      <ToggleSwitch :model-value="corp.enabled" :label="corp.name" @update:model-value="switchOn" />
+      <CorpPowerButton :id="corp.id" :name="corp.name" :status="status" />
       <div class="min-w-0 flex-1">
         <div class="truncate font-medium">{{ corp.name }}</div>
         <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted">
@@ -278,6 +285,20 @@ onBeforeUnmount(() => clearInterval(otpTimer));
     </button>
 
     <template v-if="expanded">
+      <div class="grid gap-3 px-4 py-3">
+        <label>
+          <span class="mb-1.5 block text-sm font-medium">{{ t("corp.name") }}</span>
+          <input v-model="name" class="field" :placeholder="corp.name" />
+        </label>
+        <div class="flex items-center gap-3">
+          <div class="min-w-0 flex-1">
+            <div class="text-sm font-medium">{{ t("corp.withVpn") }}</div>
+            <div class="row-hint">{{ t("corp.withVpnHint") }}</div>
+          </div>
+          <ToggleSwitch :model-value="corp.enabled" :label="t('corp.withVpn')" @update:model-value="setWithVpn" />
+        </div>
+      </div>
+
       <div v-if="isCheckPoint" class="grid gap-2 px-4 py-3">
         <label>
           <span class="mb-1.5 block text-sm font-medium">{{ t("corp.gateway") }}</span>

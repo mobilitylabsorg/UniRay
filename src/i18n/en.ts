@@ -178,6 +178,11 @@ const en: typeof ru = {
     otpSecretSaved: "Key saved — type to change",
     otpSecretHint: "The code is made from the key at each connection, nothing to type. The key comes from your administrator with the QR code for an authenticator app",
     otpCode: "The code now is {code}, {seconds} s left — compare with your authenticator",
+    withVpn: "Connect with the VPN",
+    withVpnHint: "The main switch brings this network up with the VPN. Without the VPN, its own button does",
+    withVpnShort: "with the VPN",
+    connectNamed: "Connect “{name}”",
+    disconnectNamed: "Disconnect “{name}”",
     directOnly: "Check Point connects directly, past the VPN",
   },
   logs: {
