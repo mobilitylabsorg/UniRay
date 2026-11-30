@@ -8,6 +8,8 @@ repository.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# The TUN inbound of Xray's config: the interface to point the system's DNS at.
+serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }

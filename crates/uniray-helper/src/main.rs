@@ -201,6 +201,11 @@ mod unix {
         for engine in &mut engines {
             super::register_peer(engine, &child);
         }
+        #[cfg(target_os = "linux")]
+        {
+            let config = PathBuf::from(config);
+            thread::spawn(move || system_dns::point_at_tunnel(&config));
+        }
 
         let code = loop {
             match child.try_wait() {
@@ -227,6 +232,63 @@ mod unix {
             let _ = std::fs::remove_file(&detached.stop_file);
         }
         code
+    }
+
+    /// Linux: the system's DNS into the tunnel. Xray's TUN routes cover every
+    /// address but the local network's, whose more specific route wins, so a
+    /// resolver there (the router, as systemd-resolved is told by DHCP) is asked
+    /// past the tunnel: lookups leak, and names only a corporate network's DNS
+    /// knows are not found. Xray sets the interface's DNS on Windows only; here
+    /// systemd-resolved gets it - an address routed into the tunnel, where the
+    /// DNS hijack answers - as the default route for every name. It forgets it
+    /// with the interface.
+    #[cfg(target_os = "linux")]
+    mod system_dns {
+        use std::path::Path;
+        use std::process::{Command, Stdio};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        pub fn point_at_tunnel(config: &Path) {
+            let Some((name, server)) = tun_dns(config) else { return };
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let link = Path::new("/sys/class/net").join(&name);
+            while !link.exists() {
+                if Instant::now() > deadline {
+                    eprintln!("uniray-helper: {name} did not appear; the system's DNS is left as it is");
+                    return;
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+            let steps: [&[&str]; 3] = [&["dns", &name, &server], &["domain", &name, "~."], &["default-route", &name, "yes"]];
+            for step in steps {
+                match Command::new("resolvectl").args(step).stdin(Stdio::null()).output() {
+                    Ok(output) if output.status.success() => {}
+                    Ok(output) => {
+                        eprintln!(
+                            "uniray-helper: resolvectl {}: {}",
+                            step.join(" "),
+                            String::from_utf8_lossy(&output.stderr).trim()
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        eprintln!("uniray-helper: no systemd-resolved to send the system's DNS into the tunnel ({err})");
+                        return;
+                    }
+                }
+            }
+            eprintln!("uniray-helper: the system's DNS goes into {name}");
+        }
+
+        /// The TUN inbound's interface and its DNS address in Xray's config.
+        fn tun_dns(config: &Path) -> Option<(String, String)> {
+            let config: serde_json::Value = serde_json::from_slice(&std::fs::read(config).ok()?).ok()?;
+            let tun = config["inbounds"].as_array()?.iter().find(|inbound| inbound["protocol"] == "tun")?;
+            let name = tun["settings"]["name"].as_str()?.to_owned();
+            let server = tun["settings"]["dns"].as_array()?.first()?.as_str()?.to_owned();
+            Some((name, server))
+        }
     }
 
     /// Sends our output, and so Xray's and the engine's, to `path`.
