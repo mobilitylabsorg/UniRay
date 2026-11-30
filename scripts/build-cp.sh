@@ -101,10 +101,14 @@ build() {
   install -m 755 "$target_dir/$rust_target/release/snx-rs$exe" "$out"
 }
 
+# Static and not position-independent, as uniray-ovpn: the AppImage's
+# linuxdeploy sets an RPATH on every executable it bundles, and patchelf
+# breaks a static-pie one, whose startup relocates itself (it crashed in
+# memcpy at once); a plain static binary has no dynamic section to touch.
 linux() { # docker platform, rust target
   build "uniray-cp-alpine-${1//\//-}" 'FROM rust:1-alpine3.22
 RUN apk add --no-cache musl-dev perl make linux-headers' "$1" "$2" \
-    -e RUSTFLAGS="-C target-feature=+crt-static -C strip=symbols"
+    -e RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=static -C strip=symbols"
 }
 
 windows() {
