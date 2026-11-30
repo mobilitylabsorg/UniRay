@@ -127,6 +127,7 @@ pub fn run() {
             corp::corp_save,
             corp::corp_delete,
             corp::corp_switch,
+            corp::corp_otp_code,
             commands::connect,
             commands::disconnect,
             commands::test_delays,

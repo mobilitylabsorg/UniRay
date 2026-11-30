@@ -1,0 +1,100 @@
+package main
+
+import (
+	"crypto/hmac"
+	"crypto/sha1"
+	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/base32"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// totp is a time-based one-time password generator (RFC 6238), from a
+// base32 key or an otpauth:// URI as authenticator apps export them.
+type totp struct {
+	key    []byte
+	digits int
+	period int64
+	hash   func() hash.Hash
+
+	mu       sync.Mutex
+	lastStep int64
+}
+
+func parseTOTP(secret string) (*totp, error) {
+	t := &totp{digits: 6, period: 30, hash: sha1.New}
+	key := secret
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(secret)), "otpauth://") {
+		uri, err := url.Parse(strings.TrimSpace(secret))
+		if err != nil {
+			return nil, fmt.Errorf("the OTP link: %w", err)
+		}
+		query := uri.Query()
+		key = query.Get("secret")
+		if digits := query.Get("digits"); digits != "" {
+			if t.digits, err = strconv.Atoi(digits); err != nil || t.digits < 6 || t.digits > 10 {
+				return nil, errors.New("the OTP link has bad digits")
+			}
+		}
+		if period := query.Get("period"); period != "" {
+			if t.period, err = strconv.ParseInt(period, 10, 64); err != nil || t.period < 1 {
+				return nil, errors.New("the OTP link has a bad period")
+			}
+		}
+		switch strings.ToUpper(query.Get("algorithm")) {
+		case "", "SHA1":
+		case "SHA256":
+			t.hash = sha256.New
+		case "SHA512":
+			t.hash = sha512.New
+		default:
+			return nil, errors.New("the OTP link has an unknown algorithm")
+		}
+	}
+	clean := strings.ToUpper(strings.NewReplacer(" ", "", "-", "", "=", "").Replace(key))
+	decoded, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(clean)
+	if err != nil || len(decoded) == 0 {
+		return nil, errors.New("the OTP key is not base32")
+	}
+	t.key = decoded
+	return t, nil
+}
+
+func (t *totp) at(step int64) string {
+	mac := hmac.New(t.hash, t.key)
+	var counter [8]byte
+	binary.BigEndian.PutUint64(counter[:], uint64(step))
+	mac.Write(counter[:])
+	sum := mac.Sum(nil)
+	offset := sum[len(sum)-1] & 0x0f
+	value := int64(binary.BigEndian.Uint32(sum[offset:offset+4]) & 0x7fffffff)
+	mod := int64(1)
+	for i := 0; i < t.digits; i++ {
+		mod *= 10
+	}
+	return fmt.Sprintf("%0*d", t.digits, value%mod)
+}
+
+// next is the code for a new login. A server takes each code once, so a
+// login in the same period as the last one waits for the next code.
+func (t *totp) next() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	step := time.Now().Unix() / t.period
+	if step == t.lastStep {
+		wait := time.Until(time.Unix((step+1)*t.period, 0))
+		logf("Info", "%s: waiting %v for a new one-time code", corpLabel, wait.Round(time.Second))
+		time.Sleep(wait)
+		step++
+	}
+	t.lastStep = step
+	return t.at(step)
+}

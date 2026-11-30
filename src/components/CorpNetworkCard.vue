@@ -2,12 +2,12 @@
 // One corporate network next to the VPN: an OpenVPN profile or a Check Point
 // gateway whose networks and domains go through its own tunnel, everything
 // else as before. The list and adding networks are CorpNetworks.vue's.
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 
 import AppIcon from "./AppIcon.vue";
 import ToggleSwitch from "./ToggleSwitch.vue";
-import { api, type CorpNetwork, type CorpVia } from "../lib/api";
+import { api, type CorpNetwork, type CorpVia, type OtpMode } from "../lib/api";
 import { useAppStore } from "../stores/app";
 
 const store = useAppStore();
@@ -71,10 +71,18 @@ function viaOf(key: string): CorpVia {
   return key === "main" ? { kind: "main" } : { kind: "direct" };
 }
 
+// OpenVPN's one-time code: its use, a new key (empty keeps the saved one).
+const otpMode = ref<OtpMode>("off");
+const otpSecret = ref("");
+const OTP_MODES: OtpMode[] = ["off", "code", "append", "challenge"];
+
 function fill(next: CorpNetwork | null) {
   if (!next) return;
   username.value = next.username;
   password.value = "";
+  // A profile with a static-challenge wants the code as its answer.
+  otpMode.value = next.otpMode === "off" && next.info?.staticChallenge != null && !next.hasOtpSecret ? "challenge" : next.otpMode;
+  otpSecret.value = "";
   usePushed.value = next.usePushed;
   routes.value = next.routes.join("\n");
   domains.value = next.domains.join("\n");
@@ -103,6 +111,7 @@ const dirty = computed(() => {
     lines(domains.value).join() !== saved.domains.join() ||
     lines(dns.value).join() !== saved.dns.join() ||
     via.value !== viaKey(saved.via) ||
+    (saved.kind === "openVpn" && (otpMode.value !== saved.otpMode || otpSecret.value.trim() !== "")) ||
     (saved.kind === "checkPoint" && (gateway.value.trim() !== saved.gateway || cert.value !== null || certPassword.value !== ""))
   );
 });
@@ -135,7 +144,7 @@ async function save(enabled = corp.value?.enabled ?? true) {
       via: viaOf(via.value),
       ...(isCheckPoint.value
         ? { gateway: gateway.value, cert: cert.value, certPassword: certPassword.value === "" ? null : certPassword.value }
-        : {}),
+        : { otpMode: otpMode.value, otpSecret: otpSecret.value.trim() === "" ? null : otpSecret.value.trim() }),
     }),
   );
   saving.value = false;
@@ -204,6 +213,28 @@ const viaLabel = computed(() => {
   if (saved.kind === "main") return t("corp.viaMain");
   return store.servers.find((server) => server.id === saved.id)?.name ?? t("corp.viaMain");
 });
+
+/** The current code from the saved key, to compare with the authenticator;
+ * refreshed each second while the options are open. */
+const otpCode = ref<{ code: string; remaining: number } | null>(null);
+let otpTimer: ReturnType<typeof setInterval> | undefined;
+async function refreshCode() {
+  otpCode.value = corp.value?.hasOtpSecret ? await api.corpOtpCode(props.corp.id).catch(() => null) : null;
+}
+const showCode = computed(() => expanded.value && !isCheckPoint.value && otpMode.value !== "off" && corp.value?.hasOtpSecret === true);
+watch(
+  showCode,
+  (show) => {
+    clearInterval(otpTimer);
+    otpCode.value = null;
+    if (show) {
+      void refreshCode();
+      otpTimer = setInterval(refreshCode, 1000);
+    }
+  },
+  { immediate: true },
+);
+onBeforeUnmount(() => clearInterval(otpTimer));
 </script>
 
 <template>
@@ -286,24 +317,49 @@ const viaLabel = computed(() => {
         </div>
       </div>
 
-      <div v-else-if="corp.info?.needsCredentials" class="grid gap-2 px-4 py-3 sm:grid-cols-2">
-        <input
-          v-model="username"
-          class="field"
-          :placeholder="t('corp.username')"
-          :aria-label="t('corp.username')"
-          autocomplete="username"
-          autocapitalize="off"
-          spellcheck="false"
-        />
-        <input
-          v-model="password"
-          class="field"
-          type="password"
-          :placeholder="corp.hasPassword ? t('corp.passwordSaved') : t('corp.password')"
-          :aria-label="t('corp.password')"
-          autocomplete="current-password"
-        />
+      <div v-else-if="corp.info?.needsCredentials" class="grid gap-2 px-4 py-3">
+        <div class="grid gap-2 sm:grid-cols-2">
+          <input
+            v-model="username"
+            class="field"
+            :placeholder="t('corp.username')"
+            :aria-label="t('corp.username')"
+            autocomplete="username"
+            autocapitalize="off"
+            spellcheck="false"
+          />
+          <input
+            v-if="otpMode !== 'code'"
+            v-model="password"
+            class="field"
+            type="password"
+            :placeholder="corp.hasPassword ? t('corp.passwordSaved') : t('corp.password')"
+            :aria-label="t('corp.password')"
+            autocomplete="current-password"
+          />
+        </div>
+        <label>
+          <span class="mb-1.5 block text-sm font-medium">{{ t("corp.otp") }}</span>
+          <select v-model="otpMode" class="field px-2">
+            <option v-for="mode in OTP_MODES" :key="mode" :value="mode">{{ t(`corp.otpMode.${mode}`) }}</option>
+          </select>
+          <span v-if="corp.info?.staticChallenge != null" class="row-hint mt-1.5">
+            {{ t("corp.otpStaticChallenge", { prompt: corp.info.staticChallenge || "OTP" }) }}
+          </span>
+        </label>
+        <template v-if="otpMode !== 'off'">
+          <input
+            v-model="otpSecret"
+            class="field font-mono text-xs"
+            type="password"
+            :placeholder="corp.hasOtpSecret ? t('corp.otpSecretSaved') : t('corp.otpSecret')"
+            :aria-label="t('corp.otpSecret')"
+            autocomplete="off"
+            autocapitalize="off"
+            spellcheck="false"
+          />
+          <span class="row-hint">{{ otpCode ? t("corp.otpCode", { code: otpCode.code, seconds: otpCode.remaining }) : t("corp.otpSecretHint") }}</span>
+        </template>
       </div>
 
       <p v-if="isCheckPoint" class="row-hint px-4 py-3">{{ t("corp.directOnly") }}</p>

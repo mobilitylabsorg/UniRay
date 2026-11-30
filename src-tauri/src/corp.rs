@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
-use uniray_core::corp::{self, CorpKind, CorpNetwork, ProfileInfo, Pushed, Via};
+use uniray_core::corp::{self, CorpKind, CorpNetwork, OtpMode, ProfileInfo, Pushed, Via};
 
 use crate::app::{emit_state, App};
 use crate::core;
@@ -30,6 +30,9 @@ pub struct CorpView {
     pub has_cert_password: bool,
     pub username: String,
     pub has_password: bool,
+    /// OpenVPN: how the one-time code is used, and whether a key is saved.
+    pub otp_mode: OtpMode,
+    pub has_otp_secret: bool,
     pub use_pushed: bool,
     pub routes: Vec<String>,
     pub domains: Vec<String>,
@@ -52,6 +55,8 @@ impl CorpView {
             has_cert_password: !corp.cert_password.is_empty(),
             username: corp.username.clone(),
             has_password: !corp.password.is_empty(),
+            otp_mode: corp.otp_mode,
+            has_otp_secret: !corp.otp_secret.is_empty(),
             use_pushed: corp.use_pushed,
             routes: corp.routes.clone(),
             domains: corp.domains.clone(),
@@ -269,6 +274,38 @@ pub struct CorpUpdate {
     pub cert: Option<(String, String)>,
     #[serde(default)]
     pub cert_password: Option<String>,
+    /// OpenVPN: the one-time code's use, and its key (kept when `None`,
+    /// removed when empty).
+    #[serde(default)]
+    pub otp_mode: Option<OtpMode>,
+    #[serde(default)]
+    pub otp_secret: Option<String>,
+}
+
+/// The current one-time code of network `id` and the seconds it stays valid,
+/// to compare with the authenticator; `None` without a key.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OtpCode {
+    pub code: String,
+    pub remaining: u64,
+}
+
+#[tauri::command]
+pub fn corp_otp_code(app: AppHandle, id: String) -> CmdResult<Option<OtpCode>> {
+    let secret = {
+        let state = app.state::<App>();
+        let store = state.store.lock().unwrap();
+        let corp = store.data.corps.iter().find(|corp| corp.id == id).ok_or_else(|| CmdError::new("notFound", "no such corporate network"))?;
+        corp.otp_secret.clone()
+    };
+    if secret.is_empty() {
+        return Ok(None);
+    }
+    let totp = uniray_core::otp::Totp::parse(&secret)?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_secs()).unwrap_or_default();
+    let (code, remaining) = totp.code(now);
+    Ok(Some(OtpCode { code, remaining }))
 }
 
 #[tauri::command]
@@ -291,6 +328,9 @@ pub async fn corp_save(app: AppHandle, update: CorpUpdate) -> CmdResult<()> {
     if let Some((_, cert)) = &update.cert {
         check_cert(cert)?;
     }
+    if let Some(secret) = update.otp_secret.as_deref().filter(|secret| !secret.trim().is_empty()) {
+        uniray_core::otp::Totp::parse(secret)?;
+    }
     for dns in &update.dns {
         if !dns.trim().is_empty() && dns.trim().parse::<std::net::IpAddr>().is_err() {
             return Err(CmdError::new("invalidSettings", format!("{} is not an IP address", dns.trim())));
@@ -311,6 +351,17 @@ pub async fn corp_save(app: AppHandle, update: CorpUpdate) -> CmdResult<()> {
             corp.domains = clean(update.domains);
             corp.dns = clean(update.dns);
             corp.via = update.via;
+            if corp.kind == CorpKind::OpenVpn {
+                if let Some(mode) = update.otp_mode {
+                    corp.otp_mode = mode;
+                }
+                if let Some(secret) = update.otp_secret {
+                    corp.otp_secret = secret.trim().to_owned();
+                }
+                if corp.otp_mode != OtpMode::Off && corp.otp_secret.is_empty() {
+                    return Err(CmdError::new("invalidSettings", "a one-time code needs its key"));
+                }
+            }
             if corp.kind == CorpKind::CheckPoint {
                 if let Some(gateway) = update.gateway {
                     corp.gateway = gateway.trim().to_owned();

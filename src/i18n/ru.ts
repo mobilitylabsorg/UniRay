@@ -169,6 +169,13 @@ export default {
     certPasswordSaved: "Пароль сертификата сохранён — введите, чтобы сменить",
     certPasswordWrong: "Неверный пароль сертификата",
     added: "Check Point добавлен",
+    otp: "Одноразовый код (TOTP)",
+    otpMode: { off: "Не нужен — только пароль", code: "Код вместо пароля", append: "Пароль + код", challenge: "Ответ на запрос сервера (static-challenge)" },
+    otpStaticChallenge: "Профиль запрашивает «{prompt}» — это одноразовый код",
+    otpSecret: "Ключ TOTP (base32) или ссылка otpauth://",
+    otpSecretSaved: "Ключ сохранён — введите, чтобы сменить",
+    otpSecretHint: "Код считается из ключа при каждом подключении — вводить его не нужно. Ключ даёт администратор вместе с QR-кодом для приложения-аутентификатора",
+    otpCode: "Сейчас код {code}, ещё {seconds} с — сверьте с аутентификатором",
     directOnly: "Check Point подключается напрямую, мимо VPN",
   },
   logs: {

@@ -154,6 +154,10 @@ export interface CorpPushed {
   domains: string[];
 }
 
+/** How an OpenVPN login uses the one-time code (TOTP): none, in place of
+ * the password, after it, or as the answer to the profile's static-challenge. */
+export type OtpMode = "off" | "code" | "append" | "challenge";
+
 /** What runs the corporate network. */
 export type CorpKind = "openVpn" | "checkPoint";
 
@@ -163,7 +167,14 @@ export interface CorpNetwork {
   kind: CorpKind;
   enabled: boolean;
   name: string;
-  info: { host: string; port: number; proto: "udp" | "tcp"; needsCredentials: boolean } | null;
+  info: {
+    host: string;
+    port: number;
+    proto: "udp" | "tcp";
+    needsCredentials: boolean;
+    /** The profile's static-challenge prompt: it wants a one-time code too. */
+    staticChallenge: string | null;
+  } | null;
   /** Check Point: the gateway, the certificate's file name. */
   gateway: string;
   certName: string;
@@ -171,6 +182,9 @@ export interface CorpNetwork {
   hasCertPassword: boolean;
   username: string;
   hasPassword: boolean;
+  /** OpenVPN: how the one-time code is used, and whether its key is saved. */
+  otpMode: OtpMode;
+  hasOtpSecret: boolean;
   usePushed: boolean;
   routes: string[];
   domains: string[];
@@ -196,6 +210,9 @@ export interface CorpUpdate {
   /** The certificate's file name and content in base64. */
   cert?: [string, string] | null;
   certPassword?: string | null;
+  /** OpenVPN; the key is kept when null, removed when empty. */
+  otpMode?: OtpMode;
+  otpSecret?: string | null;
 }
 
 /** A Check Point gateway as the user gives it; null keeps the saved one. */
@@ -356,6 +373,8 @@ export const api = {
   /** Turns a corporate network on or off now; with nothing running it comes
    * up alone, without the VPN. */
   corpSwitch: (id: string, on: boolean) => invoke<void>("corp_switch", { id, on }),
+  /** The current one-time code, to compare with the authenticator. */
+  corpOtpCode: (id: string) => invoke<{ code: string; remaining: number } | null>("corp_otp_code", { id }),
   connect: () => invoke<void>("connect"),
   disconnect: () => invoke<void>("disconnect"),
   testDelays: (ids?: string[]) => invoke<void>("test_delays", { ids: ids ?? null }),

@@ -42,6 +42,12 @@ type OVPNConfig struct {
 	Port   int    `json:"port"`
 	// "udp" or "tcp", when Server is set.
 	Proto string `json:"proto"`
+	// A one-time password (TOTP) for each login, from this key (base32 or an
+	// otpauth:// URI), used as OTPMode says: "code" in place of the password,
+	// "append" after it, "challenge" as the answer to the profile's
+	// static-challenge. A server's dynamic challenge gets the code in any mode.
+	OTPSecret string `json:"otpSecret"`
+	OTPMode   string `json:"otpMode"`
 }
 
 // OVPNSettings is what the server pushed: the tunnel's address and MTU, and
@@ -109,7 +115,26 @@ func startOVPN(config *OVPNConfig, dir string) (Upstream, error) {
 	if config.Binary == "" || config.Profile == "" {
 		return nil, errors.New("the config has no uniray-ovpn binary or profile")
 	}
+	var otp *totp
+	if config.OTPSecret != "" && config.OTPMode != "" {
+		var err error
+		if otp, err = parseTOTP(config.OTPSecret); err != nil {
+			return nil, err
+		}
+	}
 	child := tunnelChild{name: "uniray-ovpn", label: "OpenVPN", command: func(channel *ovpnChannel) (*exec.Cmd, string, func(), error) {
+		// A fresh code for each login.
+		password, response := config.Password, ""
+		if otp != nil {
+			code := otp.next()
+			response = code
+			switch config.OTPMode {
+			case "code":
+				password = code
+			case "append":
+				password += code
+			}
+		}
 		// uniray-ovpn removes the profile once read; cleanup, if it never does.
 		profile := filepath.Join(dir, "ovpn-"+randomHex(8)+".ovpn")
 		if err := os.WriteFile(profile, []byte(config.Profile), 0o600); err != nil {
@@ -122,7 +147,7 @@ func startOVPN(config *OVPNConfig, dir string) (Upstream, error) {
 				args = append(args, "--proto", config.Proto)
 			}
 		}
-		input := config.Username + "\n" + config.Password + "\n"
+		input := config.Username + "\n" + password + "\n" + response + "\n"
 		if channel.token != "" {
 			input += channel.token + "\n"
 		}

@@ -171,6 +171,13 @@ const en: typeof ru = {
     certPasswordSaved: "Certificate password saved — type to change it",
     certPasswordWrong: "The certificate password is wrong",
     added: "Check Point added",
+    otp: "One-time code (TOTP)",
+    otpMode: { off: "None — the password alone", code: "Code in place of the password", append: "Password + code", challenge: "Answer to the server's prompt (static-challenge)" },
+    otpStaticChallenge: "The profile asks for “{prompt}”: a one-time code",
+    otpSecret: "TOTP key (base32) or an otpauth:// link",
+    otpSecretSaved: "Key saved — type to change",
+    otpSecretHint: "The code is made from the key at each connection, nothing to type. The key comes from your administrator with the QR code for an authenticator app",
+    otpCode: "The code now is {code}, {seconds} s left — compare with your authenticator",
     directOnly: "Check Point connects directly, past the VPN",
   },
   logs: {

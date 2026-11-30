@@ -8,7 +8,7 @@
 //
 // --packet-fd (Unix): a datagram socket inherited from the engine.
 // --packet-udp (Windows, which has no socketpair to inherit): the engine's UDP
-// port on 127.0.0.1. The first datagram is the token (a third line on stdin);
+// port on 127.0.0.1. The first datagram is the token (a fourth line on stdin);
 // the engine takes packets from that sender only, and sends to it.
 //
 // --server connects there instead of the profile's remote: the address the
@@ -16,7 +16,8 @@
 // through another server in front of it.
 //
 // - The profile is read once and removed (it may hold keys).
-// - The credentials come on stdin, a line each: the username, the password.
+// - The credentials come on stdin, a line each: the username, the password,
+//   the answer to a challenge (a one-time code; empty without one).
 //   Nothing secret goes on the command line, which other users can read.
 // - It reports on stdout, a line each, what the engine needs:
 //     tun <mtu>            then the tunnel's settings, until "established":
@@ -365,7 +366,17 @@ class Client : public ClientAPI::OpenVPNClient
 
     void event(const ClientAPI::Event &ev) override
     {
-        if (ev.name == "CONNECTED")
+        if (ev.name == "DYNAMIC_CHALLENGE")
+        {
+            // The server asks for a response (a one-time code) and ends the
+            // session; main() connects again with it.
+            {
+                std::lock_guard<std::mutex> lock(challenge_mutex);
+                challenge = ev.info;
+            }
+            std::thread([this] { stop(); }).detach();
+        }
+        else if (ev.name == "CONNECTED")
             say("connected");
         else if (ev.name == "RECONNECTING")
             say("reconnecting");
@@ -406,7 +417,18 @@ class Client : public ClientAPI::OpenVPNClient
     // A fatal event ended the session (AUTH_FAILED and the like).
     std::atomic<bool> failed{false};
 
+    // The cookie of the server's dynamic challenge, once it asked; taken once.
+    std::string take_challenge()
+    {
+        std::lock_guard<std::mutex> lock(challenge_mutex);
+        std::string cookie;
+        cookie.swap(challenge);
+        return cookie;
+    }
+
   private:
+    std::mutex challenge_mutex;
+    std::string challenge;
     int packet_fd;
     unsigned short packet_port;
     std::string token;
@@ -466,9 +488,11 @@ int main(int argc, char *argv[])
     file.close();
     std::remove(config_path.c_str());
 
-    std::string username, password;
+    // The answer to a challenge (a one-time code), empty without one.
+    std::string username, password, response;
     std::getline(std::cin, username);
     std::getline(std::cin, password);
+    std::getline(std::cin, response);
     std::string token;
     if (packet_port > 0)
         std::getline(std::cin, token);
@@ -483,6 +507,20 @@ int main(int argc, char *argv[])
     // The engine reconnects on its own terms; the core retries within a session.
     config.connTimeout = 0;
     config.retryOnAuthFailed = false;
+    // A profile with no client certificate logs in with the user name and
+    // password alone, as OpenVPN 2 does; the core wants one ("Missing External
+    // PKI alias") unless the profile says setenv CLIENT_CERT 0.
+    {
+        const std::string text = profile.str();
+        const bool has_cert = text.find("<cert>") != std::string::npos || text.find("<pkcs12>") != std::string::npos
+                              || text.find("\ncert ") != std::string::npos || text.find("\npkcs12 ") != std::string::npos
+                              || text.rfind("cert ", 0) == 0;
+        if (!has_cert)
+        {
+            config.content += "\nsetenv CLIENT_CERT 0\n";
+            config.disableClientCert = true;
+        }
+    }
     config.serverOverride = server;
     config.portOverride = port;
     config.protoOverride = proto;
@@ -494,6 +532,13 @@ int main(int argc, char *argv[])
         ClientAPI::ProvideCreds creds;
         creds.username = username;
         creds.password = password;
+        // The profile's static-challenge: the core sends it with the password.
+        if (!eval.staticChallenge.empty())
+        {
+            if (response.empty())
+                fail("the profile asks for a one-time code (static-challenge), and none is set");
+            creds.response = response;
+        }
         const ClientAPI::Status status = client.provide_creds(creds);
         if (status.error)
             fail("the credentials: " + status.message);
@@ -509,7 +554,22 @@ int main(int argc, char *argv[])
     });
     watcher.detach();
 
-    const ClientAPI::Status status = client.connect();
+    ClientAPI::Status status = client.connect();
+    // A dynamic challenge: once more with the response, which is not tried twice.
+    const std::string cookie = client.take_challenge();
+    if (!cookie.empty() && !client.failed)
+    {
+        if (response.empty())
+            fail("the server asks for a one-time code (dynamic challenge), and none is set");
+        ClientAPI::ProvideCreds creds;
+        creds.username = username;
+        creds.dynamicChallengeCookie = cookie;
+        creds.response = response;
+        const ClientAPI::Status given = client.provide_creds(creds);
+        if (given.error)
+            fail("the challenge response: " + given.message);
+        status = client.connect();
+    }
     if (client.failed)
         quit(1);
     if (status.error)

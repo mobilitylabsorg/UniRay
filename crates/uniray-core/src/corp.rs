@@ -56,6 +56,11 @@ pub struct CorpNetwork {
     pub cert_password: String,
     pub username: String,
     pub password: String,
+    /// OpenVPN: a one-time password (TOTP) for each login, from this key
+    /// (base32 or an `otpauth://` link, see [`crate::otp`]), as `otp_mode`
+    /// says; the engine computes the code itself, at each login.
+    pub otp_secret: String,
+    pub otp_mode: OtpMode,
     /// Route what the server pushes (networks, DNS, domains) into the tunnel,
     /// besides [`Self::routes`] and [`Self::domains`].
     #[serde(default = "yes")]
@@ -70,6 +75,32 @@ pub struct CorpNetwork {
     pub via: Via,
     /// What the server pushed last time.
     pub learned: Pushed,
+}
+
+/// How an OpenVPN login uses the one-time code.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum OtpMode {
+    /// None: the password alone.
+    #[default]
+    Off,
+    /// The code in place of the password.
+    Code,
+    /// The password followed by the code.
+    Append,
+    /// The answer to the profile's `static-challenge` (the password as it is).
+    Challenge,
+}
+
+impl OtpMode {
+    fn engine_name(self) -> &'static str {
+        match self {
+            Self::Off => "",
+            Self::Code => "code",
+            Self::Append => "append",
+            Self::Challenge => "challenge",
+        }
+    }
 }
 
 /// The way to the corporate server.
@@ -152,6 +183,9 @@ pub struct ProfileInfo {
     pub proto: &'static str,
     /// It asks for a user name and password (`auth-user-pass`).
     pub needs_credentials: bool,
+    /// Its `static-challenge` prompt: the server wants a second answer, a
+    /// one-time code, with the password.
+    pub static_challenge: Option<String>,
 }
 
 /// The profile's lines outside its inline blocks (`<ca>...</ca>`), trimmed,
@@ -184,6 +218,7 @@ fn proto_of(value: &str) -> &'static str {
 pub fn profile_info(profile: &str) -> Result<ProfileInfo> {
     let mut remote: Option<(String, Option<u16>, Option<&'static str>)> = None;
     let (mut port, mut proto, mut needs_credentials, mut client) = (1194, "udp", false, false);
+    let mut static_challenge = None;
     for line in directives(profile) {
         let mut words = line.split_whitespace();
         match words.next().unwrap_or_default() {
@@ -195,6 +230,15 @@ pub fn profile_info(profile: &str) -> Result<ProfileInfo> {
             "port" | "rport" => port = words.next().and_then(|port| port.parse().ok()).unwrap_or(port),
             "proto" => proto = words.next().map(proto_of).unwrap_or(proto),
             "auth-user-pass" => needs_credentials = true,
+            // static-challenge "Enter OTP" 1: the quoted prompt, then echo.
+            "static-challenge" => {
+                let rest = line.trim_start()["static-challenge".len()..].trim();
+                let prompt = match rest.strip_prefix('"') {
+                    Some(quoted) => quoted.split('"').next().unwrap_or_default(),
+                    None => rest.split_whitespace().next().unwrap_or_default(),
+                };
+                static_challenge = Some(prompt.to_owned());
+            }
             "client" | "tls-client" => client = true,
             _ => {}
         }
@@ -210,6 +254,7 @@ pub fn profile_info(profile: &str) -> Result<ProfileInfo> {
         port: remote_port.unwrap_or(port),
         proto: remote_proto.unwrap_or(proto),
         needs_credentials,
+        static_challenge,
     })
 }
 
@@ -241,7 +286,7 @@ pub fn gateway_info(gateway: &str) -> Result<ProfileInfo> {
     if host.is_empty() || host.contains(char::is_whitespace) || host.contains('/') {
         return Err(Error::InvalidConfig(format!("{gateway} is not a gateway address (vpn.example.com)")));
     }
-    Ok(ProfileInfo { host: host.to_owned(), port, proto: "udp", needs_credentials: true })
+    Ok(ProfileInfo { host: host.to_owned(), port, proto: "udp", needs_credentials: true, static_challenge: None })
 }
 
 impl CorpNetwork {
@@ -387,6 +432,8 @@ fn prepare_ovpn(corp: &CorpNetwork, ipv6: bool, binary: &Path, way: Way) -> Resu
             "profile": corp.profile,
             "username": corp.username,
             "password": corp.password,
+            "otpSecret": if corp.otp_mode == OtpMode::Off { "" } else { corp.otp_secret.as_str() },
+            "otpMode": if corp.otp_secret.is_empty() { "" } else { corp.otp_mode.engine_name() },
             "server": server.ip().to_string(),
             "port": server.port(),
             "proto": remote.proto,
@@ -488,7 +535,12 @@ mod tests {
     #[test]
     fn profile_info_reads_the_first_remote() {
         let info = profile_info(PROFILE).unwrap();
-        assert_eq!(info, ProfileInfo { host: "vpn.corp.example".into(), port: 1195, proto: "udp", needs_credentials: true });
+        assert_eq!(
+            info,
+            ProfileInfo { host: "vpn.corp.example".into(), port: 1195, proto: "udp", needs_credentials: true, static_challenge: None }
+        );
+        let challenge = profile_info(&format!("{PROFILE}static-challenge \"Enter OTP code\" 1\n")).unwrap();
+        assert_eq!(challenge.static_challenge.as_deref(), Some("Enter OTP code"));
         let tcp = profile_info("client\nport 443\nremote 203.0.113.1\nremote 203.0.113.2 1194 udp\nproto tcp-client\n").unwrap();
         assert_eq!((tcp.host.as_str(), tcp.port, tcp.proto, tcp.needs_credentials), ("203.0.113.1", 443, "tcp", false));
         assert_eq!(profile_info("client\nremote 203.0.113.1 1194 tcp\n").unwrap().proto, "tcp");
