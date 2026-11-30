@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 // RFC 6238's test vectors (SHA-1, 8 digits), with its 20-byte ASCII key in base32.
 func TestTOTPVectors(t *testing.T) {
@@ -27,5 +30,26 @@ func TestTOTPKeyForms(t *testing.T) {
 	}
 	if _, err := parseTOTP("not base32!"); err == nil {
 		t.Error("a bad key was taken")
+	}
+}
+
+// A new engine in the same period waits for the next code instead of
+// logging in with the one a server already took.
+func TestTOTPPeriodKeptBetweenRuns(t *testing.T) {
+	dir := t.TempDir()
+	first, _ := parseTOTP("JBSWY3DPEHPK3PXP")
+	first.period = 2
+	first.remember(dir)
+	first.next()
+	second, _ := parseTOTP("JBSWY3DPEHPK3PXP")
+	second.period = 2
+	second.remember(dir)
+	started := time.Now()
+	second.next()
+	if second.lastStep != first.lastStep+1 {
+		t.Errorf("step %d after %d", second.lastStep, first.lastStep)
+	}
+	if time.Since(started) > 3*time.Second {
+		t.Error("waited longer than a period")
 	}
 }

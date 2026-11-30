@@ -121,6 +121,7 @@ func startOVPN(config *OVPNConfig, dir string) (Upstream, error) {
 		if otp, err = parseTOTP(config.OTPSecret); err != nil {
 			return nil, err
 		}
+		otp.remember(dir)
 	}
 	child := tunnelChild{name: "uniray-ovpn", label: "OpenVPN", command: func(channel *ovpnChannel) (*exec.Cmd, string, func(), error) {
 		// A fresh code for each login.

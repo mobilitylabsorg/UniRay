@@ -7,10 +7,13 @@ import (
 	"crypto/sha512"
 	"encoding/base32"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +30,16 @@ type totp struct {
 
 	mu       sync.Mutex
 	lastStep int64
+	// Where the last period used is kept between engine runs: connecting
+	// again (another network switched, the VPN turned on) starts a new engine
+	// within the same period, and a server takes each code once.
+	stateFile string
+}
+
+// remember keeps the periods used in dir, under a name derived from the key.
+func (t *totp) remember(dir string) {
+	sum := sha256.Sum256(t.key)
+	t.stateFile = filepath.Join(dir, "otp-"+hex.EncodeToString(sum[:8])+".step")
 }
 
 func parseTOTP(secret string) (*totp, error) {
@@ -88,13 +101,23 @@ func (t *totp) at(step int64) string {
 func (t *totp) next() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.stateFile != "" {
+		if data, err := os.ReadFile(t.stateFile); err == nil {
+			if last, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64); err == nil && last > t.lastStep {
+				t.lastStep = last
+			}
+		}
+	}
 	step := time.Now().Unix() / t.period
-	if step == t.lastStep {
+	if step <= t.lastStep {
 		wait := time.Until(time.Unix((step+1)*t.period, 0))
 		logf("Info", "%s: waiting %v for a new one-time code", corpLabel, wait.Round(time.Second))
 		time.Sleep(wait)
 		step++
 	}
 	t.lastStep = step
+	if t.stateFile != "" {
+		_ = os.WriteFile(t.stateFile, []byte(strconv.FormatInt(step, 10)), 0o600)
+	}
 	return t.at(step)
 }
