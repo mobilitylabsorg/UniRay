@@ -54,7 +54,9 @@ async function watchRing() {
 }
 watch(phone, watchRing);
 
-const connected = computed(() => store.status === "connected");
+// The bar's switch is the main one: the VPN itself, not the corporate
+// networks up alone.
+const connected = computed(() => store.vpnOn);
 const busy = computed(() => store.status === "connecting" || store.status === "disconnecting");
 const server = computed(() => {
   const active = store.connection?.serverId;
@@ -66,8 +68,9 @@ const now = ref(Date.now());
 let ticker: ReturnType<typeof setInterval> | undefined;
 const state = computed(() => {
   const since = store.connection?.since;
-  const text = t(`status.${store.status}`);
-  return connected.value && since ? `${text} · ${formatDuration(now.value / 1000 - since)}` : text;
+  const corpOnly = store.status === "connected" && !store.vpnOn;
+  const text = corpOnly ? t("home.corpOnly") : t(`status.${store.status}`);
+  return store.status === "connected" && since ? `${text} · ${formatDuration(now.value / 1000 - since)}` : text;
 });
 
 onMounted(() => {
