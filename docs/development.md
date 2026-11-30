@@ -1,0 +1,94 @@
+# Разработка
+
+Нужны Rust, Go 1.26+ (движок `engine/`; `GOTOOLCHAIN=auto` скачает нужную версию сам), Node.js с pnpm и [системные зависимости Tauri](https://tauri.app/start/prerequisites/).
+
+```sh
+pnpm install
+pnpm app:dev     # собирает Xray из форка, helper и движок, скачивает naive и geo-базы, запускает приложение
+pnpm app:build   # релизная сборка и пакеты
+```
+
+`UNIRAY_STORE=play pnpm tauri android build --aab --target aarch64 --target armv7` собирает Android для Google Play ([README](../README.md#android)). `scripts/build-xray.sh` собирает Xray из [форка](https://github.com/mobilitylabsorg/Xray-core/tree/uniray-v26.11.9) с обработкой потерь в TUN ([performance.md](performance.md#tun-bbr)) на закреплённом коммите, `scripts/build-engine.sh` — движок. `scripts/fetch-xray.sh` скачивает geo-базы (и wintun) из релиза Xray, `scripts/fetch-naive.sh` — NaiveProxy; оба сверяют SHA-256 (при обновлении версии меняйте её вместе с хэшами).
+
+<details>
+<summary><b>Тесты</b></summary>
+
+```sh
+cargo test
+```
+
+Часть тестов прогоняет сгенерированные конфиги через настоящий Xray, включая передачу трафика по loopback. Они включаются переменными окружения, без них пропускаются:
+
+```sh
+UNIRAY_XRAY_BIN=$PWD/src-tauri/binaries/uniray-xray-$(rustc -vV | sed -n 's/^host: //p') \
+XRAY_LOCATION_ASSET=$PWD/src-tauri/resources cargo test
+```
+
+Движок проверяется против настоящего сервера amneziawg-go в network namespaces (нужен root): `sudo bash engine/e2e/run.sh`.
+
+</details>
+
+<details>
+<summary><b>Клиенты корпоративных сетей</b></summary>
+
+`uniray-ovpn` (ядро OpenVPN 3, `ovpn/`) и `uniray-cp` (snx-rs с патчами из `cp/`) собирает `scripts/prepare-sidecars.sh` через `scripts/build-ovpn.sh` и `scripts/build-cp.sh`: Linux и Windows — в Docker без сети (статические бинарники), Android — тоже в Docker с NDK из `NDK_HOME`, macOS — на Mac (`brew install asio`). На Linux оба собираются статическими без PIE: linuxdeploy прописывает RPATH всем исполняемым файлам AppImage, и static-pie от этого падает при запуске.
+
+Если у Docker выбран сборщик buildx с драйвером docker-container, сборка образов может зависнуть: запускайте с `BUILDX_BUILDER=default`.
+
+</details>
+
+<details>
+<summary><b>Windows: кросс-сборка с Linux</b></summary>
+
+Нужны `cargo-xwin` (`cargo install cargo-xwin`; при первой сборке скачивает Windows SDK и CRT от Microsoft), `rustup target add x86_64-pc-windows-msvc` и `makensis` для установщика.
+
+```sh
+bash scripts/prepare-sidecars.sh --release x86_64-pc-windows-msvc
+pnpm tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --bundles nsis
+```
+
+Установщик появится в `target/x86_64-pc-windows-msvc/release/bundle/nsis/`. Для портативной версии достаточно содержимого `target/x86_64-pc-windows-msvc/release/`: `uniray.exe`, `uniray-xray.exe`, `uniray-helper.exe`, `uniray-engine.exe`, `uniray-naive.exe`, `uniray-ovpn.exe`, `uniray-cp.exe`, `wintun.dll` и папка `resources`.
+
+Скрипт установщика Tauri подключает `Win\RestartManager.nsh` из NSIS 3.09+. С более старым NSIS (например, 3.08 из Ubuntu 22.04) скопируйте `scripts/nsis/Win` в его папку `Include`.
+
+</details>
+
+<details>
+<summary><b>CI и подпись</b></summary>
+
+`.github/workflows/build.yml` собирает все пакеты на каждый push в `main`, на pull request и вручную; при push тега `v*` они же публикуются как релиз. Всё собирается на раннерах GitHub (для публичного репозитория они бесплатны): Linux и Windows (кросс-сборкой) на Ubuntu 22.04, Android и шлюз (MikroTik, LXC) на свежей Ubuntu, macOS на `macos-latest`. Своего раннера нет намеренно: в публичном репозитории pull request из форка выполнил бы на нём свой код.
+
+**Android.** Без секретов APK подписывается одноразовым отладочным ключом, и каждая сборка ставится только начисто. Чтобы обновления ставились поверх, добавьте в секреты репозитория `ANDROID_KEYSTORE` (keystore в base64), `ANDROID_KEYSTORE_PASSWORD` и `ANDROID_KEY_ALIAS`.
+
+**macOS.** Без секретов приложение подписывается ad-hoc. Для подписи и нотаризации добавьте `APPLE_CERTIFICATE` (Developer ID Application в .p12, base64), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD` (пароль приложения с appleid.apple.com) и `APPLE_TEAM_ID`. Нужен платный Apple Developer Program.
+
+</details>
+
+<details id="ios">
+<summary><b>iOS</b></summary>
+
+В CI iOS не собрать: нужны Mac с Xcode и аккаунт Apple. Сейчас приложение на iOS запускается, импортирует серверы и обновляет подписки, но **не подключается**: для VPN на iOS нужно расширение Network Extension (Packet Tunnel) с ядром Xray внутри, а его ещё нет. Для такого расширения обязателен платный Apple Developer Program ($99 в год).
+
+Сборка на Mac:
+
+1. Установите Xcode из App Store, запустите его один раз и примите лицензию. Затем:
+   ```sh
+   xcode-select --install
+   brew install cocoapods
+   rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+   ```
+2. В корне репозитория:
+   ```sh
+   pnpm install
+   pnpm tauri ios init        # создаёт Xcode-проект в src-tauri/gen/apple
+   ```
+3. Укажите Team ID (Xcode → Settings → Accounts или developer.apple.com → Membership): в `src-tauri/tauri.ios.conf.json` как `"bundle": { "iOS": { "developmentTeam": "ABCDE12345" } }` или переменной `APPLE_DEVELOPMENT_TEAM`.
+4. Запуск:
+   ```sh
+   pnpm tauri ios dev                       # в симуляторе
+   pnpm tauri ios dev --host                # на iPhone по кабелю («Режим разработчика» на телефоне)
+   pnpm tauri ios build --export-method debugging   # .ipa в src-tauri/gen/apple/build/arm64/
+   ```
+   Готовый `.ipa` ставится на iPhone через Xcode (Window → Devices and Simulators).
+
+</details>

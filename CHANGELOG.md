@@ -57,7 +57,7 @@
 
 ### Скорость
 
-- **Новый TUN-стек Xray с нашей обработкой потерь.** С v26.11.9 TUN в Xray работает не на gVisor, а на своём небольшом стеке: в 6–10 раз меньше процессора на гигабайт — заметно на MikroTik. Потери на участке LAN он переносил как Reno, поэтому форк [mobilitylabsorg/Xray-core](https://github.com/mobilitylabsorg/Xray-core/tree/uniray-v26.11.9) добавляет порог перестановки вместо первого SACK, пол окна по скорости доставки (как в BBR) и быстрый повтор потерянного ретрансмита; при перегрузке всё это выключается. При 2% потерь: 94 / 629 МБ/с на 1 / 8 потоков против 7 / 54 у стокового v26.11.9; Wi-Fi с джиттером и 1% потерь — 45 / 239 против 3 / 20. Замеры и стенд (`bench/tun`) — в [README](https://github.com/mobilitylabsorg/UniRay/blob/main/README.md#tun-bbr).
+- **Новый TUN-стек Xray с нашей обработкой потерь.** С v26.11.9 TUN в Xray работает не на gVisor, а на своём небольшом стеке: в 6–10 раз меньше процессора на гигабайт — заметно на MikroTik. Потери на участке LAN он переносил как Reno, поэтому форк [mobilitylabsorg/Xray-core](https://github.com/mobilitylabsorg/Xray-core/tree/uniray-v26.11.9) добавляет порог перестановки вместо первого SACK, пол окна по скорости доставки (как в BBR) и быстрый повтор потерянного ретрансмита; при перегрузке всё это выключается. При 2% потерь: 94 / 629 МБ/с на 1 / 8 потоков против 7 / 54 у стокового v26.11.9; Wi-Fi с джиттером и 1% потерь — 45 / 239 против 3 / 20. Замеры и стенд (`bench/tun`) — в [README](https://github.com/mobilitylabsorg/UniRay/blob/main/docs/performance.md#tun-bbr).
 
 ### Изменено
 
@@ -79,11 +79,11 @@
 
 ### Скорость
 
-- **TUN на Xray с BBRv3 и RACK.** Xray во всех клиентах и в шлюзе собирается из форков [mobilitylabsorg/Xray-core](https://github.com/mobilitylabsorg/Xray-core/tree/uniray) и [mobilitylabsorg/libXray](https://github.com/mobilitylabsorg/libXray/tree/uniray) на нашем gVisor: вместо Cubic — BBRv3, включено обнаружение потерь RACK. Стоковый Xray на пути с 2% потерь (шлюз → роутер → устройство) падал до 0,5–1,6 МБ/с, форк держит 57–71 МБ/с; 16 параллельных загрузок — 816 МБ/с против 22, без зависаний. На живой сети TUN шлюза за роутером вырос с 0,5 до ~5 МБ/с. Подробнее — в [README](https://github.com/mobilitylabsorg/UniRay/blob/main/README.md#tun-bbr).
+- **TUN на Xray с BBRv3 и RACK.** Xray во всех клиентах и в шлюзе собирается из форков [mobilitylabsorg/Xray-core](https://github.com/mobilitylabsorg/Xray-core/tree/uniray) и [mobilitylabsorg/libXray](https://github.com/mobilitylabsorg/libXray/tree/uniray) на нашем gVisor: вместо Cubic — BBRv3, включено обнаружение потерь RACK. Стоковый Xray на пути с 2% потерь (шлюз → роутер → устройство) падал до 0,5–1,6 МБ/с, форк держит 57–71 МБ/с; 16 параллельных загрузок — 816 МБ/с против 22, без зависаний. На живой сети TUN шлюза за роутером вырос с 0,5 до ~5 МБ/с. Подробнее — в [README](https://github.com/mobilitylabsorg/UniRay/blob/main/docs/performance.md#tun-bbr).
 
 ### Новое
 
-- **Две сборки Android.** С GitHub — полная, как раньше (`dev.uniray.app`). Для Google Play — `dev.uniray.app.play`, ставится рядом: без stealth-режима и блокировки рекламы, которые правила Play не допускают; их кода в этой сборке нет вовсе, что CI проверяет на каждом бандле. Подробнее — в [README](https://github.com/mobilitylabsorg/UniRay/blob/main/README.md#android-editions).
+- **Две сборки Android.** С GitHub — полная, как раньше (`dev.uniray.app`). Для Google Play — `dev.uniray.app.play`, ставится рядом: без stealth-режима и блокировки рекламы, которые правила Play не допускают; их кода в этой сборке нет вовсе, что CI проверяет на каждом бандле. Подробнее — в [README](https://github.com/mobilitylabsorg/UniRay/blob/main/README.md#android).
 - **Тест скорости**: 4 параллельных потока, загрузка, отдача, пинг и джиттер, сравнение «через VPN» и «напрямую», выбор тестового сервера, история замеров; круглая шкала-спидометр.
 - **«Что работает сейчас»**: проверка YouTube, Telegram, Discord, ChatGPT и других сервисов.
 - **«Почему не работает?»**: проверка сети оператора на блокировки и рекомендации по обходу DPI в одно нажатие.

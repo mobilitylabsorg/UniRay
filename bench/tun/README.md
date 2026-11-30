@@ -1,6 +1,6 @@
 # TUN-стек Xray за каналом с потерями
 
-Стенд к замерам в [README](../../README.md#tun-bbr): клиент в своём network namespace → veth с `netem` в обе стороны (задержка, потери, перестановка) → namespace с Xray, который заворачивает трафик в свой TUN → freedom → локальный источник на 127.0.0.1. Root не нужен: всё в user namespace (`unshare -rn`).
+Стенд к замерам в [README](../../docs/performance.md#tun-bbr): клиент в своём network namespace → veth с `netem` в обе стороны (задержка, потери, перестановка) → namespace с Xray, который заворачивает трафик в свой TUN → freedom → локальный источник на 127.0.0.1. Root не нужен: всё в user namespace (`unshare -rn`).
 
 ```sh
 # run.sh <xray> <down|up> <потоков> <секунд> [параметры netem...]
