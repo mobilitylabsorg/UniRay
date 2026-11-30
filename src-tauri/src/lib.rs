@@ -19,6 +19,8 @@ mod sysproxy;
 mod tray;
 #[cfg(desktop)]
 mod uplink;
+#[cfg(desktop)]
+mod mcp;
 mod updater;
 
 use tauri::Manager;
@@ -84,6 +86,8 @@ pub fn run() {
 
             #[cfg(desktop)]
             {
+                app.manage(mcp::Mcp::default());
+                mcp::apply(&handle);
                 if let Err(err) = tray::create(&handle) {
                     eprintln!("uniray: no tray icon: {err}");
                 }

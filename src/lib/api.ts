@@ -98,6 +98,10 @@ export interface Settings {
   autoFailover: boolean;
   autoRecover: boolean;
   checkUpdates: boolean;
+  /** MCP for AI agents on 127.0.0.1 (desktop), with its bearer token. */
+  mcpEnabled: boolean;
+  mcpPort: number;
+  mcpToken: string;
 }
 
 /** Elevated access the device offers; only `root`/`shizukuRoot` can do stealth. */

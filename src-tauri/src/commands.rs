@@ -150,6 +150,11 @@ pub async fn save_settings(app: AppHandle, mut settings: Settings) -> CmdResult<
     emit_state(&app);
 
     let current = app.state::<App>().store.lock().unwrap().data.settings.clone();
+    #[cfg(desktop)]
+    if (previous.mcp_enabled, previous.mcp_port, &previous.mcp_token) != (current.mcp_enabled, current.mcp_port, &current.mcp_token) {
+        crate::mcp::apply(&app);
+        emit_state(&app);
+    }
     if affects_core(&previous) != affects_core(&current) {
         core::reconnect_if_connected(&app).await?;
     }
@@ -164,6 +169,10 @@ fn affects_core(settings: &Settings) -> Settings {
         selected_server: None,
         // Applied to the running tunnel without a reconnect (set_keep_awake).
         keep_awake: false,
+        check_updates: false,
+        mcp_enabled: false,
+        mcp_port: 0,
+        mcp_token: String::new(),
         ..settings.clone()
     }
 }

@@ -132,6 +132,20 @@ function saveCredential(key: "proxyUser" | "proxyPassword") {
   }
 }
 
+/** MCP for AI agents: the address, and Claude Code's command to add it. */
+const mcpUrl = computed(() => `http://127.0.0.1:${store.settings?.mcpPort ?? 10819}/mcp`);
+const mcpCommand = computed(
+  () => `claude mcp add --transport http uniray ${mcpUrl.value} --header "Authorization: Bearer ${store.settings?.mcpToken ?? ""}"`,
+);
+async function copyMcp(text: string) {
+  await writeText(text);
+  store.toast(t("common.copied"));
+}
+function saveMcpPort(event: Event) {
+  const port = Number((event.target as HTMLInputElement).value);
+  if (Number.isInteger(port) && port > 0 && port < 65536 && port !== store.settings?.mcpPort) void save({ mcpPort: port });
+}
+
 async function copyProxyAddress() {
   const settings = store.settings!;
   const credentials = settings.proxyAuth
@@ -780,6 +794,45 @@ const proxyAddress = computed(() => `socks5://127.0.0.1:${store.settings?.mixedP
               </span>
               <AppIcon name="chevron" :size="18" class="shrink-0 text-muted" />
             </button>
+          </div>
+        </section>
+
+        <section v-if="store.isDesktop" id="settings-mcp" class="settings-section">
+          <h2 class="section-title">{{ t("settings.mcp") }}</h2>
+          <div class="card divide-y divide-line">
+            <SettingRow v-slot="{ id }" :label="t('settings.mcpEnabled')" :hint="t('settings.mcpHint')">
+              <ToggleSwitch
+                :id="id"
+                :model-value="store.settings.mcpEnabled"
+                :label="t('settings.mcpEnabled')"
+                @update:model-value="(mcpEnabled: boolean) => save({ mcpEnabled })"
+              />
+            </SettingRow>
+            <template v-if="store.settings.mcpEnabled">
+              <SettingRow v-slot="{ id }" :label="t('settings.mcpPort')">
+                <input
+                  :id="id"
+                  class="field w-28 font-mono text-xs"
+                  inputmode="numeric"
+                  :value="store.settings.mcpPort"
+                  @change="saveMcpPort"
+                />
+              </SettingRow>
+              <SettingRow :label="t('settings.mcpAddress')" :hint="mcpUrl">
+                <button type="button" class="btn btn-quiet btn-sm" @click="copyMcp(mcpUrl)">{{ t("common.copy") }}</button>
+              </SettingRow>
+              <SettingRow :label="t('settings.mcpToken')" :hint="t('settings.mcpTokenHint')">
+                <button type="button" class="btn btn-quiet btn-sm" @click="copyMcp(store.settings.mcpToken)">{{ t("common.copy") }}</button>
+                <button type="button" class="btn btn-quiet btn-sm" @click="save({ mcpToken: '' })">{{ t("settings.mcpNewToken") }}</button>
+              </SettingRow>
+              <div class="px-4 py-3">
+                <div class="row-label">{{ t("settings.mcpClaude") }}</div>
+                <code class="selectable mt-1.5 block rounded-lg bg-raised px-3 py-2 font-mono text-xs break-all">{{ mcpCommand }}</code>
+                <div class="mt-2 flex justify-end">
+                  <button type="button" class="btn btn-quiet btn-sm" @click="copyMcp(mcpCommand)">{{ t("common.copy") }}</button>
+                </div>
+              </div>
+            </template>
           </div>
         </section>
 

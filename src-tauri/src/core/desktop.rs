@@ -530,7 +530,9 @@ fn xray_command(xray: &std::path::Path, config: &std::path::Path, assets: &std::
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     // If the app is killed or crashes, take Xray down with it: an orphaned
     // core would keep the proxy port busy for the next start. (On Windows a
-    // job object does the same, see `bind_to_app`.)
+    // job object does the same, see `bind_to_app`.) The signal comes when the
+    // *thread* that spawned the child ends, so children are spawned from the
+    // async runtime's long-lived workers only (see mcp.rs).
     #[cfg(target_os = "linux")]
     // SAFETY: prctl is async-signal-safe and touches no shared state.
     unsafe {

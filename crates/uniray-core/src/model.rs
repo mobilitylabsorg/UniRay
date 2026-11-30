@@ -277,6 +277,12 @@ pub struct Settings {
     pub auto_recover: bool,
     /// Look for a new version in the GitHub releases (not in the Play edition).
     pub check_updates: bool,
+    /// Serve MCP for AI agents on 127.0.0.1 (desktop): the corporate
+    /// networks' state and switches. See the app's mcp module.
+    pub mcp_enabled: bool,
+    pub mcp_port: u16,
+    /// What an agent sends as its bearer token; made when MCP is turned on.
+    pub mcp_token: String,
 }
 
 fn default_auto_update_hours() -> u32 {
@@ -352,6 +358,9 @@ impl Default for Settings {
             auto_failover: false,
             auto_recover: false,
             check_updates: true,
+            mcp_enabled: false,
+            mcp_port: 10819,
+            mcp_token: String::new(),
         }
     }
 }
