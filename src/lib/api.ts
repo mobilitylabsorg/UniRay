@@ -353,6 +353,9 @@ export const api = {
   corpCheckPoint: (setup: CheckPointSetup) => invoke<void>("corp_checkpoint", { setup }),
   corpSave: (update: CorpUpdate) => invoke<void>("corp_save", { update }),
   corpDelete: (id: string) => invoke<void>("corp_delete", { id }),
+  /** Turns a corporate network on or off now; with nothing running it comes
+   * up alone, without the VPN. */
+  corpSwitch: (id: string, on: boolean) => invoke<void>("corp_switch", { id, on }),
   connect: () => invoke<void>("connect"),
   disconnect: () => invoke<void>("disconnect"),
   testDelays: (ids?: string[]) => invoke<void>("test_delays", { ids: ids ?? null }),

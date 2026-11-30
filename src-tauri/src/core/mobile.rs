@@ -281,7 +281,9 @@ impl Running {
         None
     }
 
-    pub async fn start(app: &AppHandle, server: &Server, settings: &Settings, generation: u64) -> CmdResult<Self> {
+    /// Starts the tunnel for `server`, or for the corporate networks alone
+    /// (the VPN service only: stealth mode has none yet).
+    pub async fn start(app: &AppHandle, server: Option<&Server>, settings: &Settings, generation: u64) -> CmdResult<Self> {
         let settings = &super::with_provider_dns(app, settings).await;
         let files = run_files(app);
         for log in [&files.error_log, &files.access_log] {
@@ -315,11 +317,11 @@ impl Running {
         #[cfg(play_store)]
         let outcome = start_vpn_service(app, server, settings, &name, &metrics, &log).await;
         #[cfg(not(play_store))]
-        let outcome = if settings.stealth {
+        let outcome = if let (true, Some(server)) = (settings.stealth, server) {
             match start_stealth(app, server, settings, &name, &metrics, &log).await {
                 Err(err) if err.code == "noRoot" => {
                     logs::push(app, "[Info] stealth needs root, unavailable here; using the VPN service");
-                    start_vpn_service(app, server, settings, &name, &metrics, &log).await
+                    start_vpn_service(app, Some(server), settings, &name, &metrics, &log).await
                 }
                 other => other,
             }
@@ -337,7 +339,7 @@ impl Running {
         };
 
         let session = Session {
-            server_id: server.id.clone(),
+            server_id: server.map(|server| server.id.clone()).unwrap_or_default(),
             since: logs::now_secs(),
             metrics_socket: files.metrics.clone(),
             proxy_tags: proxy_tags.clone(),
@@ -370,6 +372,13 @@ impl Running {
     }
 }
 
+/// The names of the corporate networks that are on, for the notification.
+fn corp_names(app: &AppHandle) -> String {
+    let state = app.state::<App>();
+    let store = state.store.lock().unwrap();
+    store.data.corps.iter().filter(|corp| corp.enabled).map(|corp| corp.name.as_str()).collect::<Vec<_>>().join(", ")
+}
+
 /// The engines of the VPN mode accept the app's own uid (Xray runs inside the
 /// app), which the service vouches for over a socket only it and that engine
 /// know (the name is random, the abstract namespace is shared).
@@ -380,13 +389,16 @@ fn app_peers() -> Peers {
 /// Brings the tunnel up through the OS VPN service, the default path.
 async fn start_vpn_service(
     app: &AppHandle,
-    server: &Server,
+    server: Option<&Server>,
     settings: &Settings,
     name: &str,
     metrics: &str,
     log: &LogSink,
 ) -> CmdResult<Vec<String>> {
-    let engine_run = prepare_engine(app, server, settings).await?;
+    let engine_run = match server {
+        Some(server) => prepare_engine(app, server, settings).await?,
+        None => None,
+    };
     let corp_runs = super::prepare_corps(app, server, settings).await?;
     let runtime = Runtime {
         tun: Some(Tun::External { name: name.to_owned() }),
@@ -397,8 +409,17 @@ async fn start_vpn_service(
         engine: engine_run.as_ref().map(|run| run.runtime.clone()),
         corps: corp_runs.iter().map(|run| run.runtime.clone()).collect(),
     };
-    let mut built = config::build(server, settings, &runtime)?;
+    let mut built = match server {
+        Some(server) => config::build(server, settings, &runtime)?,
+        None => config::build_direct(settings, &runtime),
+    };
     apply_mobile_optimizations(&mut built.config);
+    // What the notification and the Quick Settings tile name: the server, or
+    // the corporate networks without one.
+    let (server_name, server_id) = match server {
+        Some(server) => (server.name.clone(), server.id.clone()),
+        None => (corp_names(app), String::new()),
+    };
     // Xray's built-in DNS resolves the servers over the configured DoH, straight
     // out the physical interface, so a resolver on the path cannot substitute
     // them. Go's own resolver still needs a plain IP; a public one when the
@@ -418,8 +439,8 @@ async fn start_vpn_service(
         mtu: config::MOBILE_TUN_MTU,
         routes: config::tunnel_routes(runtime.engines()),
         session_name: name.to_owned(),
-        server_name: server.name.clone(),
-        server_id: server.id.clone(),
+        server_name,
+        server_id,
         metrics_socket: metrics.to_owned(),
         proxy_tags: built.proxy_tags.clone(),
         keep_awake: settings.keep_awake,
@@ -618,7 +639,8 @@ pub async fn init_device(app: &AppHandle) {
             let mode = state.store.lock().unwrap().data.settings.mode;
             *state.connection.lock().unwrap() = ConnectionInfo {
                 status: Status::Connected,
-                server_id: Some(session.server_id),
+                // Empty for the corporate networks alone.
+                server_id: Some(session.server_id).filter(|id| !id.is_empty()),
                 mode,
                 since: Some(session.since),
                 ..Default::default()

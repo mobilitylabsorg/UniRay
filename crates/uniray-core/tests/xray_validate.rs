@@ -286,7 +286,9 @@ fn xray_accepts_generated_configs() {
         let runtime = Runtime { corps: several.clone(), ..runtime.clone() };
         let built = build(&servers[0], &settings[1], &runtime).unwrap();
         xray_accepts(&xray, &dir, &format!("three corporate networks (runtime #{runtime_index})"), &built.config);
-        checked += 1;
+        let alone = config::build_direct(&settings[1], &runtime);
+        xray_accepts(&xray, &dir, &format!("corporate networks without the VPN (runtime #{runtime_index})"), &alone.config);
+        checked += 2;
     }
 
     let refs: Vec<&Server> = servers.iter().collect();

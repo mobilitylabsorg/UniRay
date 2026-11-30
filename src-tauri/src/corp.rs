@@ -333,6 +333,34 @@ pub async fn corp_save(app: AppHandle, update: CorpUpdate) -> CmdResult<()> {
     Ok(())
 }
 
+/// Turns network `id` on or off now. With nothing running, turning one on
+/// connects the corporate networks alone, without the VPN; the last one off
+/// ends such a connection. A connection with the VPN takes it in or leaves it
+/// out.
+#[tauri::command]
+pub async fn corp_switch(app: AppHandle, id: String, on: bool) -> CmdResult<()> {
+    switch(&app, &id, on).await
+}
+
+pub async fn switch(app: &AppHandle, id: &str, on: bool) -> CmdResult<()> {
+    let changed = app
+        .state::<App>()
+        .update(|store| -> CmdResult<bool> {
+            let corp = find(&mut store.data.corps, id)?;
+            let changed = corp.enabled != on;
+            corp.enabled = on;
+            Ok(changed)
+        })
+        .map_err(CmdError::io)??;
+    emit_state(app);
+    let status = app.state::<App>().connection.lock().unwrap().status;
+    match status {
+        core::Status::Connected if changed => core::reconnect_if_connected(app).await,
+        core::Status::Disconnected if on => core::connect_corps(app).await,
+        _ => Ok(()),
+    }
+}
+
 #[tauri::command]
 pub async fn corp_delete(app: AppHandle, id: String) -> CmdResult<()> {
     let had = app

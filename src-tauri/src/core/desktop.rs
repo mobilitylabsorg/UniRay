@@ -79,7 +79,8 @@ impl Running {
         Some(self.mixed_port)
     }
 
-    pub async fn start(app: &AppHandle, server: &Server, settings: &Settings, generation: u64) -> CmdResult<Self> {
+    /// Starts the core for `server`, or for the corporate networks alone.
+    pub async fn start(app: &AppHandle, server: Option<&Server>, settings: &Settings, generation: u64) -> CmdResult<Self> {
         let settings = &super::with_provider_dns(app, settings).await;
         let state = app.state::<App>();
         let tun = settings.mode == Mode::Tun;
@@ -93,7 +94,10 @@ impl Running {
             return Err(CmdError::new("portBusy", format!("port {mixed_port} is already in use")));
         }
         let metrics_port = free_port()?;
-        let engine_run = prepare_engine(app, server, settings).await?;
+        let engine_run = match server {
+            Some(server) => prepare_engine(app, server, settings).await?,
+            None => None,
+        };
         let corp_runs = prepare_corps(app, server, settings).await?;
         let engines: Vec<&EngineRun> = engine_run.iter().chain(corp_runs.iter().map(|run| &run.engine)).collect();
 
@@ -105,7 +109,10 @@ impl Running {
             engine: engine_run.as_ref().map(|run| run.runtime.clone()),
             corps: corp_runs.iter().map(|run| run.runtime.clone()).collect(),
         };
-        let built = config::build(server, settings, &runtime)?;
+        let built = match server {
+            Some(server) => config::build(server, settings, &runtime)?,
+            None => config::build_direct(settings, &runtime),
+        };
         let config_path = state.paths.run_dir.join("config.json");
         let config_bytes = serde_json::to_vec(&built.config).map_err(|err| CmdError::core(err.to_string()))?;
         write_private(&config_path, &config_bytes).map_err(CmdError::io)?;

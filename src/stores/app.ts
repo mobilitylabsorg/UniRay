@@ -139,12 +139,18 @@ export const useAppStore = defineStore("app", () => {
     }
   }
 
+  /** The VPN itself is up: a connection with its server, not the corporate
+   * networks alone. */
+  const vpnOn = computed(() => status.value === "connected" && connection.value?.serverId != null);
+
+  /** The main switch: the VPN with the corporate networks that are on, or
+   * all of it off. With the corporate networks up alone it adds the VPN. */
   async function toggleConnection() {
-    if (status.value === "disconnected") {
+    if (vpnOn.value) {
+      await api.disconnect();
+    } else if (status.value === "disconnected" || status.value === "connected") {
       // A failed attempt is shown on the home screen from the connection state.
       await api.connect().catch(() => undefined);
-    } else if (status.value === "connected") {
-      await api.disconnect();
     }
   }
 
@@ -199,6 +205,7 @@ export const useAppStore = defineStore("app", () => {
     dismiss,
     describe,
     run,
+    vpnOn,
     toggleConnection,
     takeDeepLinks,
     saveSettings,

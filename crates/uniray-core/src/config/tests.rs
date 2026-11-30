@@ -696,6 +696,21 @@ fn corp_network_goes_ahead_of_the_preset() {
 }
 
 #[test]
+fn corporate_networks_without_the_vpn() {
+    let settings = Settings { tls_fragment: true, ..Settings::default() };
+    let runtime = Runtime { corps: vec![corp(None)], ..proxy_runtime() };
+    let config = build_direct(&settings, &runtime).config;
+    let outbounds = config["outbounds"].as_array().unwrap();
+    // The proxy's place goes straight out, unfragmented.
+    let main = outbounds.iter().find(|outbound| outbound["tag"] == "proxy").unwrap();
+    assert_eq!(main["protocol"], "freedom");
+    assert!(main["streamSettings"]["sockopt"]["dialerProxy"].is_null());
+    assert!(outbounds.iter().any(|outbound| outbound["tag"] == "corp"));
+    let rules = config["routing"]["rules"].as_array().unwrap();
+    assert!(rules.iter().any(|rule| rule["outboundTag"] == "corp" && rule["ip"] == json!(["192.168.254.0/24", "10.99.0.0/24"])));
+}
+
+#[test]
 fn two_corp_networks_at_once() {
     let server = parse_link(VLESS_IP).unwrap();
     let second = Corp {

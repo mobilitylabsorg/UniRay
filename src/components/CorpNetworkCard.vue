@@ -141,6 +141,11 @@ async function save(enabled = corp.value?.enabled ?? true) {
   saving.value = false;
 }
 
+/** On or off now, as the switch under the main one (see corp_switch). */
+async function switchOn(on: boolean) {
+  await store.run(() => api.corpSwitch(props.corp.id, on));
+}
+
 async function remove() {
   await store.run(() => api.corpDelete(props.corp.id));
 }
@@ -214,7 +219,7 @@ const viaLabel = computed(() => {
 
   <div v-if="corp" class="card group-card overflow-hidden">
     <div class="row pr-2">
-      <ToggleSwitch :model-value="corp.enabled" :label="corp.name" @update:model-value="(on: boolean) => save(on)" />
+      <ToggleSwitch :model-value="corp.enabled" :label="corp.name" @update:model-value="switchOn" />
       <div class="min-w-0 flex-1">
         <div class="truncate font-medium">{{ corp.name }}</div>
         <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted">

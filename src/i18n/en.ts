@@ -29,6 +29,7 @@ const en: typeof ru = {
     disconnecting: "Disconnecting…",
   },
   home: {
+    corpOnly: "Corporate networks only",
     connect: "Connect",
     disconnect: "Disconnect",
     noServer: "No server selected",
@@ -427,6 +428,7 @@ const en: typeof ru = {
     backupRestored: "Settings and servers restored successfully",
   },
   errors: {
+    noCorp: "No corporate network is on",
     update: "Could not update",
     updateManual: "This copy does not update itself: download the new version",
     corpVia: "Cannot connect the corporate network",

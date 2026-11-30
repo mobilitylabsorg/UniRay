@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { RouterLink } from "vue-router";
 
-import type { Mode } from "../lib/api";
+import { api, type Mode } from "../lib/api";
 import { formatDuration, formatSpeed } from "../lib/format";
 import { dedupeParts, parseServerName, protocolName } from "../lib/serverName";
 import { useAppStore } from "../stores/app";
@@ -13,6 +13,7 @@ import ServerAvatar from "./ServerAvatar.vue";
 import ServerTitle from "./ServerTitle.vue";
 import ServiceCheckModal from "./ServiceCheckModal.vue";
 import SpeedTestModal from "./SpeedTestModal.vue";
+import ToggleSwitch from "./ToggleSwitch.vue";
 import TrafficChart from "./TrafficChart.vue";
 
 /**
@@ -48,7 +49,11 @@ onMounted(() => {
 onBeforeUnmount(() => clearInterval(ticker));
 
 const busy = computed(() => store.status === "connecting" || store.status === "disconnecting");
+/** Something is up: the VPN, or the corporate networks alone. */
 const connected = computed(() => store.status === "connected");
+/** The main switch is about the VPN itself. */
+const vpnOn = computed(() => store.vpnOn);
+const corpOnly = computed(() => connected.value && !vpnOn.value);
 const uptime = computed(() => {
   const since = store.connection?.since;
   return connected.value && since ? formatDuration(now.value / 1000 - since) : null;
@@ -71,25 +76,33 @@ const error = computed(() => (store.connection?.error ? store.describe(store.con
 const ARC = 433.5;
 const RING_MAX_KB = (100 * 1024) / 8;
 const arcOffset = computed(() => {
-  if (!connected.value) return ARC;
+  if (!vpnOn.value) return ARC;
   const kb = store.traffic.downSpeed / 1024;
   const share = Math.min(1, Math.log10(1 + kb) / Math.log10(1 + RING_MAX_KB));
   return ARC * (1 - share);
 });
 
-/** The corporate network and the mode; under the switch on a phone, with
- * the check too in the wide pane. */
+/** The mode; under the switch on a phone, with the check too in the wide pane. */
 const mode = computed(() => store.tunSupported && store.settings !== null);
-/** The corporate networks' tunnels of this connection, with their names. */
+/** The corporate networks under the switch, each with its own: on with the
+ * VPN, or up alone without it. Their tunnels' state while running. */
 const corps = computed(() => {
-  if (!connected.value) return [];
-  const networks = store.snapshot?.corps ?? [];
-  return Object.entries(store.connection?.corps ?? {}).map(([id, status]) => ({
-    id,
-    ...status,
-    name: networks.find((network) => network.id === id)?.name ?? t("corp.title"),
+  if (!store.snapshot?.corpAvailable) return [];
+  const running = connected.value ? (store.connection?.corps ?? {}) : {};
+  return (store.snapshot?.corps ?? []).map((network) => ({
+    id: network.id,
+    name: network.name,
+    enabled: network.enabled,
+    status: running[network.id] ?? null,
+    where: network.kind === "checkPoint" ? "Check Point" : "OpenVPN",
   }));
 });
+const switching = ref<string | null>(null);
+async function switchCorp(id: string, on: boolean) {
+  switching.value = id;
+  await store.run(() => api.corpSwitch(id, on));
+  switching.value = null;
+}
 const CORP_DOT = { connecting: "bg-muted animate-pulse", up: "bg-accent", down: "bg-danger" } as const;
 
 const MODES: { value: Mode; label: string }[] = [
@@ -102,7 +115,7 @@ const MODES: { value: Mode; label: string }[] = [
   <!-- side: the left pane of a wide window. phone: the top of a phone's page,
        the switch in the middle of the screen while scrolled to the top.
        full: a TV's whole screen, the switch in the middle of it. -->
-  <section class="pane" :class="[layout, { on: connected }]">
+  <section class="pane" :class="[layout, { on: vpnOn }]">
     <div v-if="full" class="top">
       <template v-if="connected">
         <TrafficChart />
@@ -131,21 +144,21 @@ const MODES: { value: Mode; label: string }[] = [
       <button
         class="power"
         :disabled="busy || !server"
-        :aria-label="connected ? t('home.disconnect') : t('home.connect')"
+        :aria-label="vpnOn ? t('home.disconnect') : t('home.connect')"
         data-autofocus
         @click="store.toggleConnection()"
       >
         <AppIcon name="power" :size="52" />
       </button>
       <div class="dial-speed tabular-nums">
-        <template v-if="connected">↓ {{ formatSpeed(store.traffic.downSpeed) }}</template>
+        <template v-if="vpnOn">↓ {{ formatSpeed(store.traffic.downSpeed) }}</template>
       </div>
     </div>
 
     <div class="bottom">
       <div class="info">
         <div class="status" aria-live="polite">
-          <b>{{ t(`status.${store.status}`) }}</b>
+          <b>{{ corpOnly ? t("home.corpOnly") : t(`status.${store.status}`) }}</b>
           <span class="tabular-nums text-muted">{{ uptime ?? " " }}</span>
         </div>
 
@@ -177,24 +190,38 @@ const MODES: { value: Mode; label: string }[] = [
       </div>
 
       <div class="rest">
+        <!-- The corporate networks, each with its own switch. -->
+        <div v-if="corps.length" class="section lines">
+          <div v-for="corp in corps" :key="corp.id" class="sline">
+            <span
+              class="size-2 shrink-0 rounded-full"
+              :class="corp.status ? CORP_DOT[corp.status.state] : 'bg-line'"
+              aria-hidden="true"
+            />
+            <RouterLink to="/routing" class="sline-body link-plain">
+              <div class="sline-title">{{ corp.name }}</div>
+              <div class="sline-text">
+                <template v-if="corp.status">
+                  {{ t(`corp.state.${corp.status.state}`) }}<template v-if="corp.status.address"> · {{ corp.status.address }}</template>
+                </template>
+                <template v-else>{{ corp.where }}</template>
+              </div>
+            </RouterLink>
+            <ToggleSwitch
+              :model-value="corp.enabled"
+              :label="corp.name"
+              :disabled="busy || switching !== null"
+              @update:model-value="(on: boolean) => switchCorp(corp.id, on)"
+            />
+          </div>
+        </div>
+
         <TrafficChart v-if="!full && connected" class="section" />
 
-        <!-- The check and the corporate network while connected, a hint
-             otherwise; the mode either way. -->
-        <div v-if="!connected || !full || corps.length || mode" class="section" :class="{ lines: connected }">
+        <!-- The check while connected, a hint otherwise; the mode either way. -->
+        <div v-if="!connected || !full || mode" class="section" :class="{ lines: connected }">
           <template v-if="connected">
             <ConnectionCheck v-if="!full" />
-
-            <RouterLink v-for="corp in corps" :key="corp.id" to="/routing" class="sline link">
-              <span class="size-2 shrink-0 rounded-full" :class="CORP_DOT[corp.state]" aria-hidden="true" />
-              <div class="sline-body">
-                <div class="sline-title">{{ corps.length > 1 ? corp.name : t("corp.title") }}</div>
-                <div class="sline-text">
-                  {{ t(`corp.state.${corp.state}`) }}<template v-if="corp.address"> · {{ corp.address }}</template>
-                </div>
-              </div>
-              <AppIcon name="chevron" :size="20" class="shrink-0 text-muted" />
-            </RouterLink>
           </template>
           <p v-else class="hint">{{ busy ? t(`status.${store.status}`) : t(full ? "home.pickHintTab" : "home.pickHint") }}</p>
 
@@ -411,6 +438,13 @@ button.current:hover {
 }
 .sline.link {
   border-radius: 0.625rem;
+}
+.link-plain {
+  color: inherit;
+  text-decoration: none;
+}
+.link-plain:hover .sline-title {
+  color: var(--color-accent);
 }
 .sline.link:hover .sline-title {
   color: var(--color-accent);

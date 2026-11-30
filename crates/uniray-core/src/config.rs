@@ -200,6 +200,17 @@ pub struct Built {
     pub proxy_tags: Vec<String>,
 }
 
+/// The config without a VPN server: only the corporate networks
+/// (`runtime.corps`) go anywhere but straight out. The main outbound is
+/// `freedom` under the proxy's tag, so the routing stays as with a server.
+pub fn build_direct(settings: &Settings, runtime: &Runtime) -> Built {
+    let ip_strategy = if settings.ipv6 { "UseIP" } else { "UseIPv4" };
+    // Fragmenting would apply to all the direct traffic, not to one server's.
+    let settings = Settings { tls_fragment: false, ..settings.clone() };
+    let direct = json!({ "protocol": "freedom", "streamSettings": { "sockopt": { "domainStrategy": ip_strategy } } });
+    from_outbound(&direct, &settings, runtime, None)
+}
+
 pub fn build(server: &Server, settings: &Settings, runtime: &Runtime) -> Result<Built> {
     match &server.source {
         ServerSource::Outbound(outbound) => Ok(from_outbound(outbound, settings, runtime, None)),
