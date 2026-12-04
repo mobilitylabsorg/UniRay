@@ -45,7 +45,9 @@ fn interface_name(configured: &str) -> String {
     // the configured number (9 by default) up.
     #[cfg(target_os = "macos")]
     {
-        let first: u32 = name.strip_prefix("utun").and_then(|unit| unit.parse().ok()).unwrap_or(9);
+        // Any case: Xray takes the lower-case name only.
+        let lower = name.to_ascii_lowercase();
+        let first: u32 = lower.strip_prefix("utun").and_then(|unit| unit.parse().ok()).unwrap_or(9);
         let free = (first..first + 64).map(|unit| format!("utun{unit}")).find(|candidate| !interface_exists(candidate));
         return free.unwrap_or_else(|| format!("utun{first}"));
     }
