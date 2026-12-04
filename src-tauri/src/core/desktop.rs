@@ -40,11 +40,25 @@ fn interface_name(configured: &str) -> String {
     let name = configured.trim();
     let name = if name.is_empty() { uniray_core::config::DEFAULT_INTERFACE_NAME } else { name };
     // macOS requires utunN; any other name makes the interface fail to come up.
+    // A utunN another VPN holds, or one a run that did not stop still holds,
+    // fails Xray's start with "resource busy": take the first free one from
+    // the configured number (9 by default) up.
     #[cfg(target_os = "macos")]
-    if !name.starts_with("utun") {
-        return "utun9".into();
+    {
+        let first: u32 = name.strip_prefix("utun").and_then(|unit| unit.parse().ok()).unwrap_or(9);
+        let free = (first..first + 64).map(|unit| format!("utun{unit}")).find(|candidate| !interface_exists(candidate));
+        return free.unwrap_or_else(|| format!("utun{first}"));
     }
+    #[cfg(not(target_os = "macos"))]
     name.chars().take(15).collect()
+}
+
+/// An interface of this name exists already.
+#[cfg(target_os = "macos")]
+fn interface_exists(name: &str) -> bool {
+    let Ok(name) = std::ffi::CString::new(name) else { return false };
+    // SAFETY: a valid C string; if_nametoindex only reads it.
+    unsafe { libc::if_nametoindex(name.as_ptr()) != 0 }
 }
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
 /// TUN start includes the user typing a password into the polkit prompt.
