@@ -206,6 +206,16 @@ mod unix {
             let config = PathBuf::from(config);
             thread::spawn(move || system_dns::point_at_tunnel(&config));
         }
+        // macOS: what the network services had is kept next to the stop file,
+        // so a helper that died without putting it back has the next one do it.
+        #[cfg(target_os = "macos")]
+        let dns_state = detached.as_ref().map(|detached| detached.stop_file.with_extension("dns"));
+        #[cfg(target_os = "macos")]
+        let dns_thread = dns_state.clone().map(|state| {
+            system_dns::restore(&state);
+            let config = PathBuf::from(config);
+            thread::spawn(move || system_dns::point_at_tunnel(&config, &state))
+        });
 
         let code = loop {
             match child.try_wait() {
@@ -228,6 +238,11 @@ mod unix {
             thread::sleep(POLL);
         };
         engines.iter_mut().for_each(stop_engine);
+        #[cfg(target_os = "macos")]
+        if let (Some(thread), Some(state)) = (dns_thread, &dns_state) {
+            let _ = thread.join();
+            system_dns::restore(state);
+        }
         if let Some(detached) = &detached {
             let _ = std::fs::remove_file(&detached.stop_file);
         }
@@ -279,6 +294,117 @@ mod unix {
                 }
             }
             eprintln!("uniray-helper: the system's DNS goes into {name}");
+        }
+
+        /// The TUN inbound's interface and its DNS address in Xray's config.
+        fn tun_dns(config: &Path) -> Option<(String, String)> {
+            let config: serde_json::Value = serde_json::from_slice(&std::fs::read(config).ok()?).ok()?;
+            let tun = config["inbounds"].as_array()?.iter().find(|inbound| inbound["protocol"] == "tun")?;
+            let name = tun["settings"]["name"].as_str()?.to_owned();
+            let server = tun["settings"]["dns"].as_array()?.first()?.as_str()?.to_owned();
+            Some((name, server))
+        }
+    }
+
+    /// macOS: the system's DNS into the tunnel, for the same reason as on
+    /// Linux (a resolver in the local network is asked past the tunnel). The
+    /// enabled network services get the TUN interface's DNS address from
+    /// Xray's config (routed into the tunnel, answered by the DNS hijack) with
+    /// networksetup; what they had is written to `state` first and put back
+    /// when the run ends. The address is a public resolver too, so should the
+    /// putting back never happen, the network still resolves.
+    #[cfg(target_os = "macos")]
+    mod system_dns {
+        use std::path::Path;
+        use std::process::{Command, Stdio};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        use super::{Ordering, STOP};
+
+        pub fn point_at_tunnel(config: &Path, state: &Path) {
+            let Some((name, server)) = tun_dns(config) else { return };
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !interface_exists(&name) {
+                if Instant::now() > deadline || STOP.load(Ordering::SeqCst) {
+                    eprintln!("uniray-helper: {name} did not appear; the system's DNS is left as it is");
+                    return;
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+            let services = services();
+            let saved: Vec<(String, Vec<String>)> =
+                services.iter().map(|service| (service.clone(), dns_servers(service))).collect();
+            let Ok(text) = serde_json::to_vec(&saved) else { return };
+            if let Err(err) = std::fs::write(state, text) {
+                eprintln!("uniray-helper: cannot keep the network's DNS ({err}); the system's DNS is left as it is");
+                return;
+            }
+            for service in &services {
+                networksetup(&["-setdnsservers", service, &server]);
+            }
+            eprintln!("uniray-helper: the system's DNS goes into {name} ({})", services.join(", "));
+        }
+
+        /// Puts back the DNS servers `state` kept, if any, and removes it.
+        pub fn restore(state: &Path) {
+            let Ok(text) = std::fs::read(state) else { return };
+            let saved: Vec<(String, Vec<String>)> = serde_json::from_slice(&text).unwrap_or_default();
+            for (service, servers) in &saved {
+                let mut args = vec!["-setdnsservers", service.as_str()];
+                if servers.is_empty() {
+                    // From DHCP, as before.
+                    args.push("Empty");
+                } else {
+                    args.extend(servers.iter().map(String::as_str));
+                }
+                networksetup(&args);
+            }
+            let _ = std::fs::remove_file(state);
+        }
+
+        /// The enabled network services (Wi-Fi, Ethernet, …).
+        fn services() -> Vec<String> {
+            let Some(text) = output(&["-listallnetworkservices"]) else { return Vec::new() };
+            text.lines()
+                .skip(1) // "An asterisk (*) denotes that a network service is disabled."
+                .filter(|line| !line.trim().is_empty() && !line.starts_with('*'))
+                .map(str::to_owned)
+                .collect()
+        }
+
+        /// A service's own DNS servers; none when it takes them from DHCP.
+        fn dns_servers(service: &str) -> Vec<String> {
+            output(&["-getdnsservers", service])
+                .unwrap_or_default()
+                .lines()
+                .map(str::trim)
+                .filter(|line| line.parse::<std::net::IpAddr>().is_ok())
+                .map(str::to_owned)
+                .collect()
+        }
+
+        fn output(args: &[&str]) -> Option<String> {
+            let output = Command::new("/usr/sbin/networksetup").args(args).stdin(Stdio::null()).output().ok()?;
+            output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+        }
+
+        fn networksetup(args: &[&str]) {
+            match Command::new("/usr/sbin/networksetup").args(args).stdin(Stdio::null()).output() {
+                Ok(output) if output.status.success() => {}
+                Ok(output) => eprintln!(
+                    "uniray-helper: networksetup {}: {}",
+                    args.join(" "),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+                Err(err) => eprintln!("uniray-helper: networksetup: {err}"),
+            }
+        }
+
+        fn interface_exists(name: &str) -> bool {
+            let Ok(name) = std::ffi::CString::new(name) else { return false };
+            // SAFETY: a valid C string; if_nametoindex only reads it.
+            unsafe { libc::if_nametoindex(name.as_ptr()) != 0 }
         }
 
         /// The TUN inbound's interface and its DNS address in Xray's config.
