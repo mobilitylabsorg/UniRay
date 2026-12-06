@@ -49,7 +49,7 @@ func startCP(config *CPConfig, dir string) (Upstream, error) {
 		}
 	}
 
-	child := tunnelChild{name: "uniray-cp", label: "Check Point", command: func(channel *ovpnChannel) (*exec.Cmd, string, func(), error) {
+	child := tunnelChild{name: "uniray-cp", label: "Check Point", command: func(channel *ovpnChannel, _ string) (*exec.Cmd, string, func(), error) {
 		var files []string
 		cleanup := func() {
 			for _, file := range files {

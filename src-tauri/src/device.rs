@@ -99,12 +99,35 @@ fn os_version() -> String {
     format!("{}.{}.{}", info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber)
 }
 
-#[cfg(all(desktop, not(any(target_os = "linux", windows))))]
+#[cfg(target_os = "macos")]
+fn sysctl_string(key: &str) -> String {
+    std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", key])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
+#[cfg(target_os = "macos")]
+fn os_version() -> String {
+    sysctl_string("kern.osproductversion")
+}
+
+#[cfg(target_os = "macos")]
+fn model() -> String {
+    sysctl_string("hw.model")
+}
+
+#[cfg(all(desktop, not(any(target_os = "linux", target_os = "macos", windows))))]
 fn os_version() -> String {
     String::new()
 }
 
-#[cfg(all(desktop, not(target_os = "linux")))]
+#[cfg(all(desktop, not(any(target_os = "linux", target_os = "macos"))))]
 fn model() -> String {
     std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default()
 }

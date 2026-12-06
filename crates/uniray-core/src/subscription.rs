@@ -136,6 +136,7 @@ pub fn reconcile(old: &[Server], mut new: Vec<Server>, subscription_id: &str) ->
     let same = |a: &Server, b: &Server| {
         (a.link.is_some() && a.link == b.link)
             || (a.name == b.name && a.protocol == b.protocol && a.address == b.address && a.port == b.port)
+            || (a.address.is_empty() && matches!(a.source, ServerSource::Config(_)) && a.source == b.source)
     };
     let mut claimed = HashSet::new();
     for server in &mut new {
@@ -156,7 +157,7 @@ pub fn reconcile(old: &[Server], mut new: Vec<Server>, subscription_id: &str) ->
 /// JSON Xray config (or an array of them), or base64 of either. Returns the
 /// servers and the entries that could not be imported.
 pub fn parse_body(body: &str) -> (Vec<Server>, Vec<String>) {
-    let body = body.trim().trim_start_matches('\u{feff}');
+    let body = body.trim().trim_start_matches('\u{feff}').trim_start();
     if let Some(parsed) = parse_plain(body) {
         return parsed;
     }
@@ -166,6 +167,7 @@ pub fn parse_body(body: &str) -> (Vec<Server>, Vec<String>) {
 }
 
 fn parse_plain(text: &str) -> Option<(Vec<Server>, Vec<String>)> {
+    let text = text.trim_start_matches('\u{feff}').trim_start();
     // A pasted WireGuard/AmneziaWG `.conf` starts with `[Interface]`, which
     // is not JSON: only text that parses as JSON is taken for a config.
     if let Some(doc) = (text.starts_with('[') || text.starts_with('{'))
@@ -203,23 +205,24 @@ fn config_server(mut config: Value) -> Result<Server> {
                 .to_owned(),
         );
     }
-    let outbound = config["outbounds"]
-        .as_array()
-        .and_then(|outbounds| outbounds.first())
+    let outbounds = config["outbounds"].as_array().filter(|values| !values.is_empty())
         .ok_or_else(|| Error::InvalidConfig("no outbounds".into()))?;
-
-    // Both the flat settings and the legacy `vnext`/`servers` wrappers occur.
-    let settings = &outbound["settings"];
-    let endpoint = [settings, &settings["vnext"][0], &settings["servers"][0]]
-        .into_iter()
-        .find(|candidate| candidate["address"].is_string());
+    // Direct, DNS and block outbounds can precede the actual server. Delay
+    // tests and the server list need a dialable endpoint in that case.
+    fn endpoint(outbound: &Value) -> Option<&Value> {
+        let settings = &outbound["settings"];
+        [settings, &settings["vnext"][0], &settings["servers"][0]].into_iter()
+            .find(|entry| entry["address"].is_string())
+    }
+    let outbound = outbounds.iter().find(|o| endpoint(o).is_some()).unwrap_or(&outbounds[0]);
+    let endpoint = endpoint(outbound);
     let address = endpoint
         .and_then(|endpoint| endpoint["address"].as_str())
         .unwrap_or_default()
         .to_owned();
     let port = endpoint
-        .and_then(|endpoint| endpoint["port"].as_u64())
-        .and_then(|port| u16::try_from(port).ok())
+        .and_then(|endpoint| endpoint["port"].as_u64().and_then(|port| u16::try_from(port).ok())
+            .or_else(|| endpoint["port"].as_str()?.parse().ok()))
         .unwrap_or(0);
 
     let stream = &outbound["streamSettings"];

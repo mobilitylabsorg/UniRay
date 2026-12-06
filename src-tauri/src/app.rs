@@ -134,6 +134,7 @@ pub struct Snapshot {
     pub corps: Vec<crate::corp::CorpView>,
     /// This build can run corporate networks.
     pub corp_available: bool,
+    pub kill_switch_armed: bool,
     /// What it can run it with.
     pub corp_kinds: Vec<uniray_core::corp::CorpKind>,
 }
@@ -161,6 +162,10 @@ pub fn snapshot(app: &AppHandle) -> Snapshot {
         features: crate::edition::FEATURES,
         corps: store.data.corps.iter().map(crate::corp::CorpView::of).collect(),
         corp_available: crate::corp::available(app),
+        #[cfg(target_os = "macos")]
+        kill_switch_armed: crate::core::kill_switch::armed(),
+        #[cfg(not(target_os = "macos"))]
+        kill_switch_armed: false,
         corp_kinds: crate::corp::kinds(app),
     }
 }

@@ -74,6 +74,7 @@ export interface Settings {
   sendHwid: boolean;
   logLevel: string;
   interfaceName: string;
+  killSwitch: boolean;
   perApp: { mode: PerAppMode; packages: string[] };
   stealth: boolean;
   stealthRootTun: boolean;
@@ -256,6 +257,7 @@ export interface Snapshot {
   corps: CorpNetwork[];
   /** This build can run corporate networks (desktop for now). */
   corpAvailable: boolean;
+  killSwitchArmed: boolean;
   /** What it can run it with. */
   corpKinds: CorpKind[];
 }
@@ -369,6 +371,7 @@ export const api = {
   updateSubscription: (id: string) => invoke<ImportReport>("update_subscription", { id }),
   updateAllSubscriptions: () => invoke<ImportReport[]>("update_all_subscriptions"),
   deleteSubscription: (id: string) => invoke<void>("delete_subscription", { id }),
+  setKillSwitch: (enabled: boolean) => invoke<void>("set_kill_switch", { enabled }),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
   /** An OpenVPN profile with the key files it names, as [name, text] pairs:
    * a new network, or the profile of network `id`. */

@@ -99,9 +99,10 @@ type tunnelChild struct {
 	name string
 	// The tunnel's protocol, for errors the user sees.
 	label string
-	// command is its command line for one session on `channel`, what to
-	// write to its stdin, and what to remove once the session is over.
-	command func(channel *ovpnChannel) (cmd *exec.Cmd, input string, cleanup func(), err error)
+	// Set for an OpenVPN session that may ask for a fresh login code.
+	otp *totp
+	// A new session on channel, optionally answering a CRV1 challenge.
+	command func(channel *ovpnChannel, cookie string) (cmd *exec.Cmd, input string, cleanup func(), err error)
 }
 
 // ovpnStack is the userspace network stack on the tunnel's address.
@@ -115,6 +116,9 @@ func startOVPN(config *OVPNConfig, dir string) (Upstream, error) {
 	if config.Binary == "" || config.Profile == "" {
 		return nil, errors.New("the config has no uniray-ovpn binary or profile")
 	}
+	if strings.ContainsAny(config.Username+config.Password, "\r\n") {
+		return nil, errors.New("an OpenVPN credential contains a line break")
+	}
 	var otp *totp
 	if config.OTPSecret != "" && config.OTPMode != "" {
 		var err error
@@ -123,19 +127,7 @@ func startOVPN(config *OVPNConfig, dir string) (Upstream, error) {
 		}
 		otp.remember(dir)
 	}
-	child := tunnelChild{name: "uniray-ovpn", label: "OpenVPN", command: func(channel *ovpnChannel) (*exec.Cmd, string, func(), error) {
-		// A fresh code for each login.
-		password, response := config.Password, ""
-		if otp != nil {
-			code := otp.next()
-			response = code
-			switch config.OTPMode {
-			case "code":
-				password = code
-			case "append":
-				password += code
-			}
-		}
+	child := tunnelChild{name: "uniray-ovpn", label: "OpenVPN", otp: otp, command: func(channel *ovpnChannel, cookie string) (*exec.Cmd, string, func(), error) {
 		// uniray-ovpn removes the profile once read; cleanup, if it never does.
 		profile := filepath.Join(dir, "ovpn-"+randomHex(8)+".ovpn")
 		if err := os.WriteFile(profile, []byte(config.Profile), 0o600); err != nil {
@@ -148,7 +140,10 @@ func startOVPN(config *OVPNConfig, dir string) (Upstream, error) {
 				args = append(args, "--proto", config.Proto)
 			}
 		}
-		input := config.Username + "\n" + password + "\n" + response + "\n"
+		if otp != nil {
+			args = append(args, "--otp-mode", config.OTPMode)
+		}
+		input := config.Username + "\n" + config.Password + "\n" + cookie + "\n"
 		if channel.token != "" {
 			input += channel.token + "\n"
 		}
@@ -169,7 +164,18 @@ func (u *ovpnUpstream) run() {
 	retry := ovpnRetryMin
 	for !u.closing.Load() {
 		started := time.Now()
-		err := u.session()
+		err := u.session("")
+		var challenge *ovpnChallenge
+		if errors.As(err, &challenge) && !u.closing.Load() {
+			if u.child.otp == nil {
+				err = &ovpnRefused{"the server asks for a one-time code, and none is set"}
+			} else {
+				err = u.session(challenge.cookie)
+				if errors.As(err, &challenge) {
+					err = &ovpnRefused{"the server requested another one-time code after the challenge response"}
+				}
+			}
+		}
 		if u.closing.Load() {
 			return
 		}
@@ -198,8 +204,13 @@ type ovpnRefused struct{ message string }
 
 func (e *ovpnRefused) Error() string { return e.message }
 
-// session runs the child until it exits.
-func (u *ovpnUpstream) session() error {
+// The opaque CRV1 cookie travels only on the private pipes.
+type ovpnChallenge struct{ cookie string }
+
+func (*ovpnChallenge) Error() string { return "dynamic challenge" }
+
+// session creates a fresh OpenVPN client, including for the CRV1 response.
+func (u *ovpnUpstream) session(cookie string) error {
 	channel, err := openPackets()
 	if err != nil {
 		return fmt.Errorf("packet socket: %w", err)
@@ -208,7 +219,7 @@ func (u *ovpnUpstream) session() error {
 	defer packets.Close()
 	defer channel.release()
 
-	cmd, input, cleanup, err := u.child.command(channel)
+	cmd, input, cleanup, err := u.child.command(channel, cookie)
 	if err != nil {
 		return err
 	}
@@ -248,7 +259,7 @@ func (u *ovpnUpstream) session() error {
 	}
 
 	go u.fromServer(packets)
-	refused := u.follow(stdout, packets, func() { stdin.Close() })
+	refused := u.follow(stdout, packets, stdin)
 	waitErr := cmd.Wait()
 	close(stopped)
 	u.update(func() { u.setStack(nil) })
@@ -263,8 +274,8 @@ func (u *ovpnUpstream) session() error {
 
 // follow reads uniray-ovpn's lines until it exits: the tunnel's settings,
 // then "connected" each time the tunnel is up. Returns its "error", if any;
-// after one it is told to stop with `quit`, should it not have already.
-func (u *ovpnUpstream) follow(stdout io.Reader, packets ovpnPackets, quit func()) error {
+// its stdin closes on refusal. A CRV1 challenge ends this client normally.
+func (u *ovpnUpstream) follow(stdout io.Reader, packets ovpnPackets, stdin io.WriteCloser) error {
 	lines := bufio.NewScanner(stdout)
 	var pending OVPNSettings
 	var refused error
@@ -296,9 +307,22 @@ func (u *ovpnUpstream) follow(stdout io.Reader, packets ovpnPackets, quit func()
 			}
 		case "reconnecting":
 			logf("Warning", "%s: reconnecting", corpLabel)
+		case "otp":
+			if u.child.otp == nil {
+				refused = &ovpnRefused{"no one-time code is configured"}
+				stdin.Close()
+			} else if code := u.child.otp.next(u.stop); code != "" {
+				fmt.Fprintln(stdin, code)
+			}
+		case "challenge":
+			if strings.HasPrefix(value, "CRV1:") {
+				refused = &ovpnChallenge{cookie: value}
+			} else {
+				refused = &ovpnRefused{"invalid dynamic challenge"}
+			}
 		case "error":
 			refused = &ovpnRefused{message: value}
-			quit()
+			stdin.Close()
 		}
 	}
 	return refused

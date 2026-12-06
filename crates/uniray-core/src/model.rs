@@ -175,6 +175,8 @@ pub struct PerApp {
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub mode: Mode,
+    /// Keep macOS PF protection armed across TUN failures and reconnects.
+    pub kill_switch: bool,
     /// Port of the local SOCKS/HTTP inbound.
     pub mixed_port: u16,
     /// Listen on all interfaces instead of loopback.
@@ -334,6 +336,7 @@ impl Default for Settings {
             ipv6: false,
             send_hwid: true,
             log_level: "warning".into(),
+            kill_switch: false,
             interface_name: crate::config::DEFAULT_INTERFACE_NAME.into(),
             per_app: PerApp::default(),
             stealth: false,

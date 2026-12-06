@@ -2,6 +2,9 @@
 //! (a child process on desktop, the VPN service on mobile); this one keeps the
 //! status the UI shows consistent with it.
 
+#[cfg(target_os = "macos")]
+pub(crate) mod kill_switch;
+
 #[cfg(desktop)]
 mod desktop;
 #[cfg(desktop)]
@@ -219,7 +222,16 @@ pub(crate) async fn prepare_corps(app: &AppHandle, server: Option<&Server>, sett
         };
         let (ipv6, port) = (settings.ipv6, free_port()?);
         let name = corp.name.clone();
-        let run = tauri::async_runtime::spawn_blocking(move || uniray_core::corp::prepare(&corp, port, ipv6, &binary, way))
+        #[cfg(target_os = "macos")]
+        let cached_ip = if settings.kill_switch && kill_switch::armed() && matches!(way, Way::Direct) {
+            let allow_v6 = ipv6 && corp.kind == uniray_core::corp::CorpKind::OpenVpn;
+            corp.info().ok().and_then(|info| kill_switch::cached_ip(&state.paths.run_dir, &info.host, allow_v6))
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "macos"))]
+        let cached_ip = None;
+        let run = tauri::async_runtime::spawn_blocking(move || uniray_core::corp::prepare_at(&corp, port, ipv6, &binary, way, cached_ip))
             .await
             .map_err(|err| CmdError::core(err.to_string()))?
             .map_err(|err| CmdError::new("corpVia", format!("{name}: {err}")))?;

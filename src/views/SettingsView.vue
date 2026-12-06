@@ -363,6 +363,7 @@ const proxyAddress = computed(() => `socks5://127.0.0.1:${store.settings?.mixedP
               :key="mode"
               role="radio"
               :aria-checked="store.settings.mode === mode"
+              :disabled="mode === 'proxy' && store.snapshot?.platform === 'macos' && (store.settings.killSwitch || store.snapshot.killSwitchArmed)"
               class="row-button"
               @click="save({ mode })"
             >
@@ -376,6 +377,12 @@ const proxyAddress = computed(() => `socks5://127.0.0.1:${store.settings?.mixedP
                 <span class="row-hint">{{ t(mode === "proxy" ? "settings.modeProxyHint" : "settings.modeTunHint") }}</span>
               </span>
             </button>
+          </div>
+          <div v-if="store.snapshot?.platform === 'macos'" class="card mt-2">
+            <SettingRow v-slot="{ id }" label="Kill Switch" :hint="t(store.snapshot.killSwitchArmed ? 'settings.killSwitchArmed' : 'settings.killSwitchHint')">
+              <ToggleSwitch :id="id" label="Kill Switch" :model-value="store.settings.killSwitch || store.snapshot.killSwitchArmed"
+                @update:model-value="(on: boolean) => store.run(() => api.setKillSwitch(on))" />
+            </SettingRow>
           </div>
         </section>
 

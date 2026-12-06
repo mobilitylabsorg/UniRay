@@ -385,14 +385,20 @@ pub enum Way {
 /// or uniray-cp for Check Point (which goes straight only: it needs several
 /// ports of the gateway, its HTTPS and IKE/ESP over UDP).
 pub fn prepare(corp: &CorpNetwork, port: u16, ipv6: bool, binary: &Path, way: Way) -> Result<CorpRun> {
+    prepare_at(corp, port, ipv6, binary, way, None)
+}
+
+/// Reconnect a direct corporate gateway at its previously resolved IP while
+/// the Kill Switch is still blocking ordinary DNS. Keep the TLS identity.
+pub fn prepare_at(corp: &CorpNetwork, port: u16, ipv6: bool, binary: &Path, way: Way, cached_ip: Option<IpAddr>) -> Result<CorpRun> {
     let (user, pass) = ("uniray".to_owned(), secret());
     let (mode, engine, bypass, front) = match corp.kind {
         CorpKind::OpenVpn => {
-            let (engine, bypass, front) = prepare_ovpn(corp, ipv6, binary, way)?;
+            let (engine, bypass, front) = prepare_ovpn(corp, ipv6, binary, way, cached_ip)?;
             ("ovpn", engine, bypass, front)
         }
         CorpKind::CheckPoint => {
-            let (engine, bypass) = prepare_cp(corp, binary)?;
+            let (engine, bypass) = prepare_cp(corp, binary, cached_ip)?;
             ("cp", engine, bypass, None)
         }
     };
@@ -408,11 +414,14 @@ pub fn prepare(corp: &CorpNetwork, port: u16, ipv6: bool, binary: &Path, way: Wa
 }
 
 /// The engine's `ovpn` section, the bypass rule and the front.
-fn prepare_ovpn(corp: &CorpNetwork, ipv6: bool, binary: &Path, way: Way) -> Result<(Value, Vec<Bypass>, Option<config::CorpFront>)> {
+fn prepare_ovpn(corp: &CorpNetwork, ipv6: bool, binary: &Path, way: Way, cached_ip: Option<IpAddr>) -> Result<(Value, Vec<Bypass>, Option<config::CorpFront>)> {
     let remote = profile_info(&corp.profile)?;
     let (server, front, bypass) = match way {
         Way::Direct => {
-            let addr = resolve(&remote.host, remote.port, ipv6)?;
+            let addr = match cached_ip {
+                Some(ip) => SocketAddr::new(ip, remote.port),
+                None => resolve(&remote.host, remote.port, ipv6)?,
+            };
             (addr, None, vec![Bypass { addr, network: remote.proto }])
         }
         Way::Front { port: front_port, outbound } => {
@@ -445,9 +454,12 @@ fn prepare_ovpn(corp: &CorpNetwork, ipv6: bool, binary: &Path, way: Way) -> Resu
 /// The engine's `cp` section and the bypass rules: the gateway, resolved to
 /// its IPv4 address (snx-rs speaks IPv4 to it), on its HTTPS port and on IKE
 /// and NAT-T (UDP 500, 4500).
-fn prepare_cp(corp: &CorpNetwork, binary: &Path) -> Result<(Value, Vec<Bypass>)> {
+fn prepare_cp(corp: &CorpNetwork, binary: &Path, cached_ip: Option<IpAddr>) -> Result<(Value, Vec<Bypass>)> {
     let gateway = gateway_info(&corp.gateway)?;
-    let addr = resolve(&gateway.host, gateway.port, false)?;
+    let addr = match cached_ip {
+        Some(ip) => SocketAddr::new(ip, gateway.port),
+        None => resolve(&gateway.host, gateway.port, false)?,
+    };
     let ip = addr.ip();
     if !ip.is_ipv4() {
         return Err(Error::InvalidConfig(format!("{} has no IPv4 address", gateway.host)));

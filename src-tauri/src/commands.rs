@@ -141,6 +141,7 @@ pub async fn save_settings(app: AppHandle, mut settings: Settings) -> CmdResult<
     let previous = app
         .state::<App>()
         .update(|store| {
+            preserve_kill_switch(&mut settings, &store.data.settings);
             // The selection has its own command and may have moved meanwhile.
             let selected_server = store.data.settings.selected_server.clone();
             let next = Settings { selected_server, ..settings };
@@ -159,6 +160,41 @@ pub async fn save_settings(app: AppHandle, mut settings: Settings) -> CmdResult<
         core::reconnect_if_connected(&app).await?;
     }
     Ok(())
+}
+
+// Only the explicit switch can change this machine's firewall preference.
+fn preserve_kill_switch(next: &mut Settings, current: &Settings) {
+    next.kill_switch = current.kill_switch;
+    if cfg!(target_os = "macos") && current.kill_switch {
+        next.mode = uniray_core::model::Mode::Tun;
+    }
+}
+
+#[tauri::command]
+pub async fn set_kill_switch(app: AppHandle, enabled: bool) -> CmdResult<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let state = app.state::<App>();
+        {
+            let _running = state.running.lock().await;
+            if !enabled {
+                core::kill_switch::release(state.paths.helper.clone()).await?;
+            }
+            state.update(|store| {
+                store.data.settings.kill_switch = enabled;
+                if enabled {
+                    store.data.settings.mode = uniray_core::model::Mode::Tun;
+                }
+            }).map_err(CmdError::io)?;
+        }
+        emit_state(&app);
+        core::reconnect_if_connected(&app).await
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, enabled);
+        Err(CmdError::new("unsupported", "Kill Switch requires macOS"))
+    }
 }
 
 /// The settings with everything that does not shape the core config blanked.
@@ -382,6 +418,7 @@ pub async fn import_backup(app: AppHandle, json: String, mode: String) -> CmdRes
     state
         .update(|store| {
             let mut settings = payload.settings;
+            preserve_kill_switch(&mut settings, &store.data.settings);
             crate::edition::restrict(&mut settings);
             let mut corps = payload.corps;
             corps.extend(payload.corp);
