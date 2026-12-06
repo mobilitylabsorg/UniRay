@@ -12,16 +12,16 @@
 //! asked for it or died - or on SIGTERM/SIGINT. Xray's output is inherited,
 //! so the GUI reads the core's log from the helper's stdout.
 //!
-//! On Windows the GUI starts the helper through UAC, and on macOS through
-//! osascript's administrator prompt; neither allows a pipe between the two,
-//! nor signals to a process of another user:
+//! On Windows the GUI starts the worker through UAC. On macOS a launchd
+//! service starts and supervises the worker for an authenticated GUI:
 //!
 //! ```text
 //! uniray-helper <xray> <config.json> <asset dir> <GUI pid> <stop file> <log file>
 //! ```
 //!
-//! There the helper writes Xray's output to the log file and stops Xray when
-//! the stop file appears or the GUI process is gone.
+//! The worker logs to the supplied file, or inherits the service's log
+//! descriptor when the argument is "-". It stops on service disconnect,
+//! GUI exit, or the stop file.
 //!
 //! For a server Xray cannot run (WireGuard, AmneziaWG) the arguments end with
 //! `--engine <uniray-engine> <mode> <engine config>`, once more for the
@@ -36,6 +36,13 @@
 
 #[cfg(target_os = "macos")]
 mod kill_switch;
+
+#[cfg(target_os = "macos")]
+mod macos_broker;
+#[cfg(target_os = "macos")]
+mod macos_identity;
+#[cfg(target_os = "macos")]
+mod macos_protocol;
 
 #[cfg(unix)]
 fn main() -> std::process::ExitCode {
@@ -142,6 +149,18 @@ mod unix {
     pub fn run() -> ExitCode {
         let args: Vec<OsString> = std::env::args_os().skip(1).collect();
         #[cfg(target_os = "macos")]
+        if let [mode, uid, hash] = args.as_slice() {
+            if mode == "--service" {
+                return match uid.to_string_lossy().parse() {
+                    Ok(uid) => match crate::macos_broker::run(uid, &hash.to_string_lossy()) {
+                        Ok(()) => ExitCode::SUCCESS,
+                        Err(err) => { eprintln!("uniray-helper: daemon: {err}"); ExitCode::FAILURE }
+                    },
+                    Err(_) => ExitCode::from(2),
+                };
+            }
+        }
+        #[cfg(target_os = "macos")]
         if args.len() == 1 && args[0] == "--release-kill-switch" {
             return match crate::kill_switch::release() {
                 Ok(()) => ExitCode::SUCCESS,
@@ -161,9 +180,11 @@ mod unix {
                     eprintln!("uniray-helper: bad GUI pid");
                     return ExitCode::from(2);
                 };
-                if let Err(err) = log_to(log_file) {
-                    eprintln!("uniray-helper: cannot open the log file: {err}");
-                    return ExitCode::FAILURE;
+                if *log_file != "-" {
+                    if let Err(err) = log_to(log_file) {
+                        eprintln!("uniray-helper: cannot open the log file: {err}");
+                        return ExitCode::FAILURE;
+                    }
                 }
                 (xray, config, assets, Some(Detached { gui, stop_file: PathBuf::from(stop_file) }))
             }
@@ -206,6 +227,12 @@ mod unix {
                 return ExitCode::FAILURE;
             }
         };
+        #[cfg(target_os = "macos")]
+        let dns_state = detached.as_ref().map(|detached| {
+            let state = detached.stop_file.with_extension("dns");
+            system_dns::restore(&state);
+            (state, system_dns::services())
+        });
         let mut command = Command::new(xray);
         command
             .arg("run")
@@ -229,16 +256,19 @@ mod unix {
             let config = PathBuf::from(config);
             thread::spawn(move || system_dns::point_at_tunnel(&config));
         }
-        // macOS: what the network services had is kept next to the stop file,
-        // so a helper that died without putting it back has the next one do it.
         #[cfg(target_os = "macos")]
-        let dns_state = detached.as_ref().map(|detached| detached.stop_file.with_extension("dns"));
-        #[cfg(target_os = "macos")]
-        let dns_thread = dns_state.clone().map(|state| {
-            system_dns::restore(&state);
-            let config = PathBuf::from(config);
-            thread::spawn(move || system_dns::point_at_tunnel(&config, &state))
-        });
+        if let (Some(detached), Some((state, services))) = (&detached, &dns_state) {
+            if let Err(err) = system_dns::point_at_tunnel(
+                &PathBuf::from(config), state, services, || detached.should_stop() || STOP.load(Ordering::SeqCst)
+            ) {
+                eprintln!("uniray-helper: TUN DNS startup failed: {err}");
+                stop(&mut child);
+                engines.iter_mut().for_each(stop_engine);
+                system_dns::restore(state);
+                return ExitCode::FAILURE;
+            }
+            eprintln!("uniray-helper: TUN DNS ready");
+        }
 
         let code = loop {
             match child.try_wait() {
@@ -262,8 +292,7 @@ mod unix {
         };
         engines.iter_mut().for_each(stop_engine);
         #[cfg(target_os = "macos")]
-        if let (Some(thread), Some(state)) = (dns_thread, &dns_state) {
-            let _ = thread.join();
+        if let Some((state, _)) = &dns_state {
             system_dns::restore(state);
         }
         if let Some(detached) = &detached {
@@ -338,42 +367,112 @@ mod unix {
     /// putting back never happen, the network still resolves.
     #[cfg(target_os = "macos")]
     mod system_dns {
-        use std::path::Path;
+        use std::{io, net::{IpAddr, UdpSocket}, path::Path, thread};
         use std::process::{Command, Stdio};
-        use std::thread;
         use std::time::{Duration, Instant};
 
-        use super::{Ordering, STOP};
+        const CHECK_TIMEOUT: Duration = Duration::from_secs(7);
 
-        pub fn point_at_tunnel(config: &Path, state: &Path) {
-            let Some((name, server)) = tun_dns(config) else { return };
-            let deadline = Instant::now() + Duration::from_secs(15);
-            while !interface_exists(&name) {
-                if Instant::now() > deadline || STOP.load(Ordering::SeqCst) {
-                    eprintln!("uniray-helper: {name} did not appear; the system's DNS is left as it is");
-                    return;
+        pub fn point_at_tunnel(
+            config: &Path, state: &Path, services: &[String], stopped: impl Fn() -> bool,
+        ) -> io::Result<()> {
+            let (name, server) = tun_dns(config).ok_or_else(|| io::Error::other("missing TUN DNS configuration"))?;
+            let deadline = Instant::now() + CHECK_TIMEOUT;
+            let server_ip: IpAddr = server.parse().map_err(io::Error::other)?;
+            while !stopped() && Instant::now() < deadline {
+                if interface_exists(&name) && dns_answers(&name, server_ip) {
+                    break;
                 }
-                thread::sleep(Duration::from_millis(200));
+                thread::sleep(Duration::from_millis(125));
             }
-            let services = services();
-            let saved: Vec<(String, Vec<String>)> =
-                services.iter().map(|service| (service.clone(), dns_servers(service))).collect();
-            let Ok(text) = serde_json::to_vec(&saved) else { return };
-            if let Err(err) = std::fs::write(state, text) {
-                eprintln!("uniray-helper: cannot keep the network's DNS ({err}); the system's DNS is left as it is");
-                return;
+            if stopped() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "connection stopped"));
             }
-            for service in &services {
-                networksetup(&["-setdnsservers", service, &server]);
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, format!("no DNS answer through {name}")));
+            }
+            if services.is_empty() {
+                return Err(io::Error::other("cannot find active network service for TUN DNS"));
+            }
+            let saved: Vec<_> = services.iter().map(|service| dns_servers(service).map(|servers| (service.clone(), servers)))
+                .collect::<io::Result<_>>()?;
+            let text = serde_json::to_vec(&saved)?;
+            use std::os::unix::fs::OpenOptionsExt;
+            use std::io::Write;
+            let mut backup = std::fs::OpenOptions::new().write(true).create_new(true)
+                .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(state)?;
+            backup.write_all(&text)?;
+            backup.sync_all()?;
+            for service in services {
+                networksetup(&["-setdnsservers", service, &server])?;
             }
             eprintln!("uniray-helper: the system's DNS goes into {name} ({})", services.join(", "));
+            Ok(())
+        }
+
+        fn dns_answers(name: &str, server: IpAddr) -> bool {
+            use std::os::fd::AsRawFd;
+
+            let probe = || -> io::Result<bool> {
+                let name = std::ffi::CString::new(name)?;
+                // SAFETY: the C string is valid across the call.
+                let interface = unsafe { libc::if_nametoindex(name.as_ptr()) };
+                if interface == 0 {
+                    return Ok(false);
+                }
+                let (local, level, option) = if server.is_ipv4() {
+                    ("0.0.0.0:0", libc::IPPROTO_IP, libc::IP_BOUND_IF)
+                } else {
+                    ("[::]:0", libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF)
+                };
+                let socket = UdpSocket::bind(local)?;
+                // SAFETY: the interface index lives through setsockopt.
+                if unsafe {
+                    libc::setsockopt(socket.as_raw_fd(), level, option, (&interface as *const u32).cast(),
+                        size_of::<u32>() as libc::socklen_t)
+                } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                socket.set_read_timeout(Some(Duration::from_millis(750)))?;
+                socket.connect((server, 53))?;
+                // One A question for example.com, recursing through Xray's configured resolvers.
+                let query = b"\x52\x19\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
+                socket.send(query)?;
+                let mut answer = [0; 512];
+                let received = socket.recv(&mut answer)?;
+                Ok(valid_dns_answer(&answer[..received], [query[0], query[1]]))
+            };
+            probe().unwrap_or(false)
+        }
+
+        fn valid_dns_answer(packet: &[u8], id: [u8; 2]) -> bool {
+            packet.len() >= 12 && packet[..2] == id && packet[2] & 0xfa == 0x80 && packet[3] & 0x0f == 0
+                && packet[6..8] != [0, 0]
+        }
+
+        #[cfg(test)]
+        #[test]
+        fn dns_probe_rejects_servfail_timeout_and_unrelated_answer() {
+            let mut answer = [0x52, 0x19, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
+            assert!(valid_dns_answer(&answer, [0x52, 0x19]));
+            assert!(!valid_dns_answer(&answer, [0x52, 0x20]));
+            assert!(!valid_dns_answer(&answer[..4], [0x52, 0x19]));
+            answer[3] = 0x82;
+            assert!(!valid_dns_answer(&answer, [0x52, 0x19]));
         }
 
         /// Puts back the DNS servers `state` kept, if any, and removes it.
         pub fn restore(state: &Path) {
-            let Ok(text) = std::fs::read(state) else { return };
-            let saved: Vec<(String, Vec<String>)> = serde_json::from_slice(&text).unwrap_or_default();
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let Ok(file) = std::fs::OpenOptions::new().read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(state) else { return };
+            if !file.metadata().is_ok_and(|meta| meta.is_file() && meta.uid() == 0) {
+                return;
+            }
+            let Ok(saved) = serde_json::from_reader::<_, Vec<(String, Vec<IpAddr>)>>(file) else { return };
+            let mut restored = true;
             for (service, servers) in &saved {
+                let servers: Vec<_> = servers.iter().map(ToString::to_string).collect();
                 let mut args = vec!["-setdnsservers", service.as_str()];
                 if servers.is_empty() {
                     // From DHCP, as before.
@@ -381,46 +480,73 @@ mod unix {
                 } else {
                     args.extend(servers.iter().map(String::as_str));
                 }
-                networksetup(&args);
+                if let Err(err) = networksetup(&args) {
+                    eprintln!("uniray-helper: cannot restore DNS on {service}: {err}");
+                    restored = false;
+                }
             }
-            let _ = std::fs::remove_file(state);
+            if restored {
+                let _ = std::fs::remove_file(state);
+            }
         }
 
-        /// The enabled network services (Wi-Fi, Ethernet, …).
-        fn services() -> Vec<String> {
-            let Some(text) = output(&["-listallnetworkservices"]) else { return Vec::new() };
-            text.lines()
-                .skip(1) // "An asterisk (*) denotes that a network service is disabled."
-                .filter(|line| !line.trim().is_empty() && !line.starts_with('*'))
-                .map(str::to_owned)
-                .collect()
+        /// Select only the services carrying the active default IPv4/IPv6 paths.
+        pub fn services() -> Vec<String> {
+            let output = Command::new("/usr/sbin/networksetup").arg("-listnetworkserviceorder").output();
+            let Ok(output) = output else { return Vec::new() };
+            if !output.status.success() {
+                return Vec::new();
+            }
+            let devices: Vec<String> = ["-inet", "-inet6"].into_iter().filter_map(|family| {
+                let result = Command::new("/sbin/route").args(["-n", "get", family, "default"]).output().ok()?;
+                if !result.status.success() {
+                    return None;
+                }
+                String::from_utf8_lossy(&result.stdout).lines().find_map(|line| {
+                    line.trim().strip_prefix("interface:").map(str::trim).map(str::to_owned)
+                })
+            }).collect();
+            active_services(&String::from_utf8_lossy(&output.stdout), &devices)
         }
 
-        /// A service's own DNS servers; none when it takes them from DHCP.
-        fn dns_servers(service: &str) -> Vec<String> {
-            output(&["-getdnsservers", service])
-                .unwrap_or_default()
-                .lines()
-                .map(str::trim)
-                .filter(|line| line.parse::<std::net::IpAddr>().is_ok())
-                .map(str::to_owned)
-                .collect()
+        fn active_services(order: &str, devices: &[String]) -> Vec<String> {
+            let mut results = Vec::new();
+            let mut matched = std::collections::BTreeSet::new();
+            let mut service: Option<&str> = None;
+            for line in order.lines().map(str::trim) {
+                if let Some(device) = line.split_once("Device: ").and_then(|(_, device)| device.strip_suffix(')')) {
+                    if let Some(name) = service.take() {
+                        if devices.iter().any(|active| active == device) && matched.insert(device) {
+                            results.push(name.to_owned());
+                        }
+                    }
+                } else if let Some((index, name)) = line.strip_prefix('(').and_then(|line| line.split_once(") ")) {
+                    service = index.parse::<usize>().ok().map(|_| name);
+                }
+            }
+            results
         }
 
-        fn output(args: &[&str]) -> Option<String> {
-            let output = Command::new("/usr/sbin/networksetup").args(args).stdin(Stdio::null()).output().ok()?;
-            output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+        #[cfg(test)]
+        #[test]
+        fn network_services_follow_active_interfaces() {
+            let list = "(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n(*) Disabled\n(Hardware Port: Ethernet, Device: en1)\n(2) VPN\n(Hardware Port: VPN, Device: utun7)";
+            assert_eq!(active_services(list, &["en0".into(), "en1".into()]), ["Wi-Fi"]);
         }
 
-        fn networksetup(args: &[&str]) {
-            match Command::new("/usr/sbin/networksetup").args(args).stdin(Stdio::null()).output() {
-                Ok(output) if output.status.success() => {}
-                Ok(output) => eprintln!(
-                    "uniray-helper: networksetup {}: {}",
-                    args.join(" "),
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ),
-                Err(err) => eprintln!("uniray-helper: networksetup: {err}"),
+        fn dns_servers(service: &str) -> io::Result<Vec<String>> {
+            Ok(networksetup(&["-getdnsservers", service])?
+                .lines().map(str::trim)
+                .filter(|line| line.parse::<IpAddr>().is_ok())
+                .map(str::to_owned).collect())
+        }
+
+        fn networksetup(args: &[&str]) -> io::Result<String> {
+            let output = Command::new("/usr/sbin/networksetup").args(args).stdin(Stdio::null()).output()?;
+            if output.status.success() {
+                Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+            } else {
+                Err(io::Error::other(String::from_utf8_lossy(&output.stderr).trim().to_owned()))
             }
         }
 
@@ -443,6 +569,18 @@ mod unix {
     /// Sends our output, and so Xray's and the engine's, to `path`.
     fn log_to(path: &OsString) -> std::io::Result<()> {
         use std::os::fd::AsRawFd;
+        #[cfg(target_os = "macos")]
+        let log = {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let file = std::fs::OpenOptions::new().append(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+            let info = file.metadata()?;
+            if !info.is_file() || info.uid() == 0 || info.nlink() != 1 {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "unsafe tunnel log"));
+            }
+            file
+        };
+        #[cfg(not(target_os = "macos"))]
         let log = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
         for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
             // SAFETY: dup2 onto the standard descriptors, from a file we hold open.

@@ -154,7 +154,8 @@ impl Running {
         let timeout = if tun { READY_TIMEOUT_TUN } else { READY_TIMEOUT };
         let mut ports = vec![metrics_port, mixed_port];
         ports.extend(engines.iter().map(|run| run.runtime.port));
-        if let Err(err) = wait_ready(&ports, &mut exited, timeout).await {
+        let ready_log = (cfg!(target_os = "macos") && tun).then(|| state.paths.run_dir.join("core.log"));
+        if let Err(err) = wait_ready(&ports, &mut exited, timeout, ready_log.as_deref()).await {
             let _ = stop.send(());
             let _ = supervisor.await;
             stop_engines(engine_children).await;
@@ -470,10 +471,8 @@ fn stage_for_root(dir: &Path, binaries: &[&Path], assets: &Path) -> std::io::Res
     Ok((binaries, staged_assets))
 }
 
-/// TUN on Windows and macOS: the helper runs as administrator after the
-/// system's prompt (UAC, or osascript's). It cannot share pipes with us, so it
-/// logs to a file we follow, and stops when the stop file appears or this
-/// process is gone.
+/// TUN on Windows and macOS. Follow the elevated worker's log and ask it
+/// to stop through a stop file on Windows or the service connection on macOS.
 #[cfg(any(windows, target_os = "macos"))]
 async fn spawn_elevated(
     app: &AppHandle,
@@ -482,37 +481,53 @@ async fn spawn_elevated(
     generation: u64,
     policy: Option<&Path>,
 ) -> CmdResult<Launched> {
-    use std::ffi::{OsStr, OsString};
     use std::sync::Arc;
-
     use super::elevated::{LaunchError, Process};
 
     let state = app.state::<App>();
     let run_dir = state.paths.run_dir.clone();
+    #[cfg(windows)]
     let stop_file = run_dir.join("helper.stop");
     let log_file = run_dir.join("core.log");
+    #[cfg(windows)]
     let _ = std::fs::remove_file(&stop_file);
     write_private(&log_file, b"").map_err(CmdError::io)?;
 
     let helper = state.paths.helper.clone();
-    let mut args: Vec<OsString> = vec![
-        state.paths.xray.clone().into_os_string(),
-        config_path.as_os_str().to_owned(),
-        state.paths.assets.clone().into_os_string(),
-        std::process::id().to_string().into(),
-        stop_file.clone().into_os_string(),
-        log_file.clone().into_os_string(),
-    ];
-    if let Some(path) = policy {
-        args.extend(["--kill-switch".into(), path.as_os_str().into()]);
-    }
-    for (mode, config) in engines {
-        args.extend(["--engine".into(), state.paths.engine.clone().into_os_string(), (*mode).into(), (*config).into()]);
-    }
-    let launched = tauri::async_runtime::spawn_blocking(move || {
-        let args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
-        Process::launch(&helper, &args)
-    })
+    #[cfg(windows)]
+    let launched = {
+        use std::ffi::{OsStr, OsString};
+        let mut args: Vec<OsString> = vec![
+            state.paths.xray.clone().into_os_string(),
+            config_path.as_os_str().to_owned(),
+            state.paths.assets.clone().into_os_string(),
+            std::process::id().to_string().into(),
+            stop_file.clone().into_os_string(),
+            log_file.clone().into_os_string(),
+        ];
+        if let Some(path) = policy {
+            args.extend(["--kill-switch".into(), path.as_os_str().into()]);
+        }
+        for (mode, config) in engines {
+            args.extend(["--engine".into(), state.paths.engine.clone().into_os_string(), (*mode).into(), (*config).into()]);
+        }
+        tauri::async_runtime::spawn_blocking(move || {
+            let args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
+            Process::launch(&helper, &args)
+        })
+    };
+    #[cfg(target_os = "macos")]
+    let launched = {
+        let config = config_path.to_path_buf();
+        let log = log_file.clone();
+        let policy = policy.map(Path::to_path_buf);
+        let engines: Vec<_> = engines.iter().map(|(mode, path)| ((*mode).to_owned(), path.to_path_buf())).collect();
+        tauri::async_runtime::spawn_blocking(move || {
+            let engines: Vec<_> = engines.iter().map(|(mode, path)| (mode.as_str(), path.as_path())).collect();
+            Process::launch(&helper, &config, &log, policy.as_deref(), &engines)
+        })
+    };
+    let launched = launched
     .await
     .map_err(|err| CmdError::core(err.to_string()))?;
     let process = Arc::new(launched.map_err(|err| match err {
@@ -536,7 +551,10 @@ async fn spawn_elevated(
             }
             // Resolves on an explicit stop and when the trigger is dropped.
             _ = stop_rx => {
+                #[cfg(windows)]
                 let _ = std::fs::write(&stop_file, b"stop");
+                #[cfg(target_os = "macos")]
+                process.terminate();
                 let timeout = HELPER_STOP_TIMEOUT.as_millis() as u32;
                 let waiting = process.clone();
                 let ended = tauri::async_runtime::spawn_blocking(move || waiting.wait(Some(timeout)))
@@ -692,7 +710,9 @@ fn forward_output(app: &AppHandle, stream: Option<impl AsyncRead + Unpin + Send 
 
 /// Waits until every port accepts connections, failing early when the process
 /// exits first.
-async fn wait_ready(ports: &[u16], exited: &mut watch::Receiver<bool>, timeout: Duration) -> Result<(), String> {
+async fn wait_ready(
+    ports: &[u16], exited: &mut watch::Receiver<bool>, timeout: Duration, ready_log: Option<&Path>,
+) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
     loop {
         if *exited.borrow() {
@@ -701,6 +721,14 @@ async fn wait_ready(ports: &[u16], exited: &mut watch::Receiver<bool>, timeout: 
         let mut ready = true;
         for port in ports {
             ready &= TcpStream::connect((Ipv4Addr::LOCALHOST, *port)).await.is_ok();
+        }
+        if ready {
+            ready = match ready_log {
+                None => true,
+                Some(path) => tokio::fs::read_to_string(path).await.is_ok_and(|log| {
+                    log.lines().any(|line| line == "uniray-helper: TUN DNS ready")
+                }),
+            };
         }
         if ready {
             return Ok(());
@@ -773,7 +801,7 @@ async fn probe_batch(
     let spawned = spawn_supervised(app, command, None);
     let result = match spawned {
         Ok((stop, supervisor, mut exited, _)) => {
-            let ready = wait_ready(&ports, &mut exited, READY_TIMEOUT).await;
+            let ready = wait_ready(&ports, &mut exited, READY_TIMEOUT, None).await;
             if ready.is_ok() {
                 let probe_url = &settings.probe_url;
                 join_all(servers.iter().zip(&ports).map(|(server, port)| async move {

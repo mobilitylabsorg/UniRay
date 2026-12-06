@@ -14,27 +14,18 @@ pub fn armed() -> bool {
 }
 
 pub async fn release(helper: PathBuf) -> CmdResult<()> {
-    use super::elevated::{applescript_string, sh_quote};
+    use super::elevated::{LaunchError, Process};
+
     if !armed() {
         return Ok(());
     }
-    let command = format!("{} --release-kill-switch", sh_quote(helper.as_os_str()));
-    let script = format!(
-        "do shell script {} with administrator privileges",
-        applescript_string(&command)
-    );
-    let output = tokio::process::Command::new("/usr/bin/osascript")
-        .args(["-e", &script])
-        .output()
+    tokio::task::spawn_blocking(move || Process::release_kill_switch(&helper))
         .await
-        .map_err(CmdError::io)?;
-    if !output.status.success() {
-        return Err(CmdError::core(format!(
-            "Kill Switch: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    Ok(())
+        .map_err(|err| CmdError::core(err.to_string()))?
+        .map_err(|err| match err {
+            LaunchError::Cancelled => CmdError::new("elevationCancelled", "administrator rights were not granted"),
+            LaunchError::Failed(message) => CmdError::core(format!("Kill Switch: {message}")),
+        })
 }
 
 fn endpoint(settings: &Value) -> Option<(String, u16)> {
