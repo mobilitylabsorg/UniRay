@@ -21,7 +21,11 @@ impl Params {
                 .filter(|pair| !pair.is_empty())
                 .map(|pair| {
                     let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-                    (decode(key), decode(value))
+                    let key = decode(key);
+                    // FlowZ exports gRPC names with URLSearchParams. A literal
+                    // plus is %2B and a space is +. Keep raw base64 keys intact.
+                    let value = if key == "serviceName" { decode(&value.replace('+', " ")) } else { decode(value) };
+                    (key, value)
                 })
                 .collect(),
         )

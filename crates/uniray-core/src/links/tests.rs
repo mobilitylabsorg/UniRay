@@ -233,3 +233,18 @@ fn socks_subscription_encodings_keep_credentials_and_ipv6() {
     let anonymous = parse_link("socks://127.0.0.1:1080").unwrap();
     assert_eq!(outbound(&anonymous)["settings"], json!({ "address": "127.0.0.1", "port": 1080 }));
 }
+
+#[test]
+fn vless_keeps_flowz_finalmask_on_a_single_node() {
+    let link = "vless://5783a3e7-e373-51cd-8642-c83782b807c5@edge.test:443?fm=%7B%22tcp%22%3A%5B%7B%22type%22%3A%22fragment%22%2C%22settings%22%3A%7B%22packets%22%3A%22tlshello%22%7D%7D%5D%7D";
+    let server = parse_link(link).unwrap();
+    let ServerSource::Outbound(outbound) = server.source else { panic!("expected outbound") };
+    assert_eq!(outbound["streamSettings"]["finalmask"]["tcp"][0]["settings"]["packets"], "tlshello");
+    assert!(parse_link(&link.replace("%7B%22tcp%22", "invalid")).is_err());
+}
+
+#[test]
+fn grpc_service_distinguishes_spaces_and_literal_plus() {
+    let server = parse_link(&format!("vless://{UUID}@example.com:443?type=grpc&serviceName=service+one%2Btwo")).unwrap();
+    assert_eq!(outbound(&server)["streamSettings"]["grpcSettings"]["serviceName"], "service one+two");
+}
