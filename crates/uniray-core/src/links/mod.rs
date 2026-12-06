@@ -119,7 +119,16 @@ fn vless(link: &str) -> Result<Parsed> {
     let url = url::parse(link)?;
     let port = url.port()?;
     let mut warnings = Vec::new();
-    let stream = stream::build(&url.params, "none", &mut warnings)?;
+    let mut stream = stream::build(&url.params, "none", &mut warnings)?;
+    if let Some(raw) = url.params.get("fm") {
+        // FlowZ exports per-node Xray FinalMask settings in the share link.
+        let mask: Value = serde_json::from_str(raw)
+            .map_err(|_| Error::InvalidLink("invalid FinalMask JSON".into()))?;
+        if !mask.is_object() {
+            return Err(Error::InvalidLink("expected a FinalMask object".into()));
+        }
+        stream.settings["finalmask"] = mask;
+    }
 
     let mut settings = Map::new();
     settings.insert("address".into(), url.host.clone().into());

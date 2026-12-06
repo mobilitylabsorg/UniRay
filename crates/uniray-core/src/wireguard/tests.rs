@@ -251,7 +251,8 @@ fn endpoints_resolve_in_peer_order() {
     let resolved = config.resolve_endpoints(false).unwrap();
     assert_eq!(resolved[0], "127.0.0.1:51820".parse::<SocketAddr>().unwrap());
     assert_eq!(resolved[1], "[2001:db8::5]:443".parse::<SocketAddr>().unwrap());
-    config.peers[0].endpoint = "no-such-host.invalid:1".into();
+    // A FakeIP resolver can answer even for .invalid. A NUL cannot be passed to getaddrinfo.
+    config.peers[0].endpoint = "invalid\0host:1".into();
     assert!(config.resolve_endpoints(false).is_err());
 }
 
