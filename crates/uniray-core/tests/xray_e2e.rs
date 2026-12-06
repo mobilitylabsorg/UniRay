@@ -89,11 +89,20 @@ fn http_get(via: u16, url: &str, host: &str) -> String {
 
 #[test]
 fn traffic_flows_and_is_counted() {
+    check_vless_traffic(false);
+}
+
+#[test]
+fn subscription_routes_user_traffic_past_the_provider_api() {
+    check_vless_traffic(true);
+}
+
+fn check_vless_traffic(subscription: bool) {
     let Ok(xray) = std::env::var("UNIRAY_XRAY_BIN") else {
         eprintln!("UNIRAY_XRAY_BIN is not set, skipping");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("uniray-xray-e2e-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("uniray-xray-e2e-{subscription}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
 
     let origin_port = serve_http();
@@ -122,7 +131,33 @@ fn traffic_flows_and_is_counted() {
     wait_for_port(server_port);
 
     // Plain VLESS is allowed towards a private address, which loopback is.
-    let server = parse_link(&format!("vless://{UUID}@127.0.0.1:{server_port}?type=tcp&security=none#local")).unwrap();
+    let server = if subscription {
+        let provider = json!([{
+            "api": { "tag": "api", "services": ["StatsService"] },
+            "inbounds": [
+                {"tag":"provider-api","protocol":"dokodemo-door"},
+                {"tag":"provider-socks","protocol":"socks"}
+            ],
+            "outbounds": [
+                {"tag":"drop","protocol":"blackhole"},
+                {"tag":"upstream","protocol":"vless","settings":{
+                    "vnext":[{"address":"127.0.0.1","port":server_port,"users":[{"id":UUID,"encryption":"none"}]}]
+                }}
+            ],
+            "routing":{"rules":[
+                {"type":"field","inboundTag":["provider-api"],"outboundTag":"api"},
+                {"type":"field","inboundTag":["provider-socks"],"outboundTag":"upstream"}
+            ]}
+        }]);
+        let (mut servers, errors) = uniray_core::subscription::parse_body(&provider.to_string());
+        assert!(errors.is_empty());
+        assert_eq!(servers.len(), 1);
+        let server = servers.pop().unwrap();
+        assert_eq!((server.protocol.as_str(), server.address.as_str(), server.port), ("vless", "127.0.0.1", server_port));
+        server
+    } else {
+        parse_link(&format!("vless://{UUID}@127.0.0.1:{server_port}?type=tcp&security=none#local")).unwrap()
+    };
     // The origin is on loopback too; route it through the proxy regardless.
     let settings = Settings { routing_preset: RoutingPreset::Global, ..Default::default() };
     let runtime = Runtime {

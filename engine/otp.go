@@ -98,7 +98,7 @@ func (t *totp) at(step int64) string {
 
 // next is the code for a new login. A server takes each code once, so a
 // login in the same period as the last one waits for the next code.
-func (t *totp) next() string {
+func (t *totp) next(stop <-chan struct{}) string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.stateFile != "" {
@@ -112,8 +112,12 @@ func (t *totp) next() string {
 	if step <= t.lastStep {
 		wait := time.Until(time.Unix((step+1)*t.period, 0))
 		logf("Info", "%s: waiting %v for a new one-time code", corpLabel, wait.Round(time.Second))
-		time.Sleep(wait)
-		step++
+		select {
+		case <-stop:
+			return ""
+		case <-time.After(wait):
+		}
+		step = time.Now().Unix() / t.period
 	}
 	t.lastStep = step
 	if t.stateFile != "" {

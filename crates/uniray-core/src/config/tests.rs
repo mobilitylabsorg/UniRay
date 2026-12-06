@@ -180,7 +180,7 @@ fn dns_server_hosts() {
     assert_eq!(dns_host("https://[2606:4700:4700::1111]/dns-query"), "2606:4700:4700::1111");
     assert_eq!(dns_host("2606:4700:4700::1111"), "2606:4700:4700::1111");
     assert_eq!(
-        dns_server_rule("https://dns.example/dns-query", "proxy"),
+        dns_server_rule("https://dns.example/dns-query", "proxy", TAG_DNS),
         json!({ "inboundTag": ["dns"], "domain": ["full:dns.example"], "outboundTag": "proxy" })
     );
 }
@@ -326,6 +326,7 @@ fn balancer_config() -> Value {
         "inbounds": [
             { "tag": "socks", "port": 10808, "protocol": "socks" },
             { "tag": "http", "port": 10809, "protocol": "http" },
+            { "tag": "api", "port": 10085, "protocol": "dokodemo-door" },
         ],
         "outbounds": [
             { "tag": "proxy-1", "protocol": "vless", "settings": { "address": "a.example.com", "port": 443, "id": "x", "encryption": "none" } },
@@ -359,9 +360,8 @@ fn balancer_config_keeps_observatory_and_follows_our_inbounds() {
     // [0] answers DNS from the tunnel, [1] resolves the servers directly.
     assert_eq!(rules[1]["outboundTag"], "direct");
     // The provider's inbounds are gone; the rule now takes traffic from ours.
-    assert_eq!(rules[3], json!({ "inboundTag": ["mixed", "tun"], "balancerTag": "auto" }));
-    // Tags that are not the provider's inbounds are left alone.
-    assert_eq!(rules[2], json!({ "inboundTag": ["api"], "outboundTag": "api" }));
+    assert_eq!(rules[2], json!({ "inboundTag": ["mixed", "tun"], "balancerTag": "auto" }));
+    assert!(rules.iter().all(|rule| rule["outboundTag"] != "api"));
 }
 
 #[test]
@@ -799,4 +799,30 @@ fn corp_network_joins_a_provider_config() {
     let corp_at = rules.iter().position(|rule| rule["outboundTag"] == "corp").unwrap();
     let private_at = rules.iter().position(|rule| rule["outboundTag"] == "d").unwrap();
     assert!(corp_at < private_at);
+}
+
+#[test]
+fn provider_tags_route_openvpn_and_its_private_dns() {
+    let mut corporate = corp(None);
+    corporate.host = Some("vpn.corp.test".into());
+    let runtime = Runtime { corps: vec![corporate], ..proxy_runtime() };
+    for has_direct in [true, false] {
+        let mut source = json!({
+            "dns": { "tag": "provider-dns", "servers": ["1.1.1.1"] },
+            "outbounds": [{ "protocol": "trojan", "tag": "direct", "settings": {
+                "address": "192.0.2.1", "port": 443, "password": "test"
+            } }]
+        });
+        if has_direct {
+            source["outbounds"].as_array_mut().unwrap().push(json!({ "protocol": "freedom", "tag": "bypass" }));
+        }
+        let config = build(&config_server(source), &Settings::default(), &runtime).unwrap().config;
+        let expected = if has_direct { "bypass" } else { "direct-uniray" };
+        let rules = config["routing"]["rules"].as_array().unwrap();
+        assert_eq!(rules[0]["outboundTag"], expected);
+        assert_eq!(rules[1]["inboundTag"], json!(["provider-dns"]));
+        assert_eq!(rules[1]["outboundTag"], expected);
+        assert_eq!(rules[2], json!({ "inboundTag": ["provider-dns"], "ip": ["10.8.0.1/32"], "outboundTag": "corp" }));
+        assert_eq!(config["outbounds"][0]["protocol"], "trojan");
+    }
 }

@@ -215,3 +215,21 @@ fn parse_many_skips_noise_and_collects_errors() {
     assert_eq!(imported.errors.len(), 1);
     assert_ne!(imported.servers[0].id, imported.servers[1].id);
 }
+
+#[test]
+fn socks_subscription_encodings_keep_credentials_and_ipv6() {
+    let addr = "[2001:db8::1]:1080";
+    for link in [
+        format!("socks5://user:p%40ss%3Ax@{addr}#Local"),
+        format!("socks://{}@{addr}#Local", STANDARD.encode("user:p@ss:x")),
+        format!("socks://{}#Local", STANDARD.encode(format!("user:p@ss:x@{addr}"))),
+    ] {
+        let server = parse_link(&link).unwrap();
+        assert_eq!(server.name, "Local");
+        assert_eq!(outbound(&server)["settings"], json!({
+            "address": "2001:db8::1", "port": 1080, "user": "user", "pass": "p@ss:x"
+        }));
+    }
+    let anonymous = parse_link("socks://127.0.0.1:1080").unwrap();
+    assert_eq!(outbound(&anonymous)["settings"], json!({ "address": "127.0.0.1", "port": 1080 }));
+}

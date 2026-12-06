@@ -341,10 +341,10 @@ fn from_outbound(outbound: &Value, settings: &Settings, runtime: &Runtime, engin
         rules.push(dns_hijack_rule(TAG_DNS_OUT));
     }
     if let Some(engine) = engine {
-        rules.extend(engine.bypass.iter().map(bypass_rule));
+        rules.extend(engine.bypass.iter().map(|bypass| bypass_rule(bypass, TAG_DIRECT)));
     }
-    rules.push(dns_server_rule(&settings.direct_dns, TAG_DIRECT));
-    rules.push(dns_server_rule(&remote_dns, TAG_PROXY));
+    rules.push(dns_server_rule(&settings.direct_dns, TAG_DIRECT, TAG_DNS));
+    rules.push(dns_server_rule(&remote_dns, TAG_PROXY, TAG_DNS));
     rules.extend(routing::rules(settings));
     if engine.is_some_and(|engine| engine.block_udp) {
         // Last, so that UDP the user routes `direct` still goes there.
@@ -367,7 +367,7 @@ fn from_outbound(outbound: &Value, settings: &Settings, runtime: &Runtime, engin
         "outbounds": outbounds,
         "routing": { "domainStrategy": "IPIfNonMatch", "rules": rules },
     });
-    apply_corps(&mut config, settings, &runtime.corps, Some(TAG_PROXY));
+    apply_corps(&mut config, settings, &runtime.corps, Some(TAG_PROXY), TAG_DIRECT);
     apply_observability(&mut config, settings, runtime);
     Built {
         config,
@@ -411,24 +411,25 @@ fn from_config(source: &Value, settings: &Settings, runtime: &Runtime) -> Result
     }
 
     let server_domains = bootstrap_server_domains(outbounds, &proxy_tags, settings);
-    let bootstrap_outbound = if server_domains.is_empty() {
-        None
+    let needs_bypass = runtime.corps.iter().any(|corp| !corp.engine.bypass.is_empty() || corp.host.is_some());
+    let direct = if !server_domains.is_empty() || needs_bypass {
+        outbounds.iter()
+            .find(|outbound| matches!(outbound["protocol"].as_str(), Some("freedom" | "direct")))
+            .and_then(|outbound| outbound["tag"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| {
+                let tag = free_outbound_tag(outbounds, TAG_DIRECT);
+                outbounds.push(json!({ "tag": tag, "protocol": "freedom" }));
+                tag
+            })
     } else {
-        // Resolving the servers needs a way out that is not a server.
-        let freedom = outbounds
-            .iter()
-            .find(|outbound| outbound["protocol"] == "freedom")
-            .and_then(|outbound| outbound["tag"].as_str().map(str::to_owned));
-        Some(freedom.unwrap_or_else(|| {
-            outbounds.push(json!({ "tag": TAG_DIRECT, "protocol": "freedom" }));
-            TAG_DIRECT.to_owned()
-        }))
+        TAG_DIRECT.to_owned()
     };
 
     let dns_out = if runtime.tun.is_some() {
         Some(dns_tag.unwrap_or_else(|| {
-            outbounds.push(json!({ "tag": TAG_DNS_OUT, "protocol": "dns" }));
-            TAG_DNS_OUT.into()
+            let tag = free_outbound_tag(outbounds, TAG_DNS_OUT);
+            outbounds.push(json!({ "tag": tag, "protocol": "dns" }));
+            tag
         }))
     } else {
         None
@@ -438,7 +439,7 @@ fn from_config(source: &Value, settings: &Settings, runtime: &Runtime) -> Result
     if let Some(dns_out) = &dns_out {
         leading_rules.push(dns_hijack_rule(dns_out));
     }
-    if let Some(freedom) = &bootstrap_outbound {
+    if !server_domains.is_empty() {
         let dns = object_entry(&mut config, "dns");
         let dns_tag = dns
             .entry("tag")
@@ -453,18 +454,8 @@ fn from_config(source: &Value, settings: &Settings, runtime: &Runtime) -> Result
                 json!({ "address": settings.direct_dns, "domains": server_domains, "skipFallback": true }),
             );
         }
-        let mut rule = dns_server_rule(&settings.direct_dns, freedom);
-        rule["inboundTag"] = json!([dns_tag]);
-        leading_rules.push(rule);
+        leading_rules.push(dns_server_rule(&settings.direct_dns, &direct, &dns_tag));
     }
-    if !leading_rules.is_empty() {
-        let routing = object_entry(&mut config, "routing");
-        let rules = routing.entry("rules").or_insert_with(|| json!([]));
-        if let Some(rules) = rules.as_array_mut() {
-            rules.splice(0..0, leading_rules);
-        }
-    }
-
     // Our inbounds replace the provider's. Rules that select traffic by the
     // provider's inbound tags (e.g. "socks" -> balancer) are pointed at ours,
     // otherwise that traffic would miss them and fall to the first outbound.
@@ -476,12 +467,26 @@ fn from_config(source: &Value, settings: &Settings, runtime: &Runtime) -> Result
         .flatten()
         .filter_map(|inbound| inbound["tag"].as_str().map(str::to_owned))
         .collect();
-    if let Some(rules) = config["routing"]["rules"].as_array_mut() {
+    let api_tag = config["api"]["tag"].as_str().map(str::to_owned);
+    if let Some(rules) = config.pointer_mut("/routing/rules").and_then(Value::as_array_mut) {
+        // The provider's API is removed along with its listener. Retargeting
+        // its rule to our mixed/TUN inbounds would swallow all user traffic.
+        if let Some(api_tag) = api_tag {
+            rules.retain(|rule| rule["outboundTag"] != api_tag);
+        }
         for rule in rules {
             retarget_inbound_tags(rule, &provider_tags, &our_tags);
         }
     }
     config["inbounds"] = ours.into();
+
+    if !leading_rules.is_empty() {
+        let routing = object_entry(&mut config, "routing");
+        let rules = routing.entry("rules").or_insert_with(|| json!([]));
+        if let Some(rules) = rules.as_array_mut() {
+            rules.splice(0..0, leading_rules);
+        }
+    }
 
     // `observatory` and `burstObservatory` stay: balancers with the leastPing
     // and leastLoad strategies choose servers from their measurements. Only the
@@ -490,9 +495,17 @@ fn from_config(source: &Value, settings: &Settings, runtime: &Runtime) -> Result
         object.remove("api");
     }
     // The provider's routing picks the main server for the front's traffic.
-    apply_corps(&mut config, settings, &runtime.corps, None);
+    apply_corps(&mut config, settings, &runtime.corps, None, &direct);
     apply_observability(&mut config, settings, runtime);
     Ok(Built { config, proxy_tags })
+}
+
+fn free_outbound_tag(outbounds: &[Value], preferred: &str) -> String {
+    let mut tag = preferred.to_owned();
+    while outbounds.iter().any(|outbound| outbound["tag"] == tag) {
+        tag.push_str("-uniray");
+    }
+    tag
 }
 
 /// Makes the core resolve the proxy servers' domains itself, through
@@ -744,16 +757,23 @@ pub fn corp_tags(index: usize) -> (String, String, String) {
 /// where networks overlap, the earlier one in the list wins. `main` is the
 /// main server's outbound for a front through it; `None` leaves that to the
 /// provider's routing.
-fn apply_corps(config: &mut Value, settings: &Settings, corps: &[Corp], main: Option<&str>) {
+fn apply_corps(config: &mut Value, settings: &Settings, corps: &[Corp], main: Option<&str>, direct: &str) {
     if corps.is_empty() {
         return;
     }
     let mut new_outbounds = Vec::new();
-    let mut rules: Vec<Value> = corps.iter().flat_map(|corp| &corp.engine.bypass).map(bypass_rule).collect();
+    let mut rules: Vec<Value> = corps.iter().flat_map(|corp| &corp.engine.bypass)
+        .map(|bypass| bypass_rule(bypass, direct)).collect();
     let mut dns_servers = Vec::new();
     let hosts: Vec<String> = corps.iter().filter_map(|corp| corp.host.as_ref()).map(|host| format!("full:{host}")).collect();
+    let dns_tag = if !hosts.is_empty() || corps.iter().any(|corp| !corp.dns.is_empty()) {
+        let dns = object_entry(config, "dns");
+        dns.entry("tag").or_insert_with(|| TAG_DNS.into()).as_str().unwrap_or(TAG_DNS).to_owned()
+    } else {
+        TAG_DNS.to_owned()
+    };
     if !hosts.is_empty() {
-        rules.push(dns_server_rule(&settings.direct_dns, TAG_DIRECT));
+        rules.push(dns_server_rule(&settings.direct_dns, direct, &dns_tag));
         dns_servers.push(json!({ "address": settings.direct_dns, "domains": hosts, "skipFallback": true }));
     }
     for (index, corp) in corps.iter().enumerate() {
@@ -787,7 +807,7 @@ fn apply_corps(config: &mut Value, settings: &Settings, corps: &[Corp], main: Op
         }
         if !corp.dns.is_empty() {
             let servers: Vec<String> = corp.dns.iter().map(|ip| format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 })).collect();
-            rules.push(json!({ "inboundTag": [TAG_DNS], "ip": servers, "outboundTag": tag }));
+            rules.push(json!({ "inboundTag": [dns_tag], "ip": servers, "outboundTag": tag }));
         }
         if !corp.routes.is_empty() {
             rules.push(json!({ "ip": corp.routes, "outboundTag": tag }));
@@ -827,23 +847,23 @@ fn apply_corps(config: &mut Value, settings: &Settings, corps: &[Corp], main: Op
 }
 
 /// Lets the engine's own connections to `bypass` out past the tunnel.
-fn bypass_rule(bypass: &Bypass) -> Value {
+fn bypass_rule(bypass: &Bypass, direct: &str) -> Value {
     let ip = bypass.addr.ip();
     let prefix = if ip.is_ipv4() { 32 } else { 128 };
     json!({
         "ip": [format!("{ip}/{prefix}")],
         "port": bypass.addr.port().to_string(),
         "network": bypass.network,
-        "outboundTag": TAG_DIRECT,
+        "outboundTag": direct,
     })
 }
 
 /// Sends the built-in DNS client's own queries to `server` through `outbound`.
-fn dns_server_rule(server: &str, outbound: &str) -> Value {
+fn dns_server_rule(server: &str, outbound: &str, dns_tag: &str) -> Value {
     let host = dns_host(server);
     let matcher = if host.parse::<IpAddr>().is_ok() { "ip" } else { "domain" };
     let value = if matcher == "ip" { host } else { format!("full:{host}") };
-    json!({ "inboundTag": [TAG_DNS], matcher: [value], "outboundTag": outbound })
+    json!({ "inboundTag": [dns_tag], matcher: [value], "outboundTag": outbound })
 }
 
 /// Host of a DNS server address such as `1.1.1.1`, `tcp://8.8.8.8:53` or

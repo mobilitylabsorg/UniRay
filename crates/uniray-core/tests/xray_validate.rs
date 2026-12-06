@@ -32,6 +32,7 @@ fn links() -> Vec<String> {
         // Xray refuses VLESS without transport security unless the server is private.
         format!("vless://{UUID}@10.0.0.1:80?type=tcp&headerType=http&host=a.example.com&path=%2F#raw-http"),
         format!("vmess://{}", STANDARD.encode(vmess.to_string())),
+        "socks://dXNlcjpwYXNz@127.0.0.1:1080#office".to_owned(),
         "trojan://password@tr.example.com:443?sni=tr.example.com&fp=chrome#trojan".to_owned(),
         format!("ss://{}@ss.example.com:8388#ss", STANDARD.encode("aes-256-gcm:password")),
         "ss://2022-blake3-aes-128-gcm:MTIzNDU2Nzg5MDEyMzQ1Ng%3D%3D@ss.example.com:8388#ss2022".to_owned(),
@@ -164,7 +165,7 @@ fn xray_accepts_generated_configs() {
 
     let mut servers: Vec<Server> = links().iter().map(|link| parse_link(link).unwrap()).collect();
     servers.extend(json_subscription_servers());
-    assert_eq!(servers.len(), 13);
+    assert_eq!(servers.len(), 14);
 
     let (settings, runtimes) = (settings_variants(), runtimes(&dir));
     let mut checked = 0;

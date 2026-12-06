@@ -8,7 +8,7 @@
 //
 // --packet-fd (Unix): a datagram socket inherited from the engine.
 // --packet-udp (Windows, which has no socketpair to inherit): the engine's UDP
-// port on 127.0.0.1. The first datagram is the token (a fourth line on stdin);
+// port on 127.0.0.1. The first datagram is the token (a line after the login and cookie on stdin);
 // the engine takes packets from that sender only, and sends to it.
 //
 // --server connects there instead of the profile's remote: the address the
@@ -17,7 +17,8 @@
 //
 // - The profile is read once and removed (it may hold keys).
 // - The credentials come on stdin, a line each: the username, the password,
-//   the answer to a challenge (a one-time code; empty without one).
+//   the CRV1 cookie (empty on the first connection). When "otp" is reported,
+//   the engine writes a fresh code on stdin.
 //   Nothing secret goes on the command line, which other users can read.
 // - It reports on stdout, a line each, what the engine needs:
 //     tun <mtu>            then the tunnel's settings, until "established":
@@ -27,6 +28,8 @@
 //     domain <suffix>
 //     established
 //     connected            the tunnel is up (again)
+//     otp                  request the configured one-time code
+//     challenge <cookie>   reconnect with this CRV1 cookie on stdin
 //     reconnecting
 //     error <message>      fatal: it exits after this
 //   The log goes to stderr.
@@ -40,11 +43,14 @@
 
 // The core's TUN abstraction on every platform, not only Android and iOS.
 #define USE_TUN_BUILDER
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
 #define OPENVPN_EXTERNAL_TUN_FACTORY
 #endif
 #include <client/ovpncli.cpp>
 #include <openvpn/tun/builder/capture.hpp>
+#if defined(__APPLE__)
+#include <openvpn/tun/builder/client.hpp>
+#endif
 
 #include <atomic>
 #include <cstdio>
@@ -256,6 +262,19 @@ class Client : public ClientAPI::OpenVPNClient
     {
         return new PacketTunFactory(config, this, packet_port, token);
     }
+#elif defined(__APPLE__)
+    TunClientFactory *new_tun_factory(const ExternalTun::Config &config, const OptionList &) override
+    {
+        // A macOS utun carries a four-byte address-family prefix. Our Unix
+        // socketpair carries raw IP datagrams in both directions.
+        packet_factory = TunBuilderClient::ClientConfig::new_obj();
+        packet_factory->builder = this;
+        packet_factory->frame = config.frame;
+        packet_factory->stats = config.stats;
+        packet_factory->tun_prop = config.tun_prop;
+        packet_factory->tun_prefix = false;
+        return packet_factory.get();
+    }
 #endif
 
     bool tun_builder_new() override
@@ -368,13 +387,22 @@ class Client : public ClientAPI::OpenVPNClient
     {
         if (ev.name == "DYNAMIC_CHALLENGE")
         {
-            // The server asks for a response (a one-time code) and ends the
-            // session; main() connects again with it.
+            // OpenVPN 3 ends this connection. A new client must handle CRV1.
+            // The cookie can contain the login and server state: stdout is the
+            // private engine pipe, stderr is the application log.
+            say("challenge " + ev.info);
+            return;
+        }
+        else if (ev.name == "INFO" && ev.info.rfind("CR_TEXT:", 0) == 0)
+        {
+            if (waiting_for_code.exchange(true))
             {
-                std::lock_guard<std::mutex> lock(challenge_mutex);
-                challenge = ev.info;
+                failed = true;
+                say("error repeated pending OTP request");
             }
-            std::thread([this] { stop(); }).detach();
+            else
+                say("otp");
+            return;
         }
         else if (ev.name == "CONNECTED")
             say("connected");
@@ -414,21 +442,20 @@ class Client : public ClientAPI::OpenVPNClient
         req.errorText = "external PKI is not supported";
     }
 
+    void submit_code(const std::string &code)
+    {
+        if (waiting_for_code.exchange(false) && !code.empty())
+            post_cc_msg("CR_RESPONSE," + base64->encode(code));
+    }
+
     // A fatal event ended the session (AUTH_FAILED and the like).
     std::atomic<bool> failed{false};
 
-    // The cookie of the server's dynamic challenge, once it asked; taken once.
-    std::string take_challenge()
-    {
-        std::lock_guard<std::mutex> lock(challenge_mutex);
-        std::string cookie;
-        cookie.swap(challenge);
-        return cookie;
-    }
-
   private:
-    std::mutex challenge_mutex;
-    std::string challenge;
+    std::atomic<bool> waiting_for_code{false};
+#if defined(__APPLE__)
+    TunBuilderClient::ClientConfig::Ptr packet_factory;
+#endif
     int packet_fd;
     unsigned short packet_port;
     std::string token;
@@ -454,7 +481,7 @@ class Client : public ClientAPI::OpenVPNClient
 
 int main(int argc, char *argv[])
 {
-    std::string config_path, server, port, proto;
+    std::string config_path, server, port, proto, otp_mode;
     int packet_fd = -1, packet_port = 0;
     for (int i = 1; i + 1 < argc; i += 2)
     {
@@ -465,6 +492,8 @@ int main(int argc, char *argv[])
             packet_fd = std::atoi(argv[i + 1]);
         else if (flag == "--packet-udp")
             packet_port = std::atoi(argv[i + 1]);
+        else if (flag == "--otp-mode")
+            otp_mode = argv[i + 1];
         else if (flag == "--server")
             server = argv[i + 1];
         else if (flag == "--port")
@@ -488,23 +517,26 @@ int main(int argc, char *argv[])
     file.close();
     std::remove(config_path.c_str());
 
-    // The answer to a challenge (a one-time code), empty without one.
-    std::string username, password, response;
+    std::string username, password, cookie;
     std::getline(std::cin, username);
     std::getline(std::cin, password);
-    std::getline(std::cin, response);
+    std::getline(std::cin, cookie);
     std::string token;
     if (packet_port > 0)
         std::getline(std::cin, token);
     if (packet_port > 0 && token.empty())
         fail("no token for the packet socket");
 
-    ClientAPI::OpenVPNClientHelper helper;
     Client client(packet_fd, static_cast<unsigned short>(packet_port), token);
 
     ClientAPI::Config config;
     config.content = profile.str();
     // The engine reconnects on its own terms; the core retries within a session.
+    if (!otp_mode.empty())
+    {
+        config.info = true;
+        config.ssoMethods = "crtext";
+    }
     config.connTimeout = 0;
     config.retryOnAuthFailed = false;
     // A profile with no client certificate logs in with the user name and
@@ -527,17 +559,29 @@ int main(int argc, char *argv[])
     const ClientAPI::EvalConfig eval = client.eval_config(config);
     if (eval.error)
         fail("the profile: " + eval.message);
-    if (!eval.autologin)
+    if (!eval.autologin || !cookie.empty())
     {
         ClientAPI::ProvideCreds creds;
         creds.username = username;
         creds.password = password;
-        // The profile's static-challenge: the core sends it with the password.
-        if (!eval.staticChallenge.empty())
+        const bool challenge = !cookie.empty() || !eval.staticChallenge.empty();
+        if (challenge || otp_mode == "code" || otp_mode == "append")
         {
-            if (response.empty())
-                fail("the profile asks for a one-time code (static-challenge), and none is set");
-            creds.response = response;
+            if (otp_mode.empty())
+                fail("the server asks for a one-time code, and none is set");
+            say("otp");
+            std::string code;
+            if (!std::getline(std::cin, code) || code.empty())
+                fail("no one-time code received");
+            if (challenge)
+            {
+                creds.dynamicChallengeCookie = cookie;
+                creds.response = code;
+            }
+            else if (otp_mode == "append")
+                creds.password += code;
+            else
+                creds.password = code;
         }
         const ClientAPI::Status status = client.provide_creds(creds);
         if (status.error)
@@ -548,28 +592,12 @@ int main(int argc, char *argv[])
     std::thread watcher([&client] {
         std::string line;
         while (std::getline(std::cin, line))
-        {
-        }
+            client.submit_code(line);
         client.stop();
     });
     watcher.detach();
 
     ClientAPI::Status status = client.connect();
-    // A dynamic challenge: once more with the response, which is not tried twice.
-    const std::string cookie = client.take_challenge();
-    if (!cookie.empty() && !client.failed)
-    {
-        if (response.empty())
-            fail("the server asks for a one-time code (dynamic challenge), and none is set");
-        ClientAPI::ProvideCreds creds;
-        creds.username = username;
-        creds.dynamicChallengeCookie = cookie;
-        creds.response = response;
-        const ClientAPI::Status given = client.provide_creds(creds);
-        if (given.error)
-            fail("the challenge response: " + given.message);
-        status = client.connect();
-    }
     if (client.failed)
         quit(1);
     if (status.error)

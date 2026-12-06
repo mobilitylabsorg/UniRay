@@ -139,7 +139,7 @@ fn json_configs() {
     // A single config object and its base64 form work too.
     let single = json!({ "outbounds": [{ "protocol": "trojan", "settings": { "address": "t.example.com", "port": 443, "password": "p" } }] })
         .to_string();
-    for body in [single.clone(), STANDARD.encode(&single)] {
+    for body in [single.clone(), STANDARD.encode(&single), STANDARD.encode(format!("\u{feff}\n{single}"))] {
         let parsed = parse_response(200, &HashMap::new(), &body, true).unwrap();
         assert_eq!(parsed.servers[0].name, "t.example.com:443");
         assert!(parsed.servers[0].warnings.is_empty());

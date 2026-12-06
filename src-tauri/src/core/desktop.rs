@@ -133,9 +133,23 @@ impl Running {
         let config_bytes = serde_json::to_vec(&built.config).map_err(|err| CmdError::core(err.to_string()))?;
         write_private(&config_path, &config_bytes).map_err(CmdError::io)?;
 
+        #[cfg(target_os = "macos")]
+        let policy = if settings.kill_switch {
+            if !tun { return Err(CmdError::core("Kill Switch requires TUN mode")); }
+            let peers = runtime.engines().flat_map(|engine| engine.bypass.iter().map(|bypass| bypass.addr)).collect();
+            let hosts: Vec<_> = runtime.corps.iter().filter_map(|corp| {
+                Some((corp.host.clone()?, corp.engine.bypass.first()?.addr.ip()))
+            }).collect();
+            Some(super::kill_switch::prepare(&built.config, &settings.direct_dns, peers, &hosts, &state.paths.run_dir).await?)
+        } else {
+            if super::kill_switch::armed() { return Err(CmdError::core("Disable the active Kill Switch in Settings first")); }
+            None
+        };
+        #[cfg(not(target_os = "macos"))]
+        let policy: Option<std::path::PathBuf> = None;
         let log_mark = logs::mark();
         let (stop, supervisor, mut exited, tailer, engine_children) =
-            launch(app, tun, &config_path, &engines, generation).await?;
+            launch(app, tun, &config_path, &engines, generation, policy.as_deref()).await?;
 
         let timeout = if tun { READY_TIMEOUT_TUN } else { READY_TIMEOUT };
         let mut ports = vec![metrics_port, mixed_port];
@@ -305,6 +319,7 @@ async fn launch(
     config_path: &Path,
     engines: &[&EngineRun],
     generation: u64,
+    _policy: Option<&Path>,
 ) -> CmdResult<Launched> {
     let state = app.state::<App>();
     let engine_configs: Vec<std::path::PathBuf> =
@@ -328,7 +343,7 @@ async fn launch(
         {
             let engines: Vec<(&str, &Path)> =
                 engines.iter().zip(&engine_configs).map(|(run, path)| (run.mode, path.as_path())).collect();
-            return spawn_elevated(app, config_path, &engines, generation).await;
+            return spawn_elevated(app, config_path, &engines, generation, _policy).await;
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {
@@ -465,6 +480,7 @@ async fn spawn_elevated(
     config_path: &Path,
     engines: &[(&str, &Path)],
     generation: u64,
+    policy: Option<&Path>,
 ) -> CmdResult<Launched> {
     use std::ffi::{OsStr, OsString};
     use std::sync::Arc;
@@ -487,6 +503,9 @@ async fn spawn_elevated(
         stop_file.clone().into_os_string(),
         log_file.clone().into_os_string(),
     ];
+    if let Some(path) = policy {
+        args.extend(["--kill-switch".into(), path.as_os_str().into()]);
+    }
     for (mode, config) in engines {
         args.extend(["--engine".into(), state.paths.engine.clone().into_os_string(), (*mode).into(), (*config).into()]);
     }

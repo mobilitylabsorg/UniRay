@@ -34,6 +34,9 @@
 // Started hidden through UAC on Windows: no console window.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(target_os = "macos")]
+mod kill_switch;
+
 #[cfg(unix)]
 fn main() -> std::process::ExitCode {
     unix::run()
@@ -138,7 +141,19 @@ mod unix {
 
     pub fn run() -> ExitCode {
         let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+        #[cfg(target_os = "macos")]
+        if args.len() == 1 && args[0] == "--release-kill-switch" {
+            return match crate::kill_switch::release() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => { eprintln!("uniray-helper: releasing Kill Switch: {err}"); ExitCode::FAILURE }
+            };
+        }
         let (args, engines) = super::split_engines(&args);
+        #[cfg(target_os = "macos")]
+        let (args, policy) = match args {
+            [base @ .., flag, path] if flag == "--kill-switch" => (base, Some(PathBuf::from(path))),
+            base => (base, None),
+        };
         let (xray, config, assets, detached) = match args {
             [xray, config, assets] => (xray, config, assets, None),
             [xray, config, assets, gui, stop_file, log_file] => {
@@ -176,6 +191,14 @@ mod unix {
             });
         }
 
+        #[cfg(target_os = "macos")]
+        let _kill_switch = match policy.as_deref().map(crate::kill_switch::arm).transpose() {
+            Ok(session) => session,
+            Err(err) => {
+                eprintln!("uniray-helper: cannot arm Kill Switch: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
         let mut engines = match super::spawn_all(engines.iter().map(|engine| spawn(super::engine_command(engine)))) {
             Ok(engines) => engines,
             Err(err) => {

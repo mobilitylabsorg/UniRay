@@ -126,6 +126,7 @@ pub fn run() {
             commands::update_all_subscriptions,
             commands::delete_subscription,
             commands::save_settings,
+            commands::set_kill_switch,
             corp::corp_import,
             corp::corp_checkpoint,
             corp::corp_save,

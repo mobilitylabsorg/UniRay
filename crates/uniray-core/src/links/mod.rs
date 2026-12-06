@@ -16,8 +16,8 @@ use url::{Params, RawUrl};
 pub(crate) use url::{decode_base64, decode_base64_str, parse as parse_url};
 
 /// Schemes [`parse_link`] understands.
-pub const SCHEMES: [&str; 11] = [
-    "vless", "vmess", "trojan", "ss", "hysteria2", "hy2", "vpn", "wireguard", "wg", "naive+https", "naive+quic",
+pub const SCHEMES: [&str; 13] = [
+    "vless", "vmess", "trojan", "ss", "hysteria2", "hy2", "vpn", "wireguard", "wg", "naive+https", "naive+quic", "socks", "socks5",
 ];
 
 pub fn is_link(line: &str) -> bool {
@@ -39,6 +39,7 @@ pub fn parse_link(link: &str) -> Result<Server> {
         "vmess" => vmess(link),
         "trojan" => trojan(link),
         "ss" => shadowsocks(link),
+        "socks" | "socks5" => socks(link),
         "hysteria2" | "hy2" => hysteria2(link),
         _ => Err(Error::UnsupportedScheme(scheme)),
     }?;
@@ -252,6 +253,48 @@ fn trojan(link: &str) -> Result<Parsed> {
         port,
         transport: stream.transport,
         security: stream.security,
+        warnings,
+    })
+}
+
+/// SOCKS5 subscriptions use plain credentials, base64 userinfo, or base64
+/// of the complete authority. Decode the authority before splitting the
+/// endpoint so an IPv6 address and a password containing ':' both survive.
+fn socks(link: &str) -> Result<Parsed> {
+    let (_, body, query, fragment) = url::split(link)?;
+    let decoded;
+    let authority = if body.contains('@') || body.contains(':') {
+        body
+    } else {
+        decoded = decode_base64_str(body)
+            .ok_or_else(|| Error::InvalidLink("invalid SOCKS endpoint".into()))?;
+        &decoded
+    };
+    let url = url::parse_authority(authority)?;
+    let port = url.port()?;
+    let mut settings = json!({ "address": url.host, "port": port });
+    if let Some(credentials) = url.userinfo {
+        let credentials = if credentials.contains(':') {
+            credentials
+        } else {
+            decode_base64_str(&credentials)
+                .ok_or_else(|| Error::InvalidLink("invalid SOCKS credentials".into()))?
+        };
+        let (user, pass) = credentials.split_once(':')
+            .ok_or_else(|| Error::InvalidLink("expected SOCKS username and password".into()))?;
+        settings["user"] = user.into();
+        settings["pass"] = pass.into();
+    }
+    let mut warnings = Vec::new();
+    let stream = stream::build(&Params::parse(query), "none", &mut warnings)?;
+    Ok(Parsed {
+        name: fragment,
+        protocol: "socks",
+        address: url.host,
+        port,
+        transport: stream.transport,
+        security: stream.security,
+        outbound: json!({ "protocol": "socks", "settings": settings, "streamSettings": stream.settings }),
         warnings,
     })
 }

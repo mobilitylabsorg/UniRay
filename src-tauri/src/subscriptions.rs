@@ -61,27 +61,44 @@ async fn fetch(app: &AppHandle, url: &str) -> CmdResult<Parsed> {
     }
     let hwid_sent = headers.iter().any(|(name, _)| *name == "x-hwid");
 
-    let request = |client: &reqwest::Client| {
-        let mut request = client.get(url);
-        for (name, value) in &headers {
-            request = request.header(*name, value);
+    let mixed_port = state.connection.lock().unwrap().mixed_port;
+    #[cfg(target_os = "macos")]
+    if mixed_port.is_none() {
+        // Other macOS clients can provide the system HTTP(S) proxy before
+        // UniRay has any servers to connect to. Read it on each refresh.
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(subscription_network_error)?;
+        return request_subscription(&client, url, &headers, hwid_sent).await;
+    }
+    let direct = request_subscription(&state.http, url, &headers, hwid_sent).await;
+    if let Err(err) = &direct {
+        if err.code == "network" {
+            if let Some(client) = mixed_port.and_then(|port| proxied_client(&settings, port)) {
+                return request_subscription(&client, url, &headers, hwid_sent).await;
+            }
         }
-        request.send()
-    };
-    let response = match request(&state.http).await {
-        Ok(response) => response,
-        Err(direct_err) => {
-            // The panel may be reachable only through the VPN.
-            let mixed_port = state.connection.lock().unwrap().mixed_port;
-            let settings = state.store.lock().unwrap().data.settings.clone();
-            let proxied = match mixed_port.and_then(|port| proxied_client(&settings, port)) {
-                Some(client) => request(&client).await.ok(),
-                None => None,
-            };
-            proxied.ok_or_else(|| CmdError::network(describe(&direct_err)))?
-        }
-    };
+    }
+    direct
+}
 
+fn subscription_network_error(err: reqwest::Error) -> CmdError {
+    CmdError::network(describe(&err.without_url()))
+}
+
+async fn request_subscription(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &[(&str, String)],
+    hwid_sent: bool,
+) -> CmdResult<Parsed> {
+    let mut request = client.get(url);
+    for (name, value) in headers {
+        request = request.header(*name, value);
+    }
+    let mut response = request.send().await.map_err(subscription_network_error)?;
     let status = response.status().as_u16();
     let response_headers: HashMap<String, String> = response
         .headers()
@@ -90,11 +107,14 @@ async fn fetch(app: &AppHandle, url: &str) -> CmdResult<Parsed> {
             (name.as_str().to_ascii_lowercase(), String::from_utf8_lossy(value.as_bytes()).into_owned())
         })
         .collect();
-    let body = response
-        .text()
-        .await
-        .map_err(|err| CmdError::network(describe(&err)))?;
-    Ok(subscription::parse_response(status, &response_headers, &body, hwid_sent)?)
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(subscription_network_error)? {
+        if body.len() + chunk.len() > 16 * 1024 * 1024 {
+            return Err(CmdError::new("invalidConfig", "subscription exceeds 16 MiB"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(subscription::parse_response(status, &response_headers, &String::from_utf8_lossy(&body), hwid_sent)?)
 }
 
 /// GETs a JSON document (the GitHub API's latest release), directly or,
@@ -287,4 +307,45 @@ pub fn spawn_auto_update(app: AppHandle) {
             tokio::time::sleep(AUTO_UPDATE_CHECK).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[tokio::test]
+    async fn compressed_subscription_refresh_preserves_identity() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        // gzip("socks://127.0.0.1:1080#office"). The server requires the
+        // same device header on both the initial import and refresh.
+        let gzip = STANDARD.decode("H4sIAAAAAAAC/yvOT84uttLXNzQy1zMAQkMrQwMLA+X8tLTM5FQAX4ocVR0AAAA=").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/sub", listener.local_addr().unwrap());
+        let panel = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 1024];
+                while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let n = conn.read(&mut buffer).unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&buffer[..n]);
+                }
+                let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+                assert!(request.contains("x-hwid: test-device"));
+                write!(conn, "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", gzip.len()).unwrap();
+                conn.write_all(&gzip).unwrap();
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let headers = [("x-hwid", "test-device".to_owned())];
+        let first = request_subscription(&client, &url, &headers, true).await.unwrap();
+        let second = request_subscription(&client, &url, &headers, true).await.unwrap();
+        let updated = subscription::reconcile(&first.servers, second.servers, "test");
+        assert_eq!(updated[0].name, "office");
+        assert_eq!(updated[0].id, first.servers[0].id);
+        panel.join().unwrap();
+    }
 }

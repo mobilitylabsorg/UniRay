@@ -40,12 +40,12 @@ func TestTOTPPeriodKeptBetweenRuns(t *testing.T) {
 	first, _ := parseTOTP("JBSWY3DPEHPK3PXP")
 	first.period = 2
 	first.remember(dir)
-	first.next()
+	first.next(nil)
 	second, _ := parseTOTP("JBSWY3DPEHPK3PXP")
 	second.period = 2
 	second.remember(dir)
 	started := time.Now()
-	second.next()
+	second.next(nil)
 	if second.lastStep != first.lastStep+1 {
 		t.Errorf("step %d after %d", second.lastStep, first.lastStep)
 	}
