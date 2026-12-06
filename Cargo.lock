@@ -5164,6 +5164,7 @@ name = "uniray-helper"
 version = "0.4.4"
 dependencies = [
  "libc",
+ "serde",
  "serde_json",
  "windows-sys 0.61.2",
 ]

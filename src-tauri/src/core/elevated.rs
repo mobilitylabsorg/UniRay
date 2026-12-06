@@ -1,9 +1,9 @@
 //! Running the TUN helper as administrator on Windows and macOS.
 //!
 //! Windows starts it through UAC (`ShellExecuteExW` with the `runas` verb),
-//! macOS through osascript's administrator prompt. Either way it shares no
-//! pipes with the app, so it is told to stop through a file; it also stops by
-//! itself when the app process is gone. See `crates/uniray-helper`.
+//! macOS installs a launchd service on first use. Windows signals its worker
+//! through a stop file, while macOS supervises it over an authenticated local
+//! socket. See `crates/uniray-helper`.
 
 use std::ffi::OsStr;
 
@@ -146,52 +146,166 @@ pub fn applescript_string(script: &str) -> String {
 pub use macos::{LaunchError, Process};
 
 #[cfg(target_os = "macos")]
+#[path = "../../../crates/uniray-helper/src/macos_protocol.rs"]
+mod macos_protocol;
+
+#[cfg(target_os = "macos")]
 mod macos {
     use std::ffi::OsStr;
+    use std::io::{self, BufReader};
+    use std::net::Shutdown;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
     use std::path::Path;
+    use std::process::Command;
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     use super::{applescript_string, sh_quote};
+    use super::macos_protocol::{self as protocol, Engine, Request, Response};
 
-    /// The helper, running as root; known by its pid.
-    pub struct Process(libc::pid_t);
+    static INSTALL: Mutex<()> = Mutex::new(());
 
+    /// The worker runs while this connection remains open.
+    pub struct Process {
+        pid: libc::pid_t,
+        link: UnixStream,
+    }
+
+    #[derive(Debug)]
     pub enum LaunchError {
-        /// The user cancelled the password prompt.
         Cancelled,
         Failed(String),
     }
 
-    impl Process {
-        /// Starts `program` as root after the system's administrator prompt.
-        /// `do shell script` waits for the command, so it is started in the
-        /// background and the command prints its pid. Blocks while the prompt
-        /// is shown, so call it off the async runtime.
-        pub fn launch(program: &Path, args: &[&OsStr]) -> Result<Self, LaunchError> {
-            let command: Vec<String> = std::iter::once(program.as_os_str()).chain(args.iter().copied()).map(sh_quote).collect();
-            let shell = format!("{} </dev/null >/dev/null 2>&1 & echo $!", command.join(" "));
-            let script = format!("do shell script {} with administrator privileges", applescript_string(&shell));
-            let output = std::process::Command::new("/usr/bin/osascript")
-                .arg("-e")
-                .arg(script)
-                .output()
-                .map_err(|err| LaunchError::Failed(err.to_string()))?;
-            if !output.status.success() {
-                let message = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-                // "User canceled. (-128)"
-                return Err(if message.contains("-128") { LaunchError::Cancelled } else { LaunchError::Failed(message) });
+    impl From<io::Error> for LaunchError {
+        fn from(err: io::Error) -> Self {
+            Self::Failed(err.to_string())
+        }
+    }
+
+    fn connect() -> Result<Option<BufReader<UnixStream>>, LaunchError> {
+        let stream = match UnixStream::connect(protocol::SOCKET) {
+            Ok(stream) => stream,
+            Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let (mut uid, mut gid) = (0, 0);
+        // SAFETY: getpeereid writes to the live UID and GID output values.
+        if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 || uid != 0 {
+            return Err(LaunchError::Failed("unexpected service identity".into()));
+        }
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let mut link = BufReader::new(stream);
+        match protocol::receive(&mut link, 4096)? {
+            Response::Ready => Ok(Some(link)),
+            Response::NeedsApproval => Ok(None),
+            _ => Err(LaunchError::Failed("unexpected service handshake".into())),
+        }
+    }
+
+    fn install(helper: &Path) -> Result<(), LaunchError> {
+        let app = helper.ancestors().nth(3).filter(|path| path.extension() == Some(OsStr::new("app")))
+            .ok_or_else(|| LaunchError::Failed("install UniRay from the signed macOS app bundle".into()))?;
+        let output = Command::new("/usr/bin/codesign").args(["-d", "--verbose=4"]).arg(app).output()?;
+        let description = String::from_utf8_lossy(&output.stderr);
+        let hash = description.lines().find_map(|line| line.strip_prefix("CDHash="))
+            .filter(|hash| output.status.success() && hash.len() == 40 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .ok_or_else(|| LaunchError::Failed("cannot read the UniRay app signature".into()))?;
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() }.to_string();
+        let args = [app.as_os_str(), OsStr::new(hash), OsStr::new(&uid),
+            OsStr::new(protocol::SUPPORT), OsStr::new("dev.uniray.fork.helper")];
+        let args = args.into_iter().map(sh_quote).collect::<Vec<_>>().join(" ");
+        let shell = format!("/bin/sh -c {} uniray-install {args}",
+            sh_quote(OsStr::new(include_str!("install_macos_service.sh"))));
+        let script = format!("do shell script {} with administrator privileges", applescript_string(&shell));
+        let output = Command::new("/usr/bin/osascript").args(["-e", &script]).output()?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            let message = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            Err(if message.contains("-128") { LaunchError::Cancelled } else { LaunchError::Failed(message) })
+        }
+    }
+
+    fn approved(helper: &Path) -> Result<BufReader<UnixStream>, LaunchError> {
+        let _install = INSTALL.lock().map_err(|err| LaunchError::Failed(err.to_string()))?;
+        if let Some(link) = connect()? {
+            return Ok(link);
+        }
+        // launchd may still be restarting an already-installed service.
+        if Path::new("/Library/LaunchDaemons/dev.uniray.fork.helper.plist").exists()
+            && !Path::new(protocol::SOCKET).exists()
+        {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if let Some(link) = connect()? {
+                    return Ok(link);
+                }
+                std::thread::sleep(Duration::from_millis(150));
             }
-            String::from_utf8_lossy(&output.stdout)
-                .trim()
-                .parse()
-                .map(Self)
-                .map_err(|_| LaunchError::Failed("the helper's pid did not come back".into()))
+        }
+        install(helper)?;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            if let Some(link) = connect()? {
+                return Ok(link);
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        Err(LaunchError::Failed("the installed service did not authorize this copy of UniRay".into()))
+    }
+
+    fn load(path: &Path) -> io::Result<serde_json::Value> {
+        let file = std::fs::File::open(path)?;
+        serde_json::from_reader(file).map_err(io::Error::other)
+    }
+
+    impl Process {
+        pub fn launch(
+            helper: &Path, config: &Path, log: &Path, policy: Option<&Path>, engines: &[(&str, &Path)],
+        ) -> Result<Self, LaunchError> {
+            let request = Request::Start {
+                config: load(config)?,
+                log_path: log.to_str().ok_or_else(|| LaunchError::Failed("invalid log path".into()))?.to_owned(),
+                policy: policy.map(load).transpose()?,
+                engines: engines.iter().map(|(mode, path)| Ok(Engine {
+                    mode: (*mode).into(),
+                    config: load(path)?,
+                })).collect::<io::Result<_>>()?,
+            };
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let mut link = approved(helper)?;
+                protocol::send(link.get_mut(), &request)?;
+                match protocol::receive(&mut link, 4096)? {
+                    Response::Started(pid) if (2..=i32::MAX as u32).contains(&pid) => {
+                        return Ok(Self { pid: pid as libc::pid_t, link: link.into_inner() });
+                    }
+                    Response::Busy if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+                    Response::Busy => return Err(LaunchError::Failed("the previous tunnel is still stopping".into())),
+                    Response::Error(err) => return Err(LaunchError::Failed(err)),
+                    _ => return Err(LaunchError::Failed("unexpected tunnel start response".into())),
+                }
+            }
+        }
+
+        pub fn release_kill_switch(helper: &Path) -> Result<(), LaunchError> {
+            let mut link = approved(helper)?;
+            protocol::send(link.get_mut(), &Request::ReleaseKillSwitch)?;
+            match protocol::receive(&mut link, 4096)? {
+                Response::Ready => Ok(()),
+                Response::Error(err) => Err(LaunchError::Failed(err)),
+                _ => Err(LaunchError::Failed("unexpected Kill Switch response".into())),
+            }
         }
 
         fn alive(&self) -> bool {
             // SAFETY: signal 0 only checks for the process. A root process
             // answers EPERM to us, which means it is there.
-            let checked = unsafe { libc::kill(self.0, 0) };
+            let checked = unsafe { libc::kill(self.pid, 0) };
             checked == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
         }
 
@@ -210,9 +324,9 @@ mod macos {
             }
         }
 
-        /// A root process cannot be signalled from here; the stop file and
-        /// the helper's watch on the app are what end it.
-        pub fn terminate(&self) {}
+        pub fn terminate(&self) {
+            let _ = self.link.shutdown(Shutdown::Both);
+        }
     }
 }
 
