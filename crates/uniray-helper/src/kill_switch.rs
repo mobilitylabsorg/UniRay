@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -58,9 +58,34 @@ fn lock() -> io::Result<File> {
     Ok(file)
 }
 
+/// The tunnel's own subnet, from a `gateway` entry such as `172.19.0.1/30`.
+///
+/// Xray's gateway is one host of that subnet; macOS puts the interface itself
+/// on another (`172.19.0.2`), and that address is the source of everything that
+/// enters the tunnel. A pass rule for the gateway alone matches nothing, and
+/// the final `block drop` then cuts off the tunnel's own traffic. The prefix
+/// is kept narrow: a different VPN that reuses the utun unit has other
+/// addresses.
+fn subnet(cidr: &str) -> io::Result<String> {
+    let bad = || io::Error::other(format!("invalid Kill Switch tunnel subnet {cidr:?}"));
+    let (addr, prefix) = cidr.split_once('/').ok_or_else(bad)?;
+    let prefix: u32 = prefix.parse().map_err(|_| bad())?;
+    match addr.parse::<IpAddr>().map_err(|_| bad())? {
+        IpAddr::V4(addr) if (24..=32).contains(&prefix) => {
+            let net = Ipv4Addr::from(u32::from(addr) & (u32::MAX << (32 - prefix)));
+            Ok(format!("{net}/{prefix}"))
+        }
+        IpAddr::V6(addr) if (64..=128).contains(&prefix) => {
+            let net = Ipv6Addr::from(u128::from(addr) & (u128::MAX << (128 - prefix)));
+            Ok(format!("{net}/{prefix}"))
+        }
+        _ => Err(bad()),
+    }
+}
+
 fn rules(
     interface: &str,
-    sources: &BTreeSet<IpAddr>,
+    sources: &BTreeSet<String>,
     peers: &BTreeSet<SocketAddr>,
 ) -> io::Result<String> {
     if interface
@@ -75,9 +100,10 @@ fn rules(
     }
     let mut policy = String::new();
     // A different VPN can reuse a utun unit after Xray exits.
-    for ip in sources {
+    let subnets = sources.iter().map(|cidr| subnet(cidr)).collect::<io::Result<BTreeSet<_>>>()?;
+    for net in &subnets {
         policy.push_str(&format!(
-            "pass out quick on {interface} from {ip} to any no state\n"
+            "pass out quick on {interface} from {net} to any no state\n"
         ));
     }
     // Only root-owned transport sockets (the elevated core and its engines)
@@ -130,7 +156,7 @@ impl Drop for Session {
 }
 
 pub fn arm(path: &Path) -> io::Result<Session> {
-    let (interface, sources, peers): (String, BTreeSet<IpAddr>, BTreeSet<SocketAddr>) =
+    let (interface, sources, peers): (String, BTreeSet<String>, BTreeSet<SocketAddr>) =
         serde_json::from_reader(File::open(path)?)?;
     let policy = rules(&interface, &sources, &peers)?;
     let mut lock = lock()?;
@@ -281,7 +307,7 @@ mod tests {
             }
             Ok(String::new())
         };
-        let sources = ["172.19.0.1".parse().unwrap()].into();
+        let sources = ["172.19.0.1/30".to_owned()].into();
         let first = rules("utun90", &sources, &BTreeSet::new()).unwrap();
         install(&first, &state, &fake_pf).unwrap();
         assert_eq!(loaded.borrow().as_str(), first);
@@ -370,18 +396,35 @@ mod tests {
     }
 
     #[test]
+    fn tunnel_subnet_covers_the_interface_address_not_just_the_gateway() {
+        // What a Mac showed: Xray's gateway is 172.19.0.1/30, the interface
+        // itself is 172.19.0.2, and that is the source of all tunnel traffic.
+        assert_eq!(subnet("172.19.0.1/30").unwrap(), "172.19.0.0/30");
+        assert_eq!(subnet("fdfe:dcba:9876::1/126").unwrap(), "fdfe:dcba:9876::/126");
+        let net: Ipv4Addr = "172.19.0.0".parse().unwrap();
+        let own: Ipv4Addr = "172.19.0.2".parse().unwrap();
+        assert_eq!(u32::from(own) & (u32::MAX << 2), u32::from(net));
+        // Nothing else reaches PF: no bare address, no wide prefix, no syntax.
+        for bad in [
+            "172.19.0.1", "172.19.0.1/0", "172.19.0.1/8", "172.19.0.1/33", "fdfe::1/32",
+            "x/30", "172.19.0.1/ 30", "172.19.0.1/30\npass out all", "172.19.0.1 any/30",
+        ] {
+            assert!(subnet(bad).is_err(), "{bad:?}");
+        }
+        assert!(rules("utun93", &["172.19.0.1".to_owned()].into(), &BTreeSet::new()).is_err());
+    }
+
+    #[test]
     fn macos_parser_accepts_dual_stack_policy_and_rejects_foreign_interfaces() {
         let peers = [
             "192.0.2.4:443".parse().unwrap(),
             "[2001:db8::1]:1194".parse().unwrap(),
         ]
         .into();
-        let sources = [
-            "172.19.0.1".parse().unwrap(),
-            "fdfe:dcba:9876::1".parse().unwrap(),
-        ]
-        .into();
+        let sources = ["172.19.0.1/30".to_owned(), "fdfe:dcba:9876::1/126".to_owned()].into();
         let text = rules("utun92", &sources, &peers).unwrap();
+        assert!(text.contains("pass out quick on utun92 from 172.19.0.0/30 to any no state"));
+        assert!(text.contains("pass out quick on utun92 from fdfe:dcba:9876::/126 to any no state"));
         assert!(text.contains("to 192.0.2.4 port 443 user root"));
         assert!(text.contains("inet6 proto { tcp udp } to 2001:db8::1 port 1194 user root"));
         assert!(text.ends_with("block drop out quick all\n"));
