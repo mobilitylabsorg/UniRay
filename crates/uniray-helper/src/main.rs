@@ -258,16 +258,30 @@ mod unix {
         }
         #[cfg(target_os = "macos")]
         if let (Some(detached), Some((state, services))) = (&detached, &dns_state) {
-            if let Err(err) = system_dns::point_at_tunnel(
-                &PathBuf::from(config), state, services, || detached.should_stop() || STOP.load(Ordering::SeqCst)
-            ) {
-                eprintln!("uniray-helper: TUN DNS startup failed: {err}");
-                stop(&mut child);
-                engines.iter_mut().for_each(stop_engine);
-                system_dns::restore(state);
-                return ExitCode::FAILURE;
+            // Xray or an engine dying is not a DNS failure: the loop below reports it, and its own
+            // message must not be buried under "TUN DNS startup failed".
+            match system_dns::point_at_tunnel(&PathBuf::from(config), state, services, || {
+                detached.should_stop()
+                    || STOP.load(Ordering::SeqCst)
+                    || !matches!(child.try_wait(), Ok(None))
+                    || engines.iter_mut().any(|engine| !matches!(engine.try_wait(), Ok(None)))
+            }) {
+                Ok(true) => eprintln!("uniray-helper: TUN DNS ready"),
+                Ok(false) => {}
+                Err(err) => {
+                    eprintln!("uniray-helper: TUN DNS startup failed: {err}");
+                    if _kill_switch.is_some() {
+                        // Stopping now drops the session into its idle block. The way out is
+                        // the Kill Switch toggle in Settings, or `uniray-helper --release-kill-switch` as root.
+                        eprintln!("uniray-helper: the Kill Switch stays armed and blocks the network: turn it off in Settings");
+                    }
+                    stop(&mut child);
+                    engines.iter_mut().for_each(stop_engine);
+                    system_dns::restore(state);
+                    let _ = std::fs::remove_file(&detached.stop_file);
+                    return ExitCode::FAILURE;
+                }
             }
-            eprintln!("uniray-helper: TUN DNS ready");
         }
 
         let code = loop {
@@ -371,25 +385,63 @@ mod unix {
         use std::process::{Command, Stdio};
         use std::time::{Duration, Instant};
 
-        const CHECK_TIMEOUT: Duration = Duration::from_secs(7);
+        /// The same wait the Windows probe gives the tunnel.
+        const CHECK_TIMEOUT: Duration = Duration::from_secs(12);
 
-        pub fn point_at_tunnel(
-            config: &Path, state: &Path, services: &[String], stopped: impl Fn() -> bool,
-        ) -> io::Result<()> {
-            let (name, server) = tun_dns(config).ok_or_else(|| io::Error::other("missing TUN DNS configuration"))?;
-            let deadline = Instant::now() + CHECK_TIMEOUT;
-            let server_ip: IpAddr = server.parse().map_err(io::Error::other)?;
-            while !stopped() && Instant::now() < deadline {
-                if interface_exists(&name) && dns_answers(&name, server_ip) {
-                    break;
+        #[derive(Debug, PartialEq, Eq)]
+        enum Wait {
+            Ready,
+            Halted,
+            TimedOut,
+        }
+
+        /// Polls `ready` until it holds, `halted` says the run is over, or the
+        /// time is up. A success that lands after the deadline still counts: a
+        /// probe may block for most of a second, and failing on it would leave
+        /// the Kill Switch holding the network shut for a tunnel that works.
+        fn wait_ready(timeout: Duration, mut halted: impl FnMut() -> bool, mut ready: impl FnMut() -> bool) -> Wait {
+            let deadline = Instant::now() + timeout;
+            loop {
+                if halted() {
+                    return Wait::Halted;
+                }
+                if ready() {
+                    return Wait::Ready;
+                }
+                if Instant::now() >= deadline {
+                    return Wait::TimedOut;
                 }
                 thread::sleep(Duration::from_millis(125));
             }
-            if stopped() {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "connection stopped"));
-            }
-            if Instant::now() >= deadline {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, format!("no DNS answer through {name}")));
+        }
+
+        #[cfg(test)]
+        #[test]
+        fn wait_ready_counts_a_late_answer_and_a_halt() {
+            let slow = || {
+                thread::sleep(Duration::from_millis(40));
+                true
+            };
+            assert_eq!(wait_ready(Duration::from_millis(10), || false, slow), Wait::Ready);
+            assert_eq!(wait_ready(Duration::ZERO, || false, || true), Wait::Ready);
+            assert_eq!(wait_ready(Duration::ZERO, || false, || false), Wait::TimedOut);
+            assert_eq!(wait_ready(Duration::from_secs(5), || true, || true), Wait::Halted);
+        }
+
+        /// Waits for the tunnel to answer DNS, then points the active services at
+        /// it. `Ok(false)`: the run ended first (stopped, or Xray or an engine
+        /// exited), nothing was changed, and the caller's loop reports why.
+        pub fn point_at_tunnel(
+            config: &Path, state: &Path, services: &[String], halted: impl FnMut() -> bool,
+        ) -> io::Result<bool> {
+            let (name, server) = tun_dns(config).ok_or_else(|| io::Error::other("missing TUN DNS configuration"))?;
+            let server_ip: IpAddr = server.parse().map_err(io::Error::other)?;
+            match wait_ready(CHECK_TIMEOUT, halted, || interface_exists(&name) && dns_answers(&name, server_ip)) {
+                Wait::Ready => {}
+                Wait::Halted => return Ok(false),
+                Wait::TimedOut => {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, format!("no DNS answer through {name}")));
+                }
             }
             if services.is_empty() {
                 return Err(io::Error::other("cannot find active network service for TUN DNS"));
@@ -400,14 +452,21 @@ mod unix {
             use std::os::unix::fs::OpenOptionsExt;
             use std::io::Write;
             let mut backup = std::fs::OpenOptions::new().write(true).create_new(true)
-                .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(state)?;
+                .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(state)
+                .map_err(|err| if err.kind() == io::ErrorKind::AlreadyExists {
+                    io::Error::new(io::ErrorKind::AlreadyExists, format!(
+                        "the saved DNS servers in {} could not be put back; check `networksetup -getdnsservers <service>`, then delete the file",
+                        state.display()))
+                } else {
+                    err
+                })?;
             backup.write_all(&text)?;
             backup.sync_all()?;
             for service in services {
                 networksetup(&["-setdnsservers", service, &server])?;
             }
             eprintln!("uniray-helper: the system's DNS goes into {name} ({})", services.join(", "));
-            Ok(())
+            Ok(true)
         }
 
         fn dns_answers(name: &str, server: IpAddr) -> bool {
@@ -464,12 +523,23 @@ mod unix {
         /// Puts back the DNS servers `state` kept, if any, and removes it.
         pub fn restore(state: &Path) {
             use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-            let Ok(file) = std::fs::OpenOptions::new().read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(state) else { return };
+            let file = match std::fs::OpenOptions::new().read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(state) {
+                Ok(file) => file,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+                // A link or something unreadable is not a backup this helper wrote.
+                // Left in place it would fail every later start with "File exists".
+                Err(err) => return discard(state, &format!("unreadable: {err}")),
+            };
             if !file.metadata().is_ok_and(|meta| meta.is_file() && meta.uid() == 0) {
-                return;
+                return discard(state, "not a regular file owned by root");
             }
-            let Ok(saved) = serde_json::from_reader::<_, Vec<(String, Vec<IpAddr>)>>(file) else { return };
+            let saved = match serde_json::from_reader::<_, Vec<(String, Vec<IpAddr>)>>(file) {
+                Ok(saved) => saved,
+                // The servers are changed only after the file is written and synced, so
+                // a file cut short means nothing was changed and there is nothing to put back.
+                Err(err) => return discard(state, &format!("incomplete: {err}")),
+            };
             let mut restored = true;
             for (service, servers) in &saved {
                 let servers: Vec<_> = servers.iter().map(ToString::to_string).collect();
@@ -481,6 +551,12 @@ mod unix {
                     args.extend(servers.iter().map(String::as_str));
                 }
                 if let Err(err) = networksetup(&args) {
+                    // An adapter that is gone (an unplugged dongle) cannot be put back and must not
+                    // keep the backup, and with it every later start, stuck.
+                    if !service_exists(service) {
+                        eprintln!("uniray-helper: network service {service} is gone, its DNS is not restored");
+                        continue;
+                    }
                     eprintln!("uniray-helper: cannot restore DNS on {service}: {err}");
                     restored = false;
                 }
@@ -488,6 +564,39 @@ mod unix {
             if restored {
                 let _ = std::fs::remove_file(state);
             }
+        }
+
+        fn discard(state: &Path, why: &str) {
+            eprintln!("uniray-helper: dropping the saved DNS servers {}: {why}", state.display());
+            let _ = std::fs::remove_file(state);
+        }
+
+        /// Unknown counts as present, so a failed listing keeps the backup for the next try.
+        fn service_exists(service: &str) -> bool {
+            networksetup(&["-listallnetworkservices"]).map_or(true, |list| {
+                list.lines().skip(1).any(|line| line.trim_start_matches('*').trim() == service)
+            })
+        }
+
+        #[cfg(test)]
+        #[test]
+        fn restore_drops_a_backup_it_cannot_use() {
+            // Root would own the file and try networksetup for real.
+            if unsafe { libc::geteuid() } == 0 {
+                return;
+            }
+            let dir = std::env::temp_dir().join(format!("uniray-dns-test-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let owned_by_the_test = dir.join("a.dns");
+            std::fs::write(&owned_by_the_test, br#"[["Wi-Fi",["1.1.1.1"]]]"#).unwrap();
+            restore(&owned_by_the_test);
+            assert!(!owned_by_the_test.exists());
+            let link = dir.join("b.dns");
+            std::os::unix::fs::symlink(&owned_by_the_test, &link).unwrap();
+            restore(&link);
+            assert!(std::fs::symlink_metadata(&link).is_err());
+            restore(&dir.join("missing.dns"));
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         /// Select only the services carrying the active default IPv4/IPv6 paths.
@@ -646,6 +755,9 @@ mod unix {
     }
 }
 
+#[cfg(any(windows, test))]
+mod windows_tun_dns;
+
 #[cfg(windows)]
 mod windows {
     use std::ffi::OsString;
@@ -653,10 +765,10 @@ mod windows {
     use std::io::Write;
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::{Child, Command, ExitCode, Stdio};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows_sys::Win32::System::JobObjects::{
@@ -667,6 +779,7 @@ mod windows {
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const POLL: Duration = Duration::from_millis(200);
+    const DNS_TIMEOUT: Duration = Duration::from_secs(12);
 
     pub fn run() -> ExitCode {
         let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -689,6 +802,17 @@ mod windows {
                 eprintln!("uniray-helper: cannot create the log file: {err}");
                 return ExitCode::FAILURE;
             }
+        };
+        let probe = match super::windows_tun_dns::Probe::from_config(Path::new(config)) {
+            Ok(probe) => probe,
+            Err(err) => {
+                let _ = writeln!(&output, "uniray-helper: TUN DNS startup failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let helper_log = match output.try_clone() {
+            Ok(file) => file,
+            Err(_) => return ExitCode::FAILURE,
         };
         let errors = match output.try_clone() {
             Ok(file) => file,
@@ -733,6 +857,8 @@ mod windows {
             gui.is_null() || unsafe { WaitForSingleObject(gui, 0) } != WAIT_OBJECT_0
         };
 
+        let dns_deadline = Instant::now() + DNS_TIMEOUT;
+        let mut dns_ready = false;
         let code = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status.code().map_or(1, |code| code as u8),
@@ -746,6 +872,21 @@ mod windows {
                 let _ = child.kill();
                 let _ = child.wait();
                 break u8::from(engine_gone);
+            }
+            if !dns_ready {
+                match probe.check() {
+                    Ok(()) => {
+                        let _ = writeln!(&helper_log, "uniray-helper: TUN DNS ready");
+                        dns_ready = true;
+                    }
+                    Err(err) if Instant::now() >= dns_deadline => {
+                        let _ = writeln!(&helper_log, "uniray-helper: TUN DNS startup failed: Wintun did not answer the DNS probe ({err})");
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break 1;
+                    }
+                    Err(_) => {}
+                }
             }
             thread::sleep(POLL);
         };

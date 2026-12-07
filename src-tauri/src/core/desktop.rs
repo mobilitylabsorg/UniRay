@@ -154,7 +154,7 @@ impl Running {
         let timeout = if tun { READY_TIMEOUT_TUN } else { READY_TIMEOUT };
         let mut ports = vec![metrics_port, mixed_port];
         ports.extend(engines.iter().map(|run| run.runtime.port));
-        let ready_log = (cfg!(target_os = "macos") && tun).then(|| state.paths.run_dir.join("core.log"));
+        let ready_log = (cfg!(any(target_os = "macos", windows)) && tun).then(|| state.paths.run_dir.join("core.log"));
         if let Err(err) = wait_ready(&ports, &mut exited, timeout, ready_log.as_deref()).await {
             let _ = stop.send(());
             let _ = supervisor.await;
@@ -162,7 +162,15 @@ impl Running {
             if let Some(tailer) = tailer {
                 tailer.abort();
             }
-            let reason = logs::last_problem(&state.logs.lock().unwrap(), log_mark);
+            let dns_failure = match ready_log.as_deref() {
+                Some(path) => tokio::fs::read(path).await.ok().and_then(|bytes| {
+                    String::from_utf8_lossy(&bytes).lines().rev()
+                        .find(|line| line.starts_with("uniray-helper: TUN DNS startup failed:"))
+                        .map(str::to_owned)
+                }),
+                None => None,
+            };
+            let reason = dns_failure.or_else(|| logs::last_problem(&state.logs.lock().unwrap(), log_mark));
             return Err(CmdError::core(reason.unwrap_or(err)));
         }
 
@@ -725,8 +733,10 @@ async fn wait_ready(
         if ready {
             ready = match ready_log {
                 None => true,
-                Some(path) => tokio::fs::read_to_string(path).await.is_ok_and(|log| {
-                    log.lines().any(|line| line == "uniray-helper: TUN DNS ready")
+                Some(path) => tokio::fs::read(path).await.is_ok_and(|log| {
+                    log.split(|byte| *byte == b'\n').any(|line| {
+                        line.strip_suffix(b"\r").unwrap_or(line) == b"uniray-helper: TUN DNS ready"
+                    })
                 }),
             };
         }
@@ -741,6 +751,22 @@ async fn wait_ready(
             _ = exited.changed() => {}
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn tun_readiness_waits_for_dns_even_when_local_ports_are_open() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let log = std::env::temp_dir().join(format!("uniray-tun-ready-{}.log", std::process::id()));
+    let (_running, mut exited) = watch::channel(false);
+    std::fs::write(&log, b"core started\n").unwrap();
+    let without_dns = wait_ready(&[port], &mut exited, Duration::from_millis(120), Some(&log)).await;
+    std::fs::write(&log, b"\xff\nuniray-helper: TUN DNS ready\r\n").unwrap();
+    let with_dns = wait_ready(&[port], &mut exited, Duration::from_secs(1), Some(&log)).await;
+    std::fs::remove_file(log).unwrap();
+    assert!(without_dns.is_err());
+    assert!(with_dns.is_ok());
 }
 
 fn port_is_free(port: u16) -> bool {
