@@ -153,16 +153,55 @@ fn close_session(session: u32, owner: &str, state: &Path, pf: &Pf<'_>) -> io::Re
     Ok(())
 }
 
-fn install(policy: &str, state: &Path, pf: &Pf<'_>) -> io::Result<()> {
+/// An empty ruleset prints nothing, or only the notices older kernels add.
+fn is_empty_ruleset(text: &str) -> bool {
+    text.lines()
+        .map(str::trim)
+        .all(|line| line.is_empty() || line.starts_with("No ALTQ") || line.starts_with("ALTQ"))
+}
+
+/// The name of a plain `anchor "name" ...` line; wildcards are not plain.
+fn plain_anchor(line: &str) -> Option<&str> {
+    let name = line.strip_prefix("anchor \"")?.split('"').next()?;
+    (!name.is_empty() && !name.contains('*')).then_some(name)
+}
+
+/// Our rules live under com.apple/*, so an earlier quick pass rule or anchor
+/// with rules in it could let traffic around the Kill Switch. Tools such as
+/// zapret leave an anchor behind that holds nothing: that cannot, and refusing
+/// it would leave the user with a Kill Switch that never arms.
+fn check_order(pf: &Pf<'_>) -> io::Result<()> {
     let root = pf(&["-sr"], None)?;
-    let mut lines = root.lines().map(str::trim);
-    let anchor = lines.find(|line| {
+    let decides = |line: &&str| {
         line.starts_with("anchor ")
             || (line.starts_with("pass ") && line.split_whitespace().any(|s| s == "quick"))
-    });
-    if anchor != Some("anchor \"com.apple/*\" all") && anchor != Some("anchor \"com.apple/*\"") {
-        return Err(io::Error::other("the active PF ruleset must evaluate the unqualified com.apple/* anchor before other anchors or quick pass rules"));
+    };
+    let first = root.lines().map(str::trim).find(decides);
+    for line in root.lines().map(str::trim).filter(decides) {
+        if line == "anchor \"com.apple/*\" all" || line == "anchor \"com.apple/*\"" {
+            return Ok(());
+        }
+        let empty = plain_anchor(line).is_some_and(|name| {
+            ["-sr", "-sn"]
+                .iter()
+                .all(|kind| matches!(pf(&["-a", name, kind], None), Ok(text) if is_empty_ruleset(&text)))
+        });
+        if !empty {
+            return Err(io::Error::other(format!(
+                "the active PF ruleset has `{line}` before the unqualified com.apple/* anchor, \
+                 so it could let traffic around the Kill Switch; unload it \
+                 (`sudo pfctl -f /etc/pf.conf` restores the system ruleset) or turn the Kill Switch off"
+            )));
+        }
     }
+    Err(io::Error::other(format!(
+        "the active PF ruleset does not evaluate the unqualified com.apple/* anchor (first rule: {})",
+        first.unwrap_or("none")
+    )))
+}
+
+fn install(policy: &str, state: &Path, pf: &Pf<'_>) -> io::Result<()> {
+    check_order(pf)?;
     pf(&["-n", "-a", ANCHOR, "-f", "-"], Some(policy))?;
     let already_armed = state.try_exists()?;
     if !already_armed {
@@ -268,6 +307,66 @@ mod tests {
         release_locked(&state, &fake_pf).unwrap();
         assert_eq!(releases.get(), 1);
         assert!(loaded.borrow().is_empty() && !state.exists());
+    }
+
+    // A fake `pfctl` that answers `-sr` for the main ruleset and `-a NAME -sr/-sn`
+    // for anchors, from a table of (name, rules).
+    fn order(root: &str, anchors: &[(&str, &str)]) -> io::Result<()> {
+        let fake = |args: &[&str], _: Option<&str>| -> io::Result<String> {
+            match args {
+                ["-sr"] => Ok(root.into()),
+                ["-a", name, "-sr" | "-sn"] => match anchors.iter().find(|(n, _)| n == name) {
+                    Some((_, rules)) => Ok((*rules).into()),
+                    None => Err(io::Error::other("no such anchor")),
+                },
+                _ => panic!("unexpected PF command {args:?}"),
+            }
+        };
+        check_order(&fake)
+    }
+
+    #[test]
+    fn empty_foreign_anchor_does_not_block_the_kill_switch() {
+        // What a Mac showed after zapret had stopped: its anchor holds nothing.
+        let root = "No ALTQ support in kernel\nALTQ related functions disabled\n\
+                    scrub-anchor \"com.apple/*\" all fragment reassemble\n\
+                    anchor \"zapret\" all\nanchor \"com.apple/*\" all";
+        let empty = "No ALTQ support in kernel\nALTQ related functions disabled\n";
+        order(root, &[("zapret", empty)]).unwrap();
+        order(root, &[("zapret", "")]).unwrap();
+        order("anchor \"com.apple/*\" all", &[]).unwrap();
+        order("anchor \"com.apple/*\"", &[]).unwrap();
+    }
+
+    #[test]
+    fn foreign_rules_before_com_apple_refuse_and_name_the_rule() {
+        let root = "anchor \"zapret\" all\nanchor \"com.apple/*\" all";
+        // A rule inside the anchor, or a nested anchor, makes it unsafe.
+        for inside in ["pass out quick all", "anchor \"deeper\" all"] {
+            let err = order(root, &[("zapret", inside)]).unwrap_err().to_string();
+            assert!(err.contains("anchor \"zapret\" all") && err.contains("Kill Switch"), "{err}");
+        }
+        // The anchor cannot be read: not proven empty.
+        assert!(order(root, &[]).is_err());
+        // The translation ruleset is checked too.
+        let fake = |args: &[&str], _: Option<&str>| -> io::Result<String> {
+            Ok(match args {
+                ["-sr"] => root.into(),
+                ["-a", _, "-sr"] => String::new(),
+                ["-a", _, "-sn"] => "rdr pass on lo0 all -> 127.0.0.1".into(),
+                _ => panic!("unexpected PF command {args:?}"),
+            })
+        };
+        assert!(check_order(&fake).is_err());
+        // A quick pass rule ahead of com.apple/* always refuses.
+        let err = order("pass out quick on lo0 all\nanchor \"com.apple/*\" all", &[])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("pass out quick on lo0 all"), "{err}");
+        // Wildcards cannot be inspected by name, and a ruleset without our anchor refuses.
+        assert!(order("anchor \"foo/*\" all\nanchor \"com.apple/*\" all", &[("foo/*", "")]).is_err());
+        assert!(order("anchor \"zapret\" all", &[("zapret", "")]).is_err());
+        assert!(order("", &[]).is_err());
     }
 
     #[test]

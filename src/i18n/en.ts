@@ -228,6 +228,7 @@ const en: typeof ru = {
     connection: "Connection",
     mode: "Mode",
     modeProxyHint: "Set as the system proxy",
+    modeProxyBlocked: "Unavailable while Kill Switch is on. Turn it off below, then choose the proxy.",
     modeTunHint: "All traffic of the device; needs administrator rights",
     mixedPort: "Local proxy port",
     proxyAuth: "Proxy password",

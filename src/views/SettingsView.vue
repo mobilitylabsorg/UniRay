@@ -22,6 +22,16 @@ const { t } = useI18n();
 const LOG_LEVELS = ["debug", "info", "warning", "error", "none"];
 const LOCALE_NAMES: Record<string, string> = { ru: "Русский", en: "English" };
 const MODES: Mode[] = ["proxy", "tun"];
+
+// On macOS the Kill Switch outlives the TUN, so the system proxy is only
+// reachable after the user has turned it off.
+function proxyBlocked(mode: Mode): boolean {
+  return (
+    mode === "proxy" &&
+    store.snapshot?.platform === "macos" &&
+    Boolean(store.settings?.killSwitch || store.snapshot.killSwitchArmed)
+  );
+}
 const PER_APP_MODES: { value: PerAppMode; label: string }[] = [
   { value: "off", label: "settings.perAppOff" },
   { value: "allow", label: "settings.perAppAllow" },
@@ -363,7 +373,7 @@ const proxyAddress = computed(() => `socks5://127.0.0.1:${store.settings?.mixedP
               :key="mode"
               role="radio"
               :aria-checked="store.settings.mode === mode"
-              :disabled="mode === 'proxy' && store.snapshot?.platform === 'macos' && (store.settings.killSwitch || store.snapshot.killSwitchArmed)"
+              :disabled="proxyBlocked(mode)"
               class="row-button"
               @click="save({ mode })"
             >
@@ -374,7 +384,9 @@ const proxyAddress = computed(() => `socks5://127.0.0.1:${store.settings?.mixedP
               </span>
               <span class="min-w-0">
                 <span class="row-label">{{ t(mode === "proxy" ? "home.modeProxy" : "home.modeTun") }}</span>
-                <span class="row-hint">{{ t(mode === "proxy" ? "settings.modeProxyHint" : "settings.modeTunHint") }}</span>
+                <span class="row-hint">{{
+                  t(proxyBlocked(mode) ? "settings.modeProxyBlocked" : mode === "proxy" ? "settings.modeProxyHint" : "settings.modeTunHint")
+                }}</span>
               </span>
             </button>
           </div>
