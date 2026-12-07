@@ -1,5 +1,6 @@
 //! macOS TUN transport exceptions. The privileged helper accepts only a
-//! numeric interface unit and socket addresses, never PF syntax from a profile.
+//! numeric interface unit, the tunnel's gateway CIDRs and socket addresses,
+//! never PF syntax from a profile.
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -82,11 +83,14 @@ pub async fn prepare(
     let interface = tun["settings"]["name"]
         .as_str()
         .ok_or_else(|| CmdError::core("missing TUN name"))?;
-    let sources: BTreeSet<IpAddr> = tun["settings"]["gateway"]
+    // The gateway CIDRs as they are: the helper turns them into the tunnel's
+    // subnets, since the interface sits on another host of each (`.2`), not on
+    // the gateway (`.1`).
+    let sources: BTreeSet<String> = tun["settings"]["gateway"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|gateway| gateway.as_str()?.split('/').next()?.parse().ok())
+        .filter_map(|gateway| Some(gateway.as_str()?.to_owned()))
         .collect();
     if sources.is_empty() {
         return Err(CmdError::core("missing TUN gateway addresses"));
@@ -186,7 +190,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let (interface, sources, peers): (String, BTreeSet<IpAddr>, BTreeSet<SocketAddr>) =
+        let (interface, sources, peers): (String, BTreeSet<String>, BTreeSet<SocketAddr>) =
             serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(interface, "utun9");
         assert_eq!(
@@ -195,9 +199,7 @@ mod tests {
         );
         assert_eq!(
             sources,
-            ["172.19.0.1", "fdfe:dcba:9876::1"]
-                .map(|s| s.parse().unwrap())
-                .into()
+            ["172.19.0.1/30", "fdfe:dcba:9876::1/126"].map(str::to_owned).into()
         );
         assert_eq!(
             peers,
