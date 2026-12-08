@@ -623,6 +623,30 @@ fn the_tun_leaves_the_engine_servers_address_out() {
 }
 
 #[test]
+fn the_tun_routes_do_not_clash_with_another_vpn() {
+    // Another VPN on the machine usually takes this set, and a duplicate
+    // route is an error on macOS and Windows: the tunnel would not start.
+    const USUAL: [&str; 9] = [
+        "0.0.0.0/1",
+        "1.0.0.0/8",
+        "2.0.0.0/7",
+        "4.0.0.0/6",
+        "8.0.0.0/5",
+        "16.0.0.0/4",
+        "32.0.0.0/3",
+        "64.0.0.0/2",
+        "128.0.0.0/1",
+    ];
+    let runtime =
+        Runtime { tun: Some(Tun::Managed { name: "utun9".into(), ipv6: true }), engine: Some(engine(false)), ..proxy_runtime() };
+    let config = build(&engine_server(), &Settings::default(), &runtime).unwrap().config;
+    let tun = config["inbounds"].as_array().unwrap().iter().find(|inbound| inbound["tag"] == "tun").unwrap();
+    let routes: Vec<String> = serde_json::from_value(tun["settings"]["autoSystemRoutingTable"].clone()).unwrap();
+    assert!(routes.iter().all(|route| !USUAL.contains(&route.as_str())), "{routes:?}");
+    assert_eq!(routes.iter().filter(|route| crate::routes::covers(route, "1.1.1.1".parse().unwrap())).count(), 1);
+}
+
+#[test]
 fn sniffing_keeps_the_engine_servers_address() {
     // naive's own TLS to the server carries its name; sniffed, the name would
     // replace the address the bypass rule matches, and the connection would go

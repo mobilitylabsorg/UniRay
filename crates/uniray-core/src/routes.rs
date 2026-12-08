@@ -34,6 +34,26 @@ pub fn all_but(v6: bool, holes: &[(IpAddr, u8)]) -> Vec<String> {
     blocks.into_iter().map(|(net, len)| format!("{}/{len}", address(net, v6))).collect()
 }
 
+/// Splits every prefix of 8 bits or less into its two halves. Another VPN on
+/// the machine usually takes `1.0.0.0/8, 2.0.0.0/7, ..., 128.0.0.0/1` or the
+/// like, and a duplicate route is an error on macOS and Windows: the tunnel
+/// would not start. One bit deeper is ours alone.
+pub fn split_short(routes: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(routes.len() * 2);
+    for cidr in routes {
+        let Some((ip, len)) = parse_cidr(&cidr) else { continue };
+        if len > 8 {
+            out.push(cidr);
+            continue;
+        }
+        let (net, _) = prefix(ip, len);
+        let half = 1u128 << (bits(ip.is_ipv6()) - len - 1);
+        out.push(format!("{}/{next}", address(net, ip.is_ipv6()), next = len + 1));
+        out.push(format!("{}/{next}", address(net | half, ip.is_ipv6()), next = len + 1));
+    }
+    out
+}
+
 fn bits(v6: bool) -> u8 {
     if v6 { 128 } else { 32 }
 }
@@ -84,6 +104,15 @@ mod tests {
     fn without_holes_everything() {
         assert_eq!(all_but(false, &[]), ["0.0.0.0/0"]);
         assert_eq!(all_but(true, &[]), ["::/0"]);
+    }
+
+    #[test]
+    fn short_prefixes_are_split_in_two() {
+        let routes = ["1.0.0.0/8", "128.0.0.0/1", "203.0.113.9/32", "100::/8"].map(str::to_owned).to_vec();
+        assert_eq!(
+            split_short(routes),
+            ["1.0.0.0/9", "1.128.0.0/9", "128.0.0.0/2", "192.0.0.0/2", "203.0.113.9/32", "100::/9", "180::/9"]
+        );
     }
 
     #[test]
