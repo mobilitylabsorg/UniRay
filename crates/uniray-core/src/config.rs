@@ -3,7 +3,7 @@
 //! The emitted format targets Xray-core 26.9: `streamSettings.method`, flat
 //! outbound `settings`, the built-in `tun` inbound and `metrics.listen`.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use serde_json::{json, Map, Value};
 
@@ -728,14 +728,27 @@ fn dns_hijack_rule(dns_outbound: &str) -> Value {
 /// no interface: its packets to the server then leave by the system's routes
 /// instead of passing through Xray a second time on their way out.
 pub fn tunnel_routes<'a>(engines: impl IntoIterator<Item = &'a Engine>) -> Vec<String> {
-    let holes: Vec<(IpAddr, u8)> = engines
+    let mut holes: Vec<(IpAddr, u8)> = engines
         .into_iter()
         .flat_map(|engine| &engine.bypass)
         .map(|bypass| (bypass.addr.ip(), if bypass.addr.is_ipv4() { 32 } else { 128 }))
         .collect();
+    if holes.is_empty() {
+        return vec!["0.0.0.0/0".to_owned(), "::/0".to_owned()];
+    }
+    // `0.0.0.0/8` and `::/8` are "this network": no destination lives there.
+    // Left in, a table that takes everything leaves a `0.0.0.0/1` prefix,
+    // which macOS takes for the default route; a socket bound to another
+    // interface (Xray's dialer binds to the physical one) then fails with
+    // ENETUNREACH.
+    holes.push((IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8));
+    holes.push((IpAddr::V6(Ipv6Addr::UNSPECIFIED), 8));
     let mut routes = routes::all_but(false, &holes);
     routes.extend(routes::all_but(true, &holes));
-    routes
+    // `all_but` gives the usual split, `1.0.0.0/8, 2.0.0.0/7, ...`, and
+    // another VPN on the machine may hold exactly those: a duplicate route is
+    // an error on macOS and Windows, and the tunnel would not start.
+    routes::split_short(routes)
 }
 
 /// The tags of the `index`th corporate network: its outbound, the front's
