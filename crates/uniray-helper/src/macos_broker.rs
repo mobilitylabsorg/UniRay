@@ -8,13 +8,16 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 struct Service {
     uid: libc::uid_t,
-    cdhash: String,
+    /// What the administrator approved: a pinned code hash or a build path.
+    anchor: String,
+    /// The privileged part of this installed copy, digested on the first ask.
+    payload: OnceLock<String>,
     helper: PathBuf,
     bin: PathBuf,
     assets: PathBuf,
@@ -22,7 +25,7 @@ struct Service {
     tunnel: Mutex<()>,
 }
 
-pub fn run(uid: libc::uid_t, cdhash: &str) -> io::Result<()> {
+pub fn run(uid: libc::uid_t, anchor: &str) -> io::Result<()> {
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } != 0 || uid == 0 {
         return Err(io::Error::new(
@@ -64,7 +67,8 @@ pub fn run(uid: libc::uid_t, cdhash: &str) -> io::Result<()> {
 
     let service = Arc::new(Service {
         uid,
-        cdhash: cdhash.to_owned(),
+        anchor: anchor.to_owned(),
+        payload: OnceLock::new(),
         helper,
         bin,
         assets,
@@ -94,17 +98,31 @@ pub fn run(uid: libc::uid_t, cdhash: &str) -> io::Result<()> {
 }
 
 impl Service {
+    /// The app bundle this installed copy lives in: `bin` is its `Contents/MacOS`.
+    fn bundle(&self) -> Option<PathBuf> {
+        self.bin.parent()?.parent().map(Path::to_path_buf)
+    }
+
     fn serve(&self, mut peer: UnixStream, token: [u32; 8]) -> io::Result<()> {
         peer.set_write_timeout(Some(Duration::from_secs(5)))?;
         peer.set_read_timeout(Some(Duration::from_secs(5)))?;
-        if macos_identity::verify(&token, &self.cdhash).is_err() {
+        if macos_identity::verify(&token, &self.anchor).is_err() {
             return protocol::send(&mut peer, &Response::NeedsApproval);
         }
         protocol::send(&mut peer, &Response::Ready)?;
         let request: Request =
             protocol::receive(&mut BufReader::new(&mut peer), protocol::MAX_MESSAGE)?;
         match request {
-            Request::Status => Ok(()),
+            Request::Status => {
+                let payload = self.payload.get_or_init(|| {
+                    self.bundle()
+                        .ok_or_else(|| io::Error::other("missing app bundle"))
+                        .and_then(|bundle| crate::macos_payload::digest(&bundle))
+                        .map(|digest| crate::macos_payload::hex(&digest))
+                        .unwrap_or_default()
+                });
+                protocol::send(&mut peer, &Response::Payload(payload.clone()))
+            }
             Request::ReleaseKillSwitch => {
                 let response = match crate::kill_switch::release() {
                     Ok(()) => Response::Ready,
@@ -329,14 +347,27 @@ mod tests {
             .lines()
             .find_map(|line| line.strip_prefix("CDHash="))
             .unwrap();
+        // The daemon digests the privileged part of its bundle: lay one out.
+        let bin = dir.join("Contents/MacOS");
+        let resources = dir.join("Contents/Resources/resources");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&resources).unwrap();
+        for name in ["uniray-helper", "uniray-xray", "uniray-engine", "uniray-ovpn", "uniray-naive", "uniray-cp"] {
+            fs::write(bin.join(name), name).unwrap();
+        }
+        for name in ["geoip.dat", "geosite.dat"] {
+            fs::write(resources.join(name), name).unwrap();
+        }
+        let digest = crate::macos_payload::hex(&crate::macos_payload::digest(&dir).unwrap());
         // SAFETY: geteuid has no preconditions.
         let uid = unsafe { libc::geteuid() };
         let service = Service {
             uid,
+            anchor: format!("cdhash:{cdhash}"),
+            payload: OnceLock::new(),
             helper,
-            cdhash: cdhash.into(),
-            bin: dir.clone(),
-            assets: dir.clone(),
+            bin,
+            assets: resources,
             run: dir.clone(),
             tunnel: Mutex::new(()),
         };
@@ -353,10 +384,12 @@ mod tests {
             let ready: Response = protocol::receive(&mut client, 1024).unwrap();
             assert!(matches!(ready, Response::Ready));
             protocol::send(client.get_mut(), &Request::Status).unwrap();
+            let payload: Response = protocol::receive(&mut client, 1024).unwrap();
+            assert!(matches!(payload, Response::Payload(value) if value == digest));
         }
         daemon.join().unwrap();
         fs::remove_file(&socket).unwrap();
-        fs::remove_dir(dir).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
