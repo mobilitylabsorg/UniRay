@@ -33,6 +33,9 @@ pub enum Request {
 pub enum Response {
     Ready,
     NeedsApproval,
+    /// The digest of the privileged part of the installed copy, as a hex
+    /// string: the answer to `Status`.
+    Payload(String),
     Started(u32),
     Busy,
     Error(String),

@@ -150,6 +150,10 @@ pub use macos::{LaunchError, Process};
 mod macos_protocol;
 
 #[cfg(target_os = "macos")]
+#[path = "../../../crates/uniray-helper/src/macos_payload.rs"]
+mod macos_payload;
+
+#[cfg(target_os = "macos")]
 mod macos {
     use std::ffi::OsStr;
     use std::io::{self, BufReader};
@@ -162,6 +166,7 @@ mod macos {
     use std::time::{Duration, Instant};
 
     use super::{applescript_string, sh_quote};
+    use super::macos_payload;
     use super::macos_protocol::{self as protocol, Engine, Request, Response};
 
     static INSTALL: Mutex<()> = Mutex::new(());
@@ -205,18 +210,75 @@ mod macos {
         }
     }
 
-    fn install(helper: &Path) -> Result<(), LaunchError> {
-        let app = helper.ancestors().nth(3).filter(|path| path.extension() == Some(OsStr::new("app")))
-            .ok_or_else(|| LaunchError::Failed("install UniRay from the signed macOS app bundle".into()))?;
+    /// The app bundle the running helper belongs to.
+    fn bundle(helper: &Path) -> Result<&Path, LaunchError> {
+        helper
+            .ancestors()
+            .nth(3)
+            .filter(|path| path.extension() == Some(OsStr::new("app")))
+            .ok_or_else(|| LaunchError::Failed("install UniRay from the signed macOS app bundle".into()))
+    }
+
+    fn cdhash(app: &Path) -> Result<String, LaunchError> {
         let output = Command::new("/usr/bin/codesign").args(["-d", "--verbose=4"]).arg(app).output()?;
         let description = String::from_utf8_lossy(&output.stderr);
-        let hash = description.lines().find_map(|line| line.strip_prefix("CDHash="))
+        description
+            .lines()
+            .find_map(|line| line.strip_prefix("CDHash="))
             .filter(|hash| output.status.success() && hash.len() == 40 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            .ok_or_else(|| LaunchError::Failed("cannot read the UniRay app signature".into()))?;
+            .map(str::to_owned)
+            .ok_or_else(|| LaunchError::Failed("cannot read the UniRay app signature".into()))
+    }
+
+    /// What the installed daemon checks a client against. A build in
+    /// `/Applications` keeps its exact code pinned; a build elsewhere is the
+    /// developer's own tree, rebuilt and re-signed on every change, so there
+    /// the path is the authority: otherwise each rebuild would ask for the
+    /// password again. The privileged part is compared separately, and a
+    /// change to it does ask.
+    ///
+    /// The path is the bundle's, not the executable's: `SecCodeCopyPath`
+    /// reports the bundle for a process started from one.
+    fn anchor(app: &Path) -> Result<String, LaunchError> {
+        if app.parent() == Some(Path::new("/Applications")) {
+            return Ok(format!("cdhash:{}", cdhash(app)?));
+        }
+        Ok(format!("path:{}", std::fs::canonicalize(app)?.display()))
+    }
+
+    /// Whether the running service has the same privileged part as this build:
+    /// the helper, the engines and the geo bases. A GUI-only change keeps it.
+    fn payload_matches(link: &mut BufReader<UnixStream>, helper: &Path) -> bool {
+        let Ok(bundle) = bundle(helper) else { return false };
+        let Ok(ours) = macos_payload::digest(bundle) else { return false };
+        if protocol::send(link.get_mut(), &Request::Status).is_err() {
+            return false;
+        }
+        match protocol::receive(link, 4096) {
+            Ok(Response::Payload(installed)) => installed == macos_payload::hex(&ours),
+            _ => false,
+        }
+    }
+
+    /// A connection to an installed service that runs this build's privileged
+    /// part. The probe answers and closes, so the tunnel gets a connection of
+    /// its own.
+    fn ready(helper: &Path) -> Result<Option<BufReader<UnixStream>>, LaunchError> {
+        let Some(mut probe) = connect()? else { return Ok(None) };
+        if !payload_matches(&mut probe, helper) {
+            return Ok(None);
+        }
+        drop(probe);
+        connect()
+    }
+
+    fn install(helper: &Path) -> Result<(), LaunchError> {
+        let app = bundle(helper)?;
+        let hash = cdhash(app)?;
+        let anchor = anchor(app)?;
         // SAFETY: geteuid has no preconditions.
         let uid = unsafe { libc::geteuid() }.to_string();
-        let args = [app.as_os_str(), OsStr::new(hash), OsStr::new(&uid),
-            OsStr::new(protocol::SUPPORT), OsStr::new("dev.uniray.fork.helper")];
+        let args = [app.as_os_str(), OsStr::new(&hash), OsStr::new(&uid), OsStr::new(protocol::SUPPORT), OsStr::new("dev.uniray.fork.helper"), OsStr::new(&anchor)];
         let args = args.into_iter().map(sh_quote).collect::<Vec<_>>().join(" ");
         let shell = format!("/bin/sh -c {} uniray-install {args}",
             sh_quote(OsStr::new(include_str!("install_macos_service.sh"))));
@@ -232,7 +294,7 @@ mod macos {
 
     fn approved(helper: &Path) -> Result<BufReader<UnixStream>, LaunchError> {
         let _install = INSTALL.lock().map_err(|err| LaunchError::Failed(err.to_string()))?;
-        if let Some(link) = connect()? {
+        if let Some(link) = ready(helper)? {
             return Ok(link);
         }
         // launchd may still be restarting an already-installed service.
@@ -241,7 +303,7 @@ mod macos {
         {
             let deadline = Instant::now() + Duration::from_secs(2);
             while Instant::now() < deadline {
-                if let Some(link) = connect()? {
+                if let Some(link) = ready(helper)? {
                     return Ok(link);
                 }
                 std::thread::sleep(Duration::from_millis(150));
@@ -250,7 +312,7 @@ mod macos {
         install(helper)?;
         let deadline = Instant::now() + Duration::from_secs(6);
         while Instant::now() < deadline {
-            if let Some(link) = connect()? {
+            if let Some(link) = ready(helper)? {
                 return Ok(link);
             }
             std::thread::sleep(Duration::from_millis(150));

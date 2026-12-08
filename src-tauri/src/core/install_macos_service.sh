@@ -5,13 +5,24 @@ hash=$2
 uid=$3
 support=$4
 label=$5
+anchor=$6
 plist="/Library/LaunchDaemons/$label.plist"
 job="system/$label"
 
 case "$hash" in *[!0-9a-f]*|'') exit 2 ;; esac
 test "${#hash}" -eq 40
 case "$uid" in *[!0-9]*|''|0) exit 2 ;; esac
+# The anchor the daemon checks each client against: a pinned code hash or the
+# path of a developer's build. A newline would break the property list.
+case "$anchor" in
+    cdhash:[0-9a-f]*) test "${#anchor}" -eq 47 ;;
+    path:/*) test "$(printf '%s' "$anchor" | /usr/bin/wc -l)" -eq 0 ;;
+    *) exit 2 ;;
+esac
 test ! -L "$support"
+xml() {
+    printf '%s' "$1" | /usr/bin/sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+}
 if test ! -e "$support"; then
     /usr/bin/install -d -o root -g wheel -m 755 "$support"
 fi
@@ -49,7 +60,7 @@ fi
 <key>KeepAlive</key><true/>
 <key>ProgramArguments</key><array>
 <string>$installed/Contents/MacOS/uniray-helper</string>
-<string>--service</string><string>$uid</string><string>$hash</string>
+<string>--service</string><string>$uid</string><string>$(xml "$anchor")</string>
 </array>
 </dict></plist>
 PLIST

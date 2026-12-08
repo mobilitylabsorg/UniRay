@@ -42,6 +42,8 @@ mod macos_broker;
 #[cfg(target_os = "macos")]
 mod macos_identity;
 #[cfg(target_os = "macos")]
+mod macos_payload;
+#[cfg(target_os = "macos")]
 mod macos_protocol;
 
 #[cfg(unix)]
@@ -149,10 +151,10 @@ mod unix {
     pub fn run() -> ExitCode {
         let args: Vec<OsString> = std::env::args_os().skip(1).collect();
         #[cfg(target_os = "macos")]
-        if let [mode, uid, hash] = args.as_slice() {
+        if let [mode, uid, anchor] = args.as_slice() {
             if mode == "--service" {
                 return match uid.to_string_lossy().parse() {
-                    Ok(uid) => match crate::macos_broker::run(uid, &hash.to_string_lossy()) {
+                    Ok(uid) => match crate::macos_broker::run(uid, &anchor.to_string_lossy()) {
                         Ok(()) => ExitCode::SUCCESS,
                         Err(err) => { eprintln!("uniray-helper: daemon: {err}"); ExitCode::FAILURE }
                     },
