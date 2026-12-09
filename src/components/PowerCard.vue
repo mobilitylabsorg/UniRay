@@ -154,7 +154,7 @@ const mascotLook = computed(() => mascotState(store.status, error.value !== null
 }
 
 .status-row {
-  --mascot: 8.75rem;
+  --mascot: 7.5rem;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -170,6 +170,14 @@ const mascotLook = computed(() => mascotState(store.status, error.value !== null
 .with-mascot .state {
   flex: 1;
   min-width: 0;
+}
+/* Beside the mascot the column is narrow: a long server name stops at three
+   lines instead of pushing the card down. */
+.with-mascot .sub {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
 }
 .status {
   font-size: 1.125rem;

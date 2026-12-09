@@ -45,7 +45,11 @@ fn fit_to_screen(window: &tauri::WebviewWindow) {
     let x = position.x.clamp(area.position.x, area.position.x + (area.size.width - width) as i32);
     let y = position.y.clamp(area.position.y, area.position.y + (area.size.height - height) as i32);
     if (width, height) != (size.width, size.height) {
-        let _ = window.set_size(tauri::PhysicalSize::new(width, height));
+        // set_size takes the size of the content: the frame and the title bar
+        // come on top of it.
+        let inner = window.inner_size().unwrap_or(size);
+        let frame = (size.width.saturating_sub(inner.width), size.height.saturating_sub(inner.height));
+        let _ = window.set_size(tauri::PhysicalSize::new(width.saturating_sub(frame.0), height.saturating_sub(frame.1)));
     }
     if (x, y) != (position.x, position.y) {
         let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
