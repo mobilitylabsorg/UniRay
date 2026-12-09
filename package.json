@@ -8,6 +8,7 @@
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
+    "test:unit": "node --test src/lib/nodes.test.ts",
     "tauri": "tauri",
     "sidecars": "bash scripts/prepare-sidecars.sh",
     "app:dev": "bash scripts/prepare-sidecars.sh && tauri dev",

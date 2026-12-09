@@ -247,5 +247,93 @@ pub fn plan(main: &Server, servers: &[Server], settings: &Settings) -> Result<Pl
     Ok(builder.plan)
 }
 
+/// What the node editor changes. A field left out is kept.
+#[derive(serde::Deserialize, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Edit {
+    pub name: Option<String>,
+    pub address: Option<String>,
+    pub port: Option<u16>,
+    /// The whole Xray outbound (without `tag`), for what the fields above do
+    /// not cover: credentials, transport, TLS.
+    pub outbound: Option<Value>,
+}
+
+/// Where an outbound keeps its endpoint, in any of the layouts Xray accepts.
+fn endpoint_slot(outbound: &mut Value) -> Option<&mut Value> {
+    let settings = outbound.get_mut("settings")?;
+    let slot = ["", "/vnext/0", "/servers/0"].into_iter().find(|path| {
+        let slot = if path.is_empty() { Some(&*settings) } else { settings.pointer(path) };
+        slot.is_some_and(|slot| slot.get("address").is_some())
+    })?;
+    if slot.is_empty() { Some(settings) } else { settings.pointer_mut(slot) }
+}
+
+/// Edits a server of the user's own. One that a subscription brought is
+/// overwritten at the next update, so it is refused: clone it first
+/// ([`clone_to_manual`]). The display fields are made again from the result.
+pub fn apply_edit(server: &mut Server, edit: Edit) -> Result<()> {
+    if server.subscription_id.is_some() {
+        return Err(Error::InvalidConfig("this server belongs to a subscription and would be overwritten by its next update; clone it to your own servers first".into()));
+    }
+    if let Some(name) = edit.name.as_deref().map(str::trim) {
+        if name.is_empty() {
+            return Err(Error::InvalidConfig("the name must not be empty".into()));
+        }
+        server.name = name.to_owned();
+    }
+    let wants_outbound = edit.outbound.is_some() || edit.address.is_some() || edit.port.is_some();
+    if !wants_outbound {
+        return Ok(());
+    }
+    let ServerSource::Outbound(current) = &mut server.source else {
+        return Err(Error::InvalidConfig("only the name of a JSON config, WireGuard, AmneziaWG or Naive server can be edited here".into()));
+    };
+    let mut outbound = match edit.outbound {
+        Some(Value::Object(mut object)) => {
+            object.remove("tag");
+            Value::Object(object)
+        }
+        Some(_) => return Err(Error::InvalidConfig("the outbound must be a JSON object".into())),
+        None => current.clone(),
+    };
+    if outbound["protocol"].as_str().is_none_or(|protocol| protocol.trim().is_empty()) {
+        return Err(Error::InvalidConfig("the outbound has no protocol".into()));
+    }
+    if let Some(address) = edit.address.as_deref().map(str::trim) {
+        if address.is_empty() {
+            return Err(Error::InvalidConfig("the address must not be empty".into()));
+        }
+        let slot = endpoint_slot(&mut outbound).ok_or_else(|| Error::InvalidConfig("the outbound has no address".into()))?;
+        slot["address"] = address.into();
+    }
+    if let Some(port) = edit.port {
+        if port == 0 {
+            return Err(Error::InvalidConfig("the port must be between 1 and 65535".into()));
+        }
+        let slot = endpoint_slot(&mut outbound).ok_or_else(|| Error::InvalidConfig("the outbound has no port".into()))?;
+        slot["port"] = port.into();
+    }
+    let (address, port) = crate::config::outbound_endpoint(&outbound)
+        .ok_or_else(|| Error::InvalidConfig("the outbound has no address and port".into()))?;
+    server.protocol = outbound["protocol"].as_str().unwrap_or_default().to_owned();
+    server.address = address;
+    server.port = port;
+    let stream = &outbound["streamSettings"];
+    server.transport = stream["method"].as_str().or_else(|| stream["network"].as_str()).unwrap_or("raw").to_owned();
+    server.security = stream["security"].as_str().unwrap_or("none").to_owned();
+    // The link no longer describes the server.
+    server.link = None;
+    server.delay_ms = None;
+    *current = outbound;
+    Ok(())
+}
+
+/// A copy of any server as one of the user's own, which an update of the
+/// subscription does not touch.
+pub fn clone_to_manual(server: &Server, name: String) -> Server {
+    Server { id: crate::model::new_id(), name, subscription_id: None, delay_ms: None, ..server.clone() }
+}
+
 #[cfg(test)]
 mod tests;
