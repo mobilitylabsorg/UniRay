@@ -9,7 +9,9 @@
 # `/container add file=uniray-gateway-<arch>.tar ...`. linux/amd64 and
 # linux/arm64 also give build/uniray-gateway-<arch>-lxc.tar.gz, the root
 # filesystem as a template Proxmox VE creates an LXC container from (see
-# docker/gateway/README.md).
+# docker/gateway/README.md). Every platform also gives
+# build/uniray-gateway-<arch>-openwrt.tar.gz: the binaries and a procd init
+# script for running the gateway on OpenWrt itself (docker/gateway/openwrt).
 #
 # The image holds the gateway, Xray (UniRay's fork, built by build-xray.sh:
 # BBRv3 and RACK in its TUN stack), and for the servers Xray cannot run
@@ -83,6 +85,25 @@ make_lxc() {
   echo "build-gateway: $out ($(ls -lh "$out" | awk '{print $5}'))"
 }
 
+# The binaries and the procd init script for OpenWrt (docker/gateway/openwrt):
+# no naive and glibc (OpenWrt is musl; Naive servers need a container), no CA
+# bundle (the ca-bundle package has it). Unpacked at / it puts the files under
+# /opt/uniray; the init script and the settings file are installed from there.
+make_openwrt() {
+  local rootfs=$1 out=$2
+  local stage="$rootfs-openwrt"
+  rm -rf "$stage"
+  mkdir -p "$stage/opt/uniray/usr/bin"
+  for bin in uniray-gateway xray uniray-engine; do
+    install -m 755 "$rootfs/usr/bin/$bin" "$stage/opt/uniray/usr/bin/$bin"
+  done
+  install -m 755 "$root/docker/gateway/openwrt/files/uniray-gateway.init" "$stage/opt/uniray/uniray-gateway.init"
+  install -m 600 "$root/docker/gateway/openwrt/files/uniray-gateway.config" "$stage/opt/uniray/uniray-gateway.config"
+  tar -C "$stage" --owner=0 --group=0 --numeric-owner -czf "$out" .
+  rm -rf "$stage"
+  echo "build-gateway: $out ($(ls -lh "$out" | awk '{print $5}'))"
+}
+
 platforms=("$@")
 [[ ${#platforms[@]} -eq 0 ]] && platforms=(linux/arm/v7)
 
@@ -138,6 +159,10 @@ for platform in "${platforms[@]}"; do
     echo "build-gateway: $out ($(ls -lh "$out" | awk '{print $5}'))"
     if [[ "$variant" == default && ( "$arch" == amd64 || "$arch" == arm64 ) ]]; then
       make_lxc "$rootfs" "$root/build/uniray-gateway-$arch-lxc.tar.gz"
+    fi
+    # armv7 routers are the small ones: their archive takes the lowmem engine.
+    if [[ ( "$variant" == default && "$arch" != armv7 ) || ( "$variant" == lowmem && "$arch" == armv7 ) ]]; then
+      make_openwrt "$rootfs" "$root/build/uniray-gateway-$arch-openwrt.tar.gz"
     fi
   done
 done

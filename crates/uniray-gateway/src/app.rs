@@ -295,18 +295,30 @@ impl App {
 
     /// Spawns the auto-update loop.
     pub fn spawn_updater(&'static self) {
-        thread::spawn(move || loop {
-            thread::sleep(Duration::from_secs(15 * 60));
-            let due = {
+        thread::spawn(move || {
+            // (some subscription was never fetched, some is due): a never
+            // fetched one (the router's uplink came up after the container,
+            // or the provider was down) is retried soon, with a growing
+            // pause; the rest is checked every 15 minutes.
+            let check = || {
                 let state = self.state.lock().unwrap();
                 let now = now_secs() as i64;
-                state.subscriptions.iter().any(|sub| {
+                let never = state.subscriptions.iter().any(|sub| sub.updated_at.is_none());
+                let due = state.subscriptions.iter().any(|sub| {
                     let hours = self.options.update_hours.or(sub.update_interval_hours).unwrap_or(DEFAULT_UPDATE_HOURS);
                     sub.updated_at.is_none_or(|at| now - at >= i64::from(hours) * 3600)
-                })
+                });
+                (never, due)
             };
-            if due {
-                self.update_subscriptions();
+            let regular = Duration::from_secs(15 * 60);
+            let first = Duration::from_secs(20);
+            let mut retry = first;
+            loop {
+                thread::sleep(if check().0 { retry } else { regular });
+                if check().1 {
+                    self.update_subscriptions();
+                }
+                retry = if check().0 { (retry * 2).min(regular) } else { first };
             }
         });
     }

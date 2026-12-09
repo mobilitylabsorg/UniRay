@@ -1,6 +1,6 @@
 # UniRay Gateway
 
-VPN-шлюз для сети: контейнер для RouterOS (MikroTik), шаблон LXC для Proxmox VE или образ Docker. Подключается к VPN, работает шлюзом для выбранных устройств сети и даёт SOCKS/HTTP-прокси. Сервер переключается в веб-интерфейсе, подписка обновляется сама.
+VPN-шлюз для сети: контейнер для RouterOS (MikroTik), шаблон LXC для Proxmox VE, образ Docker или [запуск на самой OpenWrt](openwrt/README.md). Подключается к VPN, работает шлюзом для выбранных устройств сети и даёт SOCKS/HTTP-прокси. Сервер переключается в веб-интерфейсе, подписка обновляется сама.
 
 Протоколы: всё, что умеет Xray (VLESS, VMess, Trojan, Shadowsocks, Hysteria2), а также WireGuard и AmneziaWG (до 3.1) через `uniray-engine` и NaiveProxy через официальный `naive`. Движок и `naive` работают за Xray, как в приложении: Xray пускает в них только свой трафик, а сервер отправляет мимо туннеля.
 
@@ -13,6 +13,7 @@ Xray собран из [форка UniRay](https://github.com/mobilitylabsorg/Xr
 | `uniray-gateway-amd64-lxc.tar.gz`, `-arm64-lxc.tar.gz` | **Шаблон LXC для Proxmox VE**, см. [ниже](#proxmox-lxc). |
 | `uniray-gateway-amd64.tar` | Docker на x86 или MikroTik на x86 (CHR). |
 | `uniray-gateway-armv7-lowmem.tar` | **Для лимита 64 МБ.** Движок AmneziaWG/WireGuard с ограниченными буферами: под нагрузкой ждёт, а не растёт. Скорость та же. |
+| `uniray-gateway-<arch>-openwrt.tar.gz` | **Шлюз на самой OpenWrt** (x86_64, aarch64, armv7), см. [openwrt/README.md](openwrt/README.md). |
 | `uniray-gateway-armv7.tar` | amneziawg-go как есть. Под быстрой загрузкой движок может занять 50+ МБ: только при лимите от 128 МБ. |
 
 - Размер: ~25 МБ (на диске ~58 МБ: Xray 37 МБ, движок 9 МБ, `naive` 10 МБ и несколько библиотек glibc для него).
