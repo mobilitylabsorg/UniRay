@@ -315,11 +315,6 @@ async fn start(app: &AppHandle, with_server: bool, corps: Vec<String>) -> CmdRes
     let state = app.state::<App>();
     let mut running = state.running.lock().await;
     crate::monitor::stop(app);
-    if let Some(previous) = running.take() {
-        if let Some(err) = previous.stop(app).await {
-            logs::push(app, &format!("[Error] {}", err.message));
-        }
-    }
 
     let (server, settings, corps) = {
         let store = state.store.lock().unwrap();
@@ -327,6 +322,28 @@ async fn start(app: &AppHandle, with_server: bool, corps: Vec<String>) -> CmdRes
         let corps: Vec<String> = corps.into_iter().filter(|id| store.data.corps.iter().any(|corp| &corp.id == id)).collect();
         (store.selected_server().cloned(), store.data.settings.clone(), corps)
     };
+
+    // The Kill Switch blocks ordinary DNS once it is armed, and the new
+    // policy is prepared only after the old tunnel is gone. Resolve the
+    // names the new run needs while the old tunnel still passes DNS, so a
+    // reconnect does not depend on what an earlier run happened to save.
+    #[cfg(any(target_os = "macos", windows))]
+    if settings.kill_switch && running.is_some() {
+        let enabled: Vec<_> = {
+            let store = state.store.lock().unwrap();
+            store.data.corps.iter().filter(|corp| corp.enabled).cloned().collect()
+        };
+        let server = if with_server { server.as_ref() } else { None };
+        let hosts = kill_switch::hosts_to_remember(server, &settings.direct_dns, &enabled);
+        kill_switch::remember(&hosts, &state.paths.run_dir).await;
+    }
+
+    if let Some(previous) = running.take() {
+        if let Some(err) = previous.stop(app).await {
+            logs::push(app, &format!("[Error] {}", err.message));
+        }
+    }
+
     let server = if with_server {
         let Some(server) = server else {
             let err = CmdError::new("noServer", "no server selected");

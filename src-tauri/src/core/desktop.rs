@@ -499,6 +499,15 @@ async fn spawn_elevated(
     let log_file = run_dir.join("core.log");
     #[cfg(windows)]
     let _ = std::fs::remove_file(&stop_file);
+    // The previous run's log holds why it failed, and the UI reports only
+    // that the core did not start. Keep one log back as `core.prev.log`.
+    let previous_log = run_dir.join("core.prev.log");
+    let _ = std::fs::remove_file(&previous_log);
+    match std::fs::rename(&log_file, &previous_log) {
+        Ok(()) => (),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+        Err(err) => logs::push(app, &format!("[Warning] cannot keep the previous core log: {err}")),
+    }
     write_private(&log_file, b"").map_err(CmdError::io)?;
 
     let helper = state.paths.helper.clone();
