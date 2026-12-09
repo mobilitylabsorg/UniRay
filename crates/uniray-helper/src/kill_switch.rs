@@ -251,23 +251,41 @@ fn install(policy: &str, state: &Path, pf: &Pf<'_>) -> io::Result<()> {
     }
     // Existing floating states take precedence over new filter rules. On
     // arm or tunnel replacement they must not keep a pre-VPN flow alive.
-    pf(&["-F", "states"], None)?;
+    // Flushing them is best effort: the rules are already loaded, and a
+    // failure here must not leave PF enabled with a block rule and no tunnel.
+    if let Err(error) = pf(&["-F", "states"], None) {
+        eprintln!("uniray-helper: cannot flush PF states: {error}");
+    }
     Ok(())
 }
 
 fn release_locked(state: &Path, pf: &Pf<'_>) -> io::Result<()> {
     let enabled = match std::fs::read_to_string(state) {
-        Ok(text) => text
-            .trim()
-            .parse::<u64>()
-            .map_err(io::Error::other)?
-            .to_string(),
+        Ok(text) => match text.trim().parse::<u64>() {
+            Ok(value) => value.to_string(),
+            Err(error) => {
+                // A truncated or edited token cannot be released, but keeping
+                // it would refuse every later connect just the same.
+                let _ = std::fs::remove_file(state);
+                return Err(io::Error::other(format!("invalid Kill Switch token: {error}")));
+            }
+        },
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    pf(&["-a", ANCHOR, "-F", "rules"], None)?;
-    pf(&["-X", &enabled], None)?;
-    std::fs::remove_file(state)
+    // Every step runs even if an earlier one fails: a token left on disk
+    // after the switch reads as off refuses every later connect with
+    // "Disable the active Kill Switch in Settings first".
+    let rules = pf(&["-a", ANCHOR, "-F", "rules"], None);
+    let disable = pf(&["-X", &enabled], None);
+    match std::fs::remove_file(state) {
+        Ok(()) => (),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error),
+    }
+    rules?;
+    disable?;
+    Ok(())
 }
 
 pub fn release() -> io::Result<()> {
@@ -333,6 +351,62 @@ mod tests {
         release_locked(&state, &fake_pf).unwrap();
         assert_eq!(releases.get(), 1);
         assert!(loaded.borrow().is_empty() && !state.exists());
+    }
+
+    #[test]
+    fn a_failed_state_flush_keeps_the_rules_loaded() {
+        let dir = std::env::temp_dir().join(format!("uniray-pf-states-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("pf-token");
+        let pf = |args: &[&str], _: Option<&str>| -> io::Result<String> {
+            match args {
+                ["-sr"] => Ok("anchor \"com.apple/*\" all".into()),
+                ["-n", "-a", ANCHOR, "-f", "-"] => Ok(String::new()),
+                ["-E"] => Ok("Token : 77".into()),
+                ["-a", ANCHOR, "-f", "-"] => Ok(String::new()),
+                ["-F", "states"] => Err(io::Error::other("flush failed")),
+                _ => panic!("unexpected PF command {args:?}"),
+            }
+        };
+        install(IDLE_POLICY, &state, &pf).unwrap();
+        assert!(state.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn release_clears_the_token_even_when_pf_rejects_it() {
+        let dir = std::env::temp_dir().join(format!("uniray-pf-release-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("pf-token");
+        std::fs::write(&state, "4215").unwrap();
+        let pf = |args: &[&str], _: Option<&str>| -> io::Result<String> {
+            match args {
+                ["-a", ANCHOR, "-F", "rules"] => Ok(String::new()),
+                ["-X", "4215"] => Err(io::Error::other("pfctl: token invalid")),
+                _ => panic!("unexpected PF command {args:?}"),
+            }
+        };
+        let err = release_locked(&state, &pf).unwrap_err().to_string();
+        assert!(err.contains("token invalid"), "{err}");
+        // The switch reads as off only when the token is gone: keeping it
+        // would refuse every later connect.
+        assert!(!state.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn release_drops_a_corrupt_token_instead_of_staying_armed() {
+        let dir = std::env::temp_dir().join(format!("uniray-pf-corrupt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("pf-token");
+        std::fs::write(&state, "not-a-token").unwrap();
+        let pf = |args: &[&str], _: Option<&str>| -> io::Result<String> {
+            panic!("unexpected PF command {args:?}")
+        };
+        let err = release_locked(&state, &pf).unwrap_err().to_string();
+        assert!(err.contains("invalid Kill Switch token"), "{err}");
+        assert!(!state.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     // A fake `pfctl` that answers `-sr` for the main ruleset and `-a NAME -sr/-sn`
