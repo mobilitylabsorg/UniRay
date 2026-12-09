@@ -54,6 +54,10 @@ export interface Routes {
 export type RuleKind = "domain" | "ip";
 export type RuleAction = "proxy" | "direct" | "block";
 export type PerAppMode = "off" | "allow" | "disallow";
+export type Theme = "classic" | "gamer" | "anime";
+/** The illustration on the connection screen; "auto" goes with the theme. */
+export type Mascot = "auto" | "none" | "cyber" | "chibi";
+export type ColorMode = "system" | "light" | "dark";
 export type DelayTestMode = "http" | "tcp";
 
 export interface Rule {
@@ -93,6 +97,10 @@ export interface Settings {
   autoUpdateHours: number;
   selectedServer: string | null;
   locale: string | null;
+  /** The colour set of the UI and day, night or the system's. */
+  theme: Theme;
+  colorMode: ColorMode;
+  mascot: Mascot;
   delayTestMode: DelayTestMode;
   probeUrl: string;
   tlsFragment: boolean;
