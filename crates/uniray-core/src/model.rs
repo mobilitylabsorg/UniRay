@@ -102,7 +102,51 @@ pub enum Mode {
     Tun,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// What happens to one category of traffic.
+#[derive(Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum RouteAction {
+    /// Out the physical interface, around the VPN.
+    Direct,
+    /// Through the VPN server.
+    #[default]
+    Proxy,
+    Block,
+}
+
+/// Unknown values fall back, see `RoutingPreset`.
+impl<'de> Deserialize<'de> for RouteAction {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            Some("direct") => Self::Direct,
+            Some("block") => Self::Block,
+            _ => Self::Proxy,
+        })
+    }
+}
+
+/// The three categories of traffic and what to do with each.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Routes {
+    /// Private and local addresses (LAN, `.local`, localhost).
+    pub local: RouteAction,
+    /// Russian addresses and domains (geoip:ru, geosite ru, .ru/.su/.рф).
+    pub ru: RouteAction,
+    /// Everything else.
+    pub global: RouteAction,
+}
+
+impl Default for Routes {
+    fn default() -> Self {
+        Self { local: RouteAction::Direct, ru: RouteAction::Proxy, global: RouteAction::Proxy }
+    }
+}
+
+/// The profile of the routes: a template that fills the three choices, or
+/// `Custom`, which uses `Settings::custom_routes`.
+#[derive(Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum RoutingPreset {
     /// Everything through the proxy.
@@ -112,6 +156,44 @@ pub enum RoutingPreset {
     BypassLan,
     /// Private networks and Russian sites directly.
     BypassRu,
+    /// Any other combination: the choices are in `Settings::custom_routes`.
+    Custom,
+}
+
+impl RoutingPreset {
+    /// The templates, in the order the UI lists them.
+    pub const TEMPLATES: [RoutingPreset; 3] = [Self::Global, Self::BypassLan, Self::BypassRu];
+
+    /// The choices a template stands for; `None` for `Custom`.
+    pub fn routes(self) -> Option<Routes> {
+        let (local, ru, global) = match self {
+            Self::Global => (RouteAction::Proxy, RouteAction::Proxy, RouteAction::Proxy),
+            Self::BypassLan => (RouteAction::Direct, RouteAction::Proxy, RouteAction::Proxy),
+            Self::BypassRu => (RouteAction::Direct, RouteAction::Direct, RouteAction::Proxy),
+            Self::Custom => return None,
+        };
+        Some(Routes { local, ru, global })
+    }
+
+    /// The template whose choices these are, `Custom` if none.
+    pub fn of(routes: Routes) -> Self {
+        Self::TEMPLATES.into_iter().find(|preset| preset.routes() == Some(routes)).unwrap_or(Self::Custom)
+    }
+}
+
+/// An unknown value (a newer version's template, a hand edit) must not make
+/// the whole state unreadable: it falls back to the default.
+impl<'de> Deserialize<'de> for RoutingPreset {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            Some("global") => Self::Global,
+            Some("bypassLan") => Self::BypassLan,
+            Some("bypassRu") => Self::BypassRu,
+            Some("custom") => Self::Custom,
+            _ => Self::default(),
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -186,6 +268,8 @@ pub struct Settings {
     pub proxy_user: String,
     pub proxy_password: String,
     pub routing_preset: RoutingPreset,
+    /// The choices of the `Custom` profile (kept while a template is picked).
+    pub custom_routes: Routes,
     pub custom_rules: Vec<Rule>,
     /// DNS server reached through the proxy.
     pub remote_dns: String,
@@ -315,6 +399,13 @@ fn default_wg_mtu() -> u16 {
     1280
 }
 
+impl Settings {
+    /// What the routing does now: the template's choices, or the custom ones.
+    pub fn routes(&self) -> Routes {
+        self.routing_preset.routes().unwrap_or(self.custom_routes)
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -326,6 +417,7 @@ impl Default for Settings {
             // Random per install; only used once the user turns auth on.
             proxy_password: new_id().replace('-', "")[..16].to_owned(),
             routing_preset: RoutingPreset::default(),
+            custom_routes: Routes::default(),
             custom_rules: Vec::new(),
             remote_dns: "https://1.1.1.1/dns-query".into(),
             // A different host than remote_dns, so one routing rule can send
