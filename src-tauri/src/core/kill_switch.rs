@@ -10,6 +10,10 @@ use std::time::Duration;
 use crate::error::{CmdError, CmdResult};
 use crate::state::write_private;
 use serde_json::Value;
+#[cfg(any(target_os = "macos", windows))]
+use uniray_core::corp::CorpNetwork;
+#[cfg(any(target_os = "macos", windows))]
+use uniray_core::model::Server;
 
 #[cfg(target_os = "macos")]
 pub fn armed() -> bool {
@@ -114,6 +118,69 @@ pub(super) fn cached_ip(dir: &Path, host: &str, ipv6: bool) -> Option<IpAddr> {
         .iter()
         .find(|ip| ip.is_ipv4() || ipv6)
         .copied()
+}
+
+/// The names `prepare` will have to resolve for this run: the selected
+/// server, the direct DNS endpoint and the corporate gateways.
+#[cfg(any(target_os = "macos", windows))]
+pub(super) fn hosts_to_remember(
+    server: Option<&Server>,
+    direct_dns: &str,
+    corps: &[CorpNetwork],
+) -> Vec<(String, u16)> {
+    let mut hosts = Vec::new();
+    if let Some(server) = server {
+        hosts.push((server.address.clone(), server.port));
+    }
+    hosts.extend(dns_endpoint(direct_dns));
+    for corp in corps {
+        if let Ok(info) = corp.info() {
+            hosts.push((info.host, 443));
+        }
+    }
+    hosts.retain(|(host, _)| !host.trim().is_empty());
+    hosts.sort();
+    hosts.dedup();
+    hosts
+}
+
+/// Resolves `hosts` while the previous tunnel still passes DNS and remembers
+/// the answers for `prepare`, which runs after the Kill Switch has installed
+/// its idle policy and ordinary DNS stops working. Best effort: a name that
+/// does not resolve keeps whatever an earlier run saved.
+#[cfg(any(target_os = "macos", windows))]
+pub(super) async fn remember(hosts: &[(String, u16)], dir: &Path) {
+    let lookups = hosts
+        .iter()
+        .filter(|(host, _)| host.parse::<IpAddr>().is_err())
+        .map(|(host, port)| async move {
+            let found = tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::net::lookup_host((host.as_str(), *port)),
+            )
+            .await;
+            let ips = match found {
+                Ok(Ok(addrs)) => addrs
+                    .map(|addr| addr.ip())
+                    .filter(|ip| !ip.is_loopback())
+                    .collect::<BTreeSet<_>>(),
+                _ => BTreeSet::new(),
+            };
+            (host.clone(), ips)
+        });
+    let mut cache = saved_hosts(dir);
+    let mut changed = false;
+    for (host, ips) in futures_util::future::join_all(lookups).await {
+        if !ips.is_empty() && cache.get(&host) != Some(&ips) {
+            cache.insert(host, ips);
+            changed = true;
+        }
+    }
+    if changed {
+        if let Ok(bytes) = serde_json::to_vec(&cache) {
+            let _ = write_private(&dir.join("kill-switch-hosts.json"), &bytes);
+        }
+    }
 }
 
 pub async fn prepare(
