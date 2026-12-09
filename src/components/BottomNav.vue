@@ -25,7 +25,13 @@ const TABS: { to: string; icon: IconName; label: string; tvOnly?: boolean }[] = 
   { to: "/settings", icon: "settings", label: "nav.settings" },
 ];
 const tabs = computed(() => TABS.filter((tab) => !tab.tvOnly || (props.variant === "sidebar" && store.isTv)));
-const killSwitch = computed(() => (store.tunSupported && store.settings ? store.settings.killSwitch : null));
+// Only where there is one: macOS and Windows. Armed counts as on: after a
+// reboot the block is up before the setting is read.
+const killSwitch = computed(() => {
+  const platform = store.snapshot?.platform;
+  if ((platform !== "macos" && platform !== "windows") || !store.settings) return null;
+  return store.settings.killSwitch || Boolean(store.snapshot?.killSwitchArmed);
+});
 </script>
 
 <template>

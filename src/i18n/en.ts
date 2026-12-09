@@ -131,7 +131,7 @@ const en: typeof ru = {
     title: "Routing",
     preset: "Profile",
     global: "All traffic through the VPN",
-    globalHint: "Everything, the home network included",
+    globalHint: "The whole internet and other local networks",
     bypassLan: "Local direct",
     bypassLanHint: "The printer and the router stay reachable, the rest goes through the VPN",
     bypassRu: "Local and RU direct",
