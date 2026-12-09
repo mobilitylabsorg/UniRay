@@ -11,7 +11,6 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::collections::BTreeSet;
-use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -74,7 +73,9 @@ try {{
   }}
   Get-NetFirewallRule -Group $group -ErrorAction SilentlyContinue | Remove-NetFirewallRule
   New-NetFirewallRule -Group $group -DisplayName 'UniRay: tunnel' -Direction Outbound -Action Allow -Profile Any -InterfaceAlias {interface} | Out-Null
-  New-NetFirewallRule -Group $group -DisplayName 'UniRay: loopback' -Direction Outbound -Action Allow -Profile Any -RemoteAddress '127.0.0.1','::1' | Out-Null
+  # Windows refuses loopback IPv6 addresses in a rule; loopback is exempt from
+  # the firewall anyway. The IPv4 rule is kept for parity with the PF anchor.
+  New-NetFirewallRule -Group $group -DisplayName 'UniRay: loopback' -Direction Outbound -Action Allow -Profile Any -RemoteAddress '127.0.0.1' | Out-Null
   New-NetFirewallRule -Group $group -DisplayName 'UniRay: DHCP' -Direction Outbound -Action Allow -Profile Any -Protocol UDP -LocalPort 68 -RemotePort 67 | Out-Null
   New-NetFirewallRule -Group $group -DisplayName 'UniRay: ICMPv6 discovery' -Direction Outbound -Action Allow -Profile Any -Protocol ICMPv6 -IcmpType 133,134,135,136 | Out-Null
 "#,
