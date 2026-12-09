@@ -21,6 +21,18 @@ pub fn covers(cidr: &str, ip: IpAddr) -> bool {
     })
 }
 
+/// Whether the prefixes `a` and `b` share addresses: one holds the other.
+pub fn overlaps(a: &str, b: &str) -> bool {
+    match (parse_cidr(a), parse_cidr(b)) {
+        (Some((ip_a, len_a)), Some((ip_b, len_b))) if ip_a.is_ipv6() == ip_b.is_ipv6() => {
+            let v6 = ip_a.is_ipv6();
+            let (a, b) = (prefix(ip_a, len_a), prefix(ip_b, len_b));
+            contains(a, b, v6) || contains(b, a, v6)
+        }
+        _ => false,
+    }
+}
+
 /// All of IPv4 (or IPv6 with `v6`) but `holes`, which may be of either
 /// family: the other family's are ignored. Without holes, `0.0.0.0/0` or
 /// `::/0`.
@@ -98,6 +110,16 @@ mod tests {
     fn covered(routes: &[String], ip: &str) -> bool {
         let ip: IpAddr = ip.parse().unwrap();
         routes.iter().any(|route| covers(route, ip))
+    }
+
+    #[test]
+    fn prefixes_overlap_when_one_holds_the_other() {
+        assert!(overlaps("10.0.0.0/8", "10.5.0.0/16"));
+        assert!(overlaps("10.5.0.0/16", "10.0.0.0/8"));
+        assert!(overlaps("10.8.0.0/24", "10.8.0.0/24"));
+        assert!(!overlaps("10.8.0.0/24", "10.9.0.0/24"));
+        assert!(!overlaps("10.0.0.0/8", "fd00::/8"));
+        assert!(!overlaps("junk", "10.0.0.0/8"));
     }
 
     #[test]

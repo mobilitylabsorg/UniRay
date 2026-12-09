@@ -500,11 +500,20 @@ fn routing(
 ) -> Result<CorpRun> {
     let pushed = if corp.use_pushed { corp.learned.clone() } else { Pushed::default() };
     let mut routes: Vec<String> = Vec::new();
-    for route in corp.routes.iter().chain(&pushed.routes) {
+    let own = corp.routes.iter().map(|route| (true, route));
+    for (own, route) in own.chain(pushed.routes.iter().map(|route| (false, route))) {
         let route = route.trim();
         let Some((ip, len)) = parse_cidr(route).or_else(|| route.parse::<IpAddr>().ok().map(|ip| (ip, if ip.is_ipv4() { 32 } else { 128 }))) else {
             continue;
         };
+        // A pushed default route (0.0.0.0/0, or the halves of `redirect-gateway
+        // def1`) is the server asking for all the traffic. That is not ours to
+        // give, as with `redirect-gateway` itself (uniray-ovpn ignores it):
+        // Xray routes the rest, and this would take the VPN's and the other
+        // corporate networks' too. A route the user wrote is their choice.
+        if !own && len <= 1 {
+            continue;
+        }
         let cidr = format!("{ip}/{len}");
         if !routes.contains(&cidr) {
             routes.push(cidr);
@@ -535,6 +544,45 @@ fn routing(
         engine: crate::engine::EngineRun { mode, config: engine, runtime: runtime.clone(), warnings: Vec::new() },
         runtime: config::Corp { engine: runtime, routes, domains, dns, front, host },
     })
+}
+
+/// What two corporate networks of one run contend for: networks, domains and
+/// DNS servers that Xray can send to only one of them. One Xray routes both,
+/// so the first in the list gets what is the same, and the more specific
+/// route or domain goes to its own (see `config::apply_corps`); an equal
+/// network or DNS server (both servers on 10.8.0.0/24, 10.8.0.1) cannot be told
+/// apart without translating addresses, which this does not do.
+pub fn conflicts(a: &config::Corp, b: &config::Corp) -> Vec<String> {
+    let mut found = Vec::new();
+    for (ra, rb) in a.routes.iter().flat_map(|ra| b.routes.iter().map(move |rb| (ra, rb))) {
+        if crate::routes::overlaps(ra, rb) {
+            found.push(if ra == rb { format!("both route {ra}") } else { format!("routes {ra} and {rb} overlap") });
+        }
+    }
+    for ip in a.dns.iter().filter(|ip| b.dns.contains(ip)) {
+        found.push(format!("both use the DNS server {ip}"));
+    }
+    for (da, db) in a.domains.iter().flat_map(|da| b.domains.iter().map(move |db| (da, db))) {
+        if domains_overlap(da, db) {
+            found.push(if da == db { format!("both have the domain {da}") } else { format!("domains {da} and {db} overlap") });
+        }
+    }
+    found
+}
+
+/// Whether Xray domain matchers `a` and `b` can match the same name. Only
+/// `domain:` and `full:` are compared; the others count when they are equal.
+pub(crate) fn domains_overlap(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let split = |matcher: &str| match matcher.split_once(':') {
+        Some((kind @ ("domain" | "full"), value)) => Some((kind.to_owned(), value.to_owned())),
+        _ => None,
+    };
+    let (Some((kind_a, value_a)), Some((kind_b, value_b))) = (split(a), split(b)) else { return false };
+    let inside = |value: &str, domain: &str| value == domain || value.ends_with(&format!(".{domain}"));
+    (kind_a == "domain" && inside(&value_b, &value_a)) || (kind_b == "domain" && inside(&value_a, &value_b))
 }
 
 #[cfg(test)]
@@ -687,5 +735,59 @@ mod tests {
         let engine: Value = serde_json::from_slice(&run.engine.config_for(&crate::engine::Peers::Pids(vec![]), false)).unwrap();
         assert_eq!(engine["cp"]["gateway"], "203.0.113.9:8443");
         assert_eq!(run.runtime.engine.bypass[0].addr.port(), 8443);
+    }
+
+    fn corp_with(routes: &[&str], dns: &[&str], domains: &[&str]) -> config::Corp {
+        let engine = config::Engine { port: 1, user: String::new(), pass: String::new(), bypass: Vec::new(), block_udp: false, sniff_excluded: Vec::new() };
+        config::Corp {
+            engine,
+            routes: routes.iter().map(|route| route.to_string()).collect(),
+            domains: domains.iter().map(|domain| domain.to_string()).collect(),
+            dns: dns.iter().map(|ip| ip.parse().unwrap()).collect(),
+            front: None,
+            host: None,
+        }
+    }
+
+    #[test]
+    fn two_networks_that_contend_are_found() {
+        let a = corp_with(&["10.8.0.0/24", "172.16.0.0/12"], &["10.8.0.1"], &["domain:corp.test"]);
+        let b = corp_with(&["10.8.0.0/24", "172.16.5.0/24", "192.168.1.0/24"], &["10.8.0.1"], &["full:git.corp.test", "domain:other.test"]);
+        let found = conflicts(&a, &b);
+        assert_eq!(
+            found,
+            [
+                "both route 10.8.0.0/24",
+                "routes 172.16.0.0/12 and 172.16.5.0/24 overlap",
+                "both use the DNS server 10.8.0.1",
+                "domains domain:corp.test and full:git.corp.test overlap",
+            ]
+        );
+        let apart = corp_with(&["10.9.0.0/24"], &["10.9.0.1"], &["domain:other.test"]);
+        assert!(conflicts(&a, &apart).is_empty());
+    }
+
+    #[test]
+    fn domain_matchers_overlap_by_suffix() {
+        assert!(domains_overlap("domain:corp.test", "domain:vpn.corp.test"));
+        assert!(domains_overlap("full:corp.test", "domain:corp.test"));
+        assert!(!domains_overlap("domain:corp.test", "domain:notcorp.test"));
+        assert!(!domains_overlap("full:a.test", "full:b.test"));
+        assert!(domains_overlap("geosite:google", "geosite:google"));
+        assert!(!domains_overlap("geosite:google", "domain:google.com"));
+    }
+
+    #[test]
+    fn a_pushed_default_route_is_not_taken() {
+        let corp = CorpNetwork {
+            profile: "client\nremote 203.0.113.7 1195\n".into(),
+            use_pushed: true,
+            routes: vec!["0.0.0.0/0".into()],
+            learned: Pushed { routes: vec!["0.0.0.0/0".into(), "0.0.0.0/1".into(), "128.0.0.0/1".into(), "10.99.0.0/24".into(), "::/0".into()], ..Default::default() },
+            ..Default::default()
+        };
+        let run = prepare(&corp, 40200, false, Path::new("/opt/uniray-ovpn"), Way::Direct).unwrap();
+        // Only the user's own default stays; the server's asks are dropped.
+        assert_eq!(run.runtime.routes, ["0.0.0.0/0", "10.99.0.0/24"]);
     }
 }

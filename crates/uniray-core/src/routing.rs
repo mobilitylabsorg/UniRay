@@ -3,11 +3,21 @@
 use serde_json::{json, Value};
 
 use crate::config::{TAG_BLOCK, TAG_DIRECT, TAG_PROXY};
-use crate::model::{Rule, RuleAction, RuleKind, RoutingPreset, Settings};
+use crate::model::{RouteAction, Rule, RuleAction, RuleKind, Settings};
 
 const RU_DOMAINS: [&str; 4] = ["geosite:category-ru", "domain:ru", "domain:su", "domain:xn--p1ai"];
 
-/// User rules first (they win), then the preset.
+fn outbound(action: RouteAction) -> &'static str {
+    match action {
+        RouteAction::Direct => TAG_DIRECT,
+        RouteAction::Proxy => TAG_PROXY,
+        RouteAction::Block => TAG_BLOCK,
+    }
+}
+
+/// User rules first (they win), then the three categories of the routes:
+/// local, RU, and everything else as the last, catch-all rule. A category
+/// that goes where the rest of the internet goes needs no rule of its own.
 pub fn rules(settings: &Settings) -> Vec<Value> {
     let mut rules: Vec<Value> = settings
         .custom_rules
@@ -19,35 +29,59 @@ pub fn rules(settings: &Settings) -> Vec<Value> {
     if settings.block_ads {
         rules.push(json!({ "domain": ["geosite:category-ads-all"], "outboundTag": TAG_BLOCK }));
     }
-    if settings.routing_preset != RoutingPreset::Global {
-        rules.push(json!({ "domain": ["geosite:private"], "outboundTag": TAG_DIRECT }));
-        rules.push(json!({ "ip": ["geoip:private"], "outboundTag": TAG_DIRECT }));
+    let routes = settings.routes();
+    if routes.local != routes.global {
+        let tag = outbound(routes.local);
+        rules.push(json!({ "domain": ["geosite:private"], "outboundTag": tag }));
+        rules.push(json!({ "ip": ["geoip:private"], "outboundTag": tag }));
     }
-    if settings.routing_preset == RoutingPreset::BypassRu {
-        rules.push(json!({ "domain": RU_DOMAINS, "outboundTag": TAG_DIRECT }));
-        rules.push(json!({ "ip": ["geoip:ru"], "outboundTag": TAG_DIRECT }));
+    if routes.ru != routes.global {
+        let tag = outbound(routes.ru);
+        rules.push(json!({ "domain": RU_DOMAINS, "outboundTag": tag }));
+        rules.push(json!({ "ip": ["geoip:ru"], "outboundTag": tag }));
+    }
+    // Xray sends what matches nothing to the first outbound, the proxy.
+    if routes.global != RouteAction::Proxy {
+        rules.push(json!({ "network": "tcp,udp", "outboundTag": outbound(routes.global) }));
     }
     rules
 }
 
-/// Domains that are routed directly and therefore must be resolved by the
-/// direct DNS server, so that they get answers suitable for a direct connection.
-pub fn direct_domains(settings: &Settings) -> Vec<String> {
-    let mut domains: Vec<String> = settings
-        .custom_rules
-        .iter()
-        .filter(|rule| {
-            rule.enabled
-                && rule.kind == RuleKind::Domain
-                && rule.action == RuleAction::Direct
-                && !rule.value.trim().is_empty()
-        })
-        .map(|rule| domain_matcher(&rule.value))
-        .collect();
-    if settings.routing_preset == RoutingPreset::BypassRu {
-        domains.extend(RU_DOMAINS.iter().map(|domain| domain.to_string()));
+/// Which DNS server resolves which domains. A domain must be resolved the
+/// way it will be connected to: a direct connection needs the answer of the
+/// direct DNS (a CDN's nearest node, not the VPN exit's).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DnsSplit {
+    /// Resolved by the direct DNS.
+    pub direct: Vec<String>,
+    /// Resolved by the remote DNS, through the proxy.
+    pub proxy: Vec<String>,
+    /// The direct DNS resolves everything not listed in `proxy`: the rest of
+    /// the internet is routed directly.
+    pub direct_by_default: bool,
+}
+
+pub fn dns_split(settings: &Settings) -> DnsSplit {
+    let rules = settings.custom_rules.iter().filter(|rule| {
+        rule.enabled && rule.kind == RuleKind::Domain && !rule.value.trim().is_empty()
+    });
+    let by = |action: RuleAction| -> Vec<String> {
+        rules.clone().filter(|rule| rule.action == action).map(|rule| domain_matcher(&rule.value)).collect()
+    };
+    let mut split = DnsSplit { direct: by(RuleAction::Direct), proxy: by(RuleAction::Proxy), ..Default::default() };
+    let routes = settings.routes();
+    split.direct_by_default = routes.global == RouteAction::Direct;
+    let ru = || RU_DOMAINS.iter().map(|domain| domain.to_string());
+    if split.direct_by_default {
+        if routes.ru == RouteAction::Proxy {
+            split.proxy.extend(ru());
+        }
+        // Everything is direct anyway.
+        split.direct.clear();
+    } else if routes.ru == RouteAction::Direct {
+        split.direct.extend(ru());
     }
-    domains
+    split
 }
 
 fn custom_rule(rule: &Rule) -> Value {
@@ -77,7 +111,7 @@ pub(crate) fn domain_matcher(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::new_id;
+    use crate::model::{new_id, RoutingPreset, Routes};
 
     fn rule(kind: RuleKind, value: &str, action: RuleAction) -> Rule {
         Rule { id: new_id(), kind, value: value.into(), action, enabled: true }
@@ -132,6 +166,107 @@ mod tests {
             ],
             ..Default::default()
         };
-        assert_eq!(direct_domains(&settings), ["domain:bank.example"]);
+        assert_eq!(dns_split(&settings).direct, ["domain:bank.example"]);
+    }
+
+    fn with_routes(local: RouteAction, ru: RouteAction, global: RouteAction) -> Settings {
+        Settings { routing_preset: RoutingPreset::Custom, custom_routes: Routes { local, ru, global }, ..Default::default() }
+    }
+
+    #[test]
+    fn templates_keep_the_old_presets_rules() {
+        // What the three fixed presets produced before the routes existed.
+        let old_lan = [
+            json!({ "domain": ["geosite:private"], "outboundTag": "direct" }),
+            json!({ "ip": ["geoip:private"], "outboundTag": "direct" }),
+        ];
+        let lan = Settings { routing_preset: RoutingPreset::BypassLan, ..Default::default() };
+        assert_eq!(rules(&lan), old_lan);
+        let ru = Settings { routing_preset: RoutingPreset::BypassRu, ..Default::default() };
+        assert_eq!(
+            rules(&ru),
+            [
+                old_lan[0].clone(),
+                old_lan[1].clone(),
+                json!({ "domain": RU_DOMAINS, "outboundTag": "direct" }),
+                json!({ "ip": ["geoip:ru"], "outboundTag": "direct" }),
+            ]
+        );
+    }
+
+    #[test]
+    fn global_block_with_ru_direct() {
+        let settings = with_routes(RouteAction::Direct, RouteAction::Direct, RouteAction::Block);
+        let built = rules(&settings);
+        assert_eq!(built.len(), 5);
+        assert_eq!(built[2], json!({ "domain": RU_DOMAINS, "outboundTag": "direct" }));
+        assert_eq!(built[3], json!({ "ip": ["geoip:ru"], "outboundTag": "direct" }));
+        assert_eq!(built[4], json!({ "network": "tcp,udp", "outboundTag": "block" }));
+        // DNS for what is blocked is not split: only the RU domains go direct.
+        let split = dns_split(&settings);
+        assert!(!split.direct_by_default);
+        assert_eq!(split.direct, RU_DOMAINS);
+    }
+
+    #[test]
+    fn categories_equal_to_global_need_no_rule() {
+        let settings = with_routes(RouteAction::Block, RouteAction::Block, RouteAction::Block);
+        assert_eq!(rules(&settings), [json!({ "network": "tcp,udp", "outboundTag": "block" })]);
+        let settings = with_routes(RouteAction::Proxy, RouteAction::Direct, RouteAction::Proxy);
+        assert_eq!(rules(&settings).len(), 2);
+    }
+
+    #[test]
+    fn global_direct_resolves_directly_except_the_proxied() {
+        let mut settings = with_routes(RouteAction::Direct, RouteAction::Proxy, RouteAction::Direct);
+        settings.custom_rules = vec![
+            rule(RuleKind::Domain, "bank.example", RuleAction::Direct),
+            rule(RuleKind::Domain, "x.example", RuleAction::Proxy),
+        ];
+        let split = dns_split(&settings);
+        assert!(split.direct_by_default);
+        assert!(split.direct.is_empty());
+        assert_eq!(split.proxy[0], "domain:x.example");
+        assert_eq!(&split.proxy[1..], RU_DOMAINS);
+    }
+
+    #[test]
+    fn custom_matching_a_template_is_that_template() {
+        for preset in RoutingPreset::TEMPLATES {
+            assert_eq!(RoutingPreset::of(preset.routes().unwrap()), preset);
+        }
+        let routes = Routes { local: RouteAction::Block, ru: RouteAction::Direct, global: RouteAction::Block };
+        assert_eq!(RoutingPreset::of(routes), RoutingPreset::Custom);
+    }
+
+    #[test]
+    fn old_state_maps_to_the_same_behaviour() {
+        let routes = |local, ru, global| Routes { local, ru, global };
+        use RouteAction::{Direct, Proxy};
+        for (old, expected) in [
+            ("global", routes(Proxy, Proxy, Proxy)),
+            ("bypassLan", routes(Direct, Proxy, Proxy)),
+            ("bypassRu", routes(Direct, Direct, Proxy)),
+        ] {
+            // A state.json written before the routes: only `routingPreset`.
+            let settings: Settings = serde_json::from_value(json!({ "routingPreset": old })).unwrap();
+            assert_eq!(settings.routes(), expected, "{old}");
+        }
+    }
+
+    #[test]
+    fn unknown_values_fall_back_instead_of_failing() {
+        for bad in [json!("bypassMars"), json!(7), json!(null), json!({ "x": 1 })] {
+            let settings: Settings = serde_json::from_value(json!({ "routingPreset": bad, "mixedPort": 1234 })).unwrap();
+            assert_eq!(settings.routing_preset, RoutingPreset::BypassLan);
+            assert_eq!(settings.mixed_port, 1234);
+        }
+        let settings: Settings = serde_json::from_value(json!({
+            "routingPreset": "custom",
+            "customRoutes": { "global": "block", "ru": "teleport" },
+        }))
+        .unwrap();
+        assert_eq!(settings.routes().global, RouteAction::Block);
+        assert_eq!(settings.routes().ru, RouteAction::Proxy);
     }
 }
