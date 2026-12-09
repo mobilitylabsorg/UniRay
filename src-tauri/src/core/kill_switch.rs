@@ -17,7 +17,12 @@ use uniray_core::model::Server;
 
 #[cfg(target_os = "macos")]
 pub fn armed() -> bool {
+    // The token is cleared by a reboot; the daemon then restores the block
+    // from the marker. Between boot and that restore the marker alone counts,
+    // so that the release path stays open. Keep in sync with `MARKER` in
+    // `crates/uniray-helper/src/kill_switch.rs`.
     Path::new("/var/run/dev.uniray.app.pf-token").exists()
+        || Path::new("/Library/Application Support/UniRay/kill-switch.armed").exists()
 }
 
 /// The helper leaves this file while the Windows firewall rules are active.
