@@ -13,6 +13,7 @@ pub mod hwid;
 pub mod links;
 pub mod model;
 pub mod naive;
+pub mod nodes;
 pub mod otp;
 pub mod routes;
 pub mod routing;

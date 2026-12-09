@@ -10,6 +10,7 @@ mod handoff;
 mod logs;
 mod monitor;
 mod network;
+mod nodes;
 mod state;
 mod stats;
 mod subscriptions;
@@ -145,6 +146,9 @@ pub fn run() {
             commands::import,
             commands::delete_servers,
             commands::select_server,
+            nodes::update_server,
+            nodes::clone_server,
+            nodes::set_server_detour,
             commands::add_subscription,
             commands::update_subscription,
             commands::update_all_subscriptions,

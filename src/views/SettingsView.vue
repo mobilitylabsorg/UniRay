@@ -347,6 +347,14 @@ const proxyAddress = computed(() => `socks5://127.0.0.1:${store.settings?.mixedP
                 @update:model-value="(autoConnect: boolean) => save({ autoConnect })"
               />
             </SettingRow>
+            <SettingRow v-slot="{ id }" :label="t('settings.advancedNodes')" :hint="t('settings.advancedNodesHint')">
+              <ToggleSwitch
+                :id="id"
+                :model-value="store.settings.advancedNodes"
+                :label="t('settings.advancedNodes')"
+                @update:model-value="(advancedNodes: boolean) => save({ advancedNodes })"
+              />
+            </SettingRow>
             <SettingRow v-slot="{ id }" :label="t('settings.autoFailover')" :hint="t('settings.autoFailoverHint')">
               <ToggleSwitch
                 :id="id"

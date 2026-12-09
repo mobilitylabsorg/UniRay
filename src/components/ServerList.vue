@@ -23,6 +23,7 @@ import { useAppStore } from "../stores/app";
 import AppIcon from "./AppIcon.vue";
 import ImportDialog from "./ImportDialog.vue";
 import ModalSheet from "./ModalSheet.vue";
+import NodeEditor from "./NodeEditor.vue";
 import ServerTitle from "./ServerTitle.vue";
 import ShareDialog from "./ShareDialog.vue";
 
@@ -55,6 +56,8 @@ function closeImport() {
   importText.value = "";
 }
 const sharing = ref<Server | null>(null);
+/** Advanced node settings: the server whose editor is open. */
+const editingNode = ref<Server | null>(null);
 const confirming = ref<{ text: string; action: () => Promise<unknown> } | null>(null);
 const updating = ref(new Set<string>());
 const updatingAll = ref(false);
@@ -72,7 +75,9 @@ function kindOf(protocol: string): string {
 }
 
 function subtitle(server: Server): string {
-  return dedupeParts([...nameOf(server).details, kindOf(server.protocol), server.transport, server.security]).join(" · ");
+  const via = store.settings?.advancedNodes ? store.servers.find((other) => other.id === server.detour) : undefined;
+  const chain = via ? [t("nodes.via", { name: nameLine(nameOf(via)) })] : [];
+  return dedupeParts([...nameOf(server).details, kindOf(server.protocol), server.transport, server.security, ...chain]).join(" · ");
 }
 
 /** A filter per protocol there are servers of; none at all for just one. */
@@ -530,6 +535,15 @@ async function confirm() {
             </span>
           </button>
           <div class="acts">
+            <button
+              v-if="store.settings?.advancedNodes"
+              class="icon-btn"
+              :aria-label="t('nodes.title')"
+              :title="t('nodes.title')"
+              @click="editingNode = server"
+            >
+              <AppIcon name="settings" :size="16" />
+            </button>
             <button class="icon-btn" :aria-label="t('servers.share')" :title="t('servers.share')" @click="sharing = server">
               <AppIcon name="qr" :size="16" />
             </button>
@@ -551,6 +565,9 @@ async function confirm() {
 
     <Transition name="sheet">
       <ImportDialog v-if="importing" :initial="importText" @close="closeImport" />
+    </Transition>
+    <Transition name="sheet">
+      <NodeEditor v-if="editingNode" :server="editingNode" @close="editingNode = null" />
     </Transition>
     <Transition name="sheet">
       <ShareDialog v-if="sharing" :server="sharing" @close="sharing = null" />

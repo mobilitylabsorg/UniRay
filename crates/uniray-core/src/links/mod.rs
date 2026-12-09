@@ -103,6 +103,7 @@ impl Parsed {
             link: Some(link.to_owned()),
             subscription_id: None,
             delay_ms: None,
+            detour: None,
             warnings: self.warnings,
         }
     }

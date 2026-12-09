@@ -91,7 +91,7 @@ fn json_subscription_servers() -> Vec<Server> {
 }
 
 fn settings_variants() -> Vec<Settings> {
-    let rule = |kind, value: &str, action| Rule { id: new_id(), kind, value: value.into(), action, enabled: true };
+    let rule = |kind, value: &str, action| Rule { id: new_id(), kind, value: value.into(), action, enabled: true, target: None };
     vec![
         Settings::default(),
         Settings {
@@ -336,4 +336,54 @@ fn xray_accepts_generated_configs() {
 
     std::fs::remove_dir_all(&dir).ok();
     eprintln!("xray accepted {checked} configs and the probe configs");
+}
+
+/// Proxy chains and rule/category targets ("Advanced node settings"), in every
+/// mode, with and without the TLS fragmenter.
+#[test]
+fn xray_accepts_chains_and_targets() {
+    let Ok(xray) = std::env::var("UNIRAY_XRAY_BIN") else {
+        eprintln!("UNIRAY_XRAY_BIN is not set, skipping");
+        return;
+    };
+    use uniray_core::config::build_with_nodes;
+    use uniray_core::model::RouteTargets;
+
+    let dir = std::env::temp_dir().join(format!("uniray-xray-validate-nodes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let all_links: Vec<Server> = links().iter().map(|link| parse_link(link).unwrap()).collect();
+    // reality, ws, grpc, xhttp and httpupgrade, chained one through the next,.
+    let mut servers = all_links[..5].to_vec();
+    for index in 1..servers.len() {
+        servers[index].detour = Some(servers[index - 1].id.clone());
+    }
+    let (first, last) = (servers[0].clone(), servers[servers.len() - 1].clone());
+    for tls_fragment in [false, true] {
+        let settings = Settings {
+            advanced_nodes: true,
+            tls_fragment,
+            routing_preset: RoutingPreset::Custom,
+            custom_routes: Routes { local: RouteAction::Direct, ru: RouteAction::Proxy, global: RouteAction::Proxy },
+            route_targets: RouteTargets { ru: Some(first.id.clone()), global: Some(last.id.clone()), ..Default::default() },
+            custom_rules: vec![
+                Rule { target: Some(servers[3].id.clone()), ..rule_of(RuleKind::Domain, "geosite:google") },
+                Rule { target: Some("removed".into()), ..rule_of(RuleKind::Domain, "x.example") },
+            ],
+            ..Default::default()
+        };
+        for runtime in &runtimes(&dir) {
+            for main in [&last, &servers[4], &first] {
+                let built = build_with_nodes(main, &servers, &settings, runtime).unwrap();
+                xray_accepts(&xray, &dir, &format!("chain to {} (fragment {tls_fragment})", main.name), &built.config);
+            }
+        }
+        let refs: Vec<&Server> = servers.iter().collect();
+        let ports: Vec<u16> = (0..servers.len() as u16).map(|index| 29000 + index).collect();
+        let probe = uniray_core::config::build_probe_in(&refs, &servers, &ports, &settings).unwrap();
+        xray_accepts(&xray, &dir, "probe of chained servers", &probe);
+    }
+}
+
+fn rule_of(kind: RuleKind, value: &str) -> Rule {
+    Rule { id: new_id(), kind, value: value.into(), action: RuleAction::Proxy, enabled: true, target: None }
 }
