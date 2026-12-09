@@ -351,14 +351,21 @@ fn from_outbound(outbound: &Value, settings: &Settings, runtime: &Runtime, engin
         rules.push(json!({ "network": "udp", "outboundTag": TAG_BLOCK }));
     }
 
-    let mut direct_domains = routing::direct_domains(settings);
+    let split = routing::dns_split(settings);
+    let mut direct_domains = split.direct;
     direct_domains.extend(server_domain.map(|domain| format!("full:{domain}")));
-    let mut dns_servers = vec![json!(remote_dns)];
-    if !direct_domains.is_empty() {
-        dns_servers.insert(
-            0,
-            json!({ "address": settings.direct_dns, "domains": direct_domains, "skipFallback": true }),
-        );
+    let mut dns_servers = Vec::new();
+    if split.direct_by_default {
+        // Direct is the rule: the remote DNS only serves what goes through the proxy.
+        if !split.proxy.is_empty() {
+            dns_servers.push(json!({ "address": remote_dns, "domains": split.proxy, "skipFallback": true }));
+        }
+        dns_servers.push(json!(settings.direct_dns));
+    } else {
+        if !direct_domains.is_empty() {
+            dns_servers.push(json!({ "address": settings.direct_dns, "domains": direct_domains, "skipFallback": true }));
+        }
+        dns_servers.push(json!(remote_dns));
     }
 
     let mut config = json!({

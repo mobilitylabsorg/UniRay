@@ -12,7 +12,7 @@ use base64::Engine;
 use serde_json::{json, Value};
 use uniray_core::config::{self, build, build_probe, Bypass, LogSink, Runtime, Tun};
 use uniray_core::links::parse_link;
-use uniray_core::model::{new_id, RoutingPreset, Rule, RuleAction, RuleKind, Server, Settings};
+use uniray_core::model::{new_id, RouteAction, RoutingPreset, Routes, Rule, RuleAction, RuleKind, Server, Settings};
 use uniray_core::subscription::parse_response;
 
 const UUID: &str = "5783a3e7-e373-51cd-8642-c83782b807c5";
@@ -117,6 +117,19 @@ fn settings_variants() -> Vec<Settings> {
                 rule(RuleKind::Ip, "10.10.0.0/16", RuleAction::Direct),
                 rule(RuleKind::Ip, "geoip:cn", RuleAction::Block),
             ],
+            ..Default::default()
+        },
+        // Global blocked, RU direct; and global direct with RU through the VPN.
+        Settings {
+            routing_preset: RoutingPreset::Custom,
+            custom_routes: Routes { local: RouteAction::Direct, ru: RouteAction::Direct, global: RouteAction::Block },
+            custom_rules: vec![rule(RuleKind::Domain, "x.example", RuleAction::Proxy)],
+            ..Default::default()
+        },
+        Settings {
+            routing_preset: RoutingPreset::Custom,
+            custom_routes: Routes { local: RouteAction::Block, ru: RouteAction::Proxy, global: RouteAction::Direct },
+            custom_rules: vec![rule(RuleKind::Domain, "x.example", RuleAction::Proxy)],
             ..Default::default()
         },
     ]
