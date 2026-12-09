@@ -98,6 +98,20 @@ pub(crate) fn free_port() -> CmdResult<u16> {
         .map_err(CmdError::io)
 }
 
+/// A free loopback port that is not in `taken`. A port is only free until
+/// something binds it, and the engines bind theirs a moment after all are
+/// chosen: two chosen in a row must not be one port.
+pub(crate) fn free_port_except(taken: &mut Vec<u16>) -> CmdResult<u16> {
+    for _ in 0..32 {
+        let port = free_port()?;
+        if !taken.contains(&port) {
+            taken.push(port);
+            return Ok(port);
+        }
+    }
+    Err(CmdError::core("no free port for the engine"))
+}
+
 /// `settings` with the network's own DNS server as the direct DNS, when the
 /// user asked for it ([`Settings::direct_dns_from_network`]) and the network
 /// names one; as they are otherwise.
@@ -193,7 +207,9 @@ pub(crate) async fn prepare_corps(app: &AppHandle, server: Option<&Server>, sett
             })
             .collect()
     };
-    let mut runs = Vec::new();
+    let mut runs: Vec<CorpRun> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    let mut taken = vec![settings.mixed_port];
     for (corp, front) in corps {
         let named = |message: String| CmdError::new("corpVia", format!("{}: {message}", corp.name));
         let Some(binary) = crate::corp::binary(app, corp.kind) else {
@@ -205,7 +221,7 @@ pub(crate) async fn prepare_corps(app: &AppHandle, server: Option<&Server>, sett
             (Via::Direct, _) => Way::Direct,
             // Without the VPN there is no main server to go through.
             (Via::Main, _) if server.is_none() => Way::Direct,
-            (_, None) => Way::Front { port: free_port()?, outbound: None },
+            (_, None) => Way::Front { port: free_port_except(&mut taken)?, outbound: None },
             (_, Some(None)) => {
                 return Err(named("the server in front of the corporate network is no longer in the list".into()));
             }
@@ -217,10 +233,10 @@ pub(crate) async fn prepare_corps(app: &AppHandle, server: Option<&Server>, sett
                     )));
                 }
                 let outbound = uniray_core::config::probe_outbound(&front, uniray_core::config::TAG_CORP_VIA, settings)?;
-                Way::Front { port: free_port()?, outbound: Some(outbound) }
+                Way::Front { port: free_port_except(&mut taken)?, outbound: Some(outbound) }
             }
         };
-        let (ipv6, port) = (settings.ipv6, free_port()?);
+        let (ipv6, port) = (settings.ipv6, free_port_except(&mut taken)?);
         let name = corp.name.clone();
         #[cfg(any(target_os = "macos", windows))]
         let cached_ip = if settings.kill_switch && kill_switch::armed() && matches!(way, Way::Direct) {
@@ -235,6 +251,14 @@ pub(crate) async fn prepare_corps(app: &AppHandle, server: Option<&Server>, sett
             .await
             .map_err(|err| CmdError::core(err.to_string()))?
             .map_err(|err| CmdError::new("corpVia", format!("{name}: {err}")))?;
+        // Two networks on the same addresses cannot both be right: say so,
+        // rather than leave "the second one does not work" to be guessed.
+        for (earlier, earlier_name) in runs.iter().zip(&names) {
+            for conflict in uniray_core::corp::conflicts(&earlier.runtime, &run.runtime) {
+                logs::push(app, &format!("[Warning] corp: {earlier_name} and {name}: {conflict} (the more specific goes to its own network, the same to {earlier_name})"));
+            }
+        }
+        names.push(name);
         runs.push(run);
     }
     Ok(runs)
@@ -329,12 +353,15 @@ async fn start(app: &AppHandle, with_server: bool, corps: Vec<String>) -> CmdRes
     // reconnect does not depend on what an earlier run happened to save.
     #[cfg(any(target_os = "macos", windows))]
     if settings.kill_switch && running.is_some() {
-        let enabled: Vec<_> = {
+        // The networks of this run (any number of them), not those set to
+        // come with the VPN: one switched on by its own button is as much a
+        // gateway the new policy has to let through.
+        let in_run: Vec<_> = {
             let store = state.store.lock().unwrap();
-            store.data.corps.iter().filter(|corp| corp.enabled).cloned().collect()
+            store.data.corps.iter().filter(|corp| corps.contains(&corp.id)).cloned().collect()
         };
         let server = if with_server { server.as_ref() } else { None };
-        let hosts = kill_switch::hosts_to_remember(server, &settings.direct_dns, &enabled);
+        let hosts = kill_switch::hosts_to_remember(server, &settings.direct_dns, &in_run);
         kill_switch::remember(&hosts, &state.paths.run_dir).await;
     }
 
@@ -493,5 +520,21 @@ mod probe_tests {
         assert_eq!(super::parse_probe("delay -1\n"), -1);
         assert_eq!(super::parse_probe(""), -1);
         assert_eq!(super::parse_probe("garbage\ndelay 7"), 7);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_ports_chosen_in_a_row_differ() {
+        let mut taken = Vec::new();
+        let ports: Vec<u16> = (0..8).map(|_| free_port_except(&mut taken).unwrap()).collect();
+        let mut sorted = ports.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), ports.len());
+        assert_eq!(taken, ports);
     }
 }

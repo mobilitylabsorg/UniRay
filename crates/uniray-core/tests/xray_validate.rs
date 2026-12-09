@@ -12,7 +12,7 @@ use base64::Engine;
 use serde_json::{json, Value};
 use uniray_core::config::{self, build, build_probe, Bypass, LogSink, Runtime, Tun};
 use uniray_core::links::parse_link;
-use uniray_core::model::{new_id, RoutingPreset, Rule, RuleAction, RuleKind, Server, Settings};
+use uniray_core::model::{new_id, RouteAction, RoutingPreset, Routes, Rule, RuleAction, RuleKind, Server, Settings};
 use uniray_core::subscription::parse_response;
 
 const UUID: &str = "5783a3e7-e373-51cd-8642-c83782b807c5";
@@ -117,6 +117,19 @@ fn settings_variants() -> Vec<Settings> {
                 rule(RuleKind::Ip, "10.10.0.0/16", RuleAction::Direct),
                 rule(RuleKind::Ip, "geoip:cn", RuleAction::Block),
             ],
+            ..Default::default()
+        },
+        // Global blocked, RU direct; and global direct with RU through the VPN.
+        Settings {
+            routing_preset: RoutingPreset::Custom,
+            custom_routes: Routes { local: RouteAction::Direct, ru: RouteAction::Direct, global: RouteAction::Block },
+            custom_rules: vec![rule(RuleKind::Domain, "x.example", RuleAction::Proxy)],
+            ..Default::default()
+        },
+        Settings {
+            routing_preset: RoutingPreset::Custom,
+            custom_routes: Routes { local: RouteAction::Block, ru: RouteAction::Proxy, global: RouteAction::Direct },
+            custom_rules: vec![rule(RuleKind::Domain, "x.example", RuleAction::Proxy)],
             ..Default::default()
         },
     ]
@@ -290,6 +303,27 @@ fn xray_accepts_generated_configs() {
         let alone = config::build_direct(&settings[1], &runtime);
         xray_accepts(&xray, &dir, &format!("corporate networks without the VPN (runtime #{runtime_index})"), &alone.config);
         checked += 2;
+    }
+
+    // Two networks that share address space and domains: their rules are
+    // ordered by specificity (one rule and one DNS server per route/domain).
+    let nested: Vec<config::Corp> = [("10.0.0.0/8", "domain:corp.test", "10.0.0.53"), ("10.5.0.0/16", "full:vpn.corp.test", "10.5.0.53")]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (route, domain, dns))| config::Corp {
+            engine: config::Engine { port: 28120 + index as u16, bypass: Vec::new(), ..corp_engine.clone() },
+            routes: vec![route.into()],
+            domains: vec![domain.into()],
+            dns: vec![dns.parse().unwrap()],
+            front: None,
+            host: None,
+        })
+        .collect();
+    for (runtime_index, runtime) in runtimes.iter().enumerate() {
+        let runtime = Runtime { corps: nested.clone(), ..runtime.clone() };
+        let built = build(&servers[0], &settings[1], &runtime).unwrap();
+        xray_accepts(&xray, &dir, &format!("nested corporate networks (runtime #{runtime_index})"), &built.config);
+        checked += 1;
     }
 
     let refs: Vec<&Server> = servers.iter().collect();

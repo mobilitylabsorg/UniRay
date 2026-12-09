@@ -4,15 +4,31 @@ import { useI18n } from "vue-i18n";
 
 import AppIcon from "../components/AppIcon.vue";
 import CorpNetworks from "../components/CorpNetworks.vue";
+import SegmentedControl from "../components/SegmentedControl.vue";
 import ToggleSwitch from "../components/ToggleSwitch.vue";
-import type { Rule, RuleAction, RuleKind, RoutingPreset } from "../lib/api";
+import type { RouteAction, Routes, Rule, RuleAction, RuleKind, RoutingPreset } from "../lib/api";
+import { effectiveRoutes, presetOf, ROUTE_ACTIONS, TEMPLATES } from "../lib/routes";
 import { useAppStore } from "../stores/app";
 
 const store = useAppStore();
 const { t } = useI18n();
 
-const PRESETS: RoutingPreset[] = ["global", "bypassLan", "bypassRu"];
+const PRESETS: RoutingPreset[] = [...TEMPLATES, "custom"];
+const CATEGORIES: (keyof Routes)[] = ["local", "ru", "global"];
 const ACTIONS: RuleAction[] = ["proxy", "direct", "block"];
+
+const DEFAULT_ROUTES: Routes = { local: "direct", ru: "proxy", global: "proxy" };
+const routes = computed(() =>
+  effectiveRoutes(store.settings?.routingPreset ?? "bypassLan", store.settings?.customRoutes ?? DEFAULT_ROUTES),
+);
+const actionOptions = computed(() => ROUTE_ACTIONS.map((value) => ({ value, label: t(`routing.short.${value}`) })));
+
+// A choice made by hand: if the three choices make up one of the templates,
+// that is the profile again, otherwise it is "custom".
+function choose(category: keyof Routes, action: RouteAction) {
+  const next: Routes = { ...routes.value, [category]: action };
+  return store.saveSettings({ routingPreset: presetOf(next), customRoutes: next });
+}
 
 const rules = computed(() => store.settings?.customRules ?? []);
 
@@ -87,6 +103,25 @@ function move(index: number, by: number) {
             </span>
           </button>
         </div>
+
+        <div class="section-title">{{ t("routing.categories") }}</div>
+        <div class="card group-card mb-2 divide-y divide-line overflow-hidden">
+          <div v-for="category in CATEGORIES" :key="category" class="row flex-wrap">
+            <span class="min-w-0 flex-1 basis-40">
+              <span class="row-label">{{ t(`routing.category.${category}`) }}</span>
+              <span class="row-hint">{{ t(`routing.category.${category}Hint`) }}</span>
+            </span>
+            <SegmentedControl
+              :model-value="routes[category]"
+              :options="actionOptions"
+              :label="t(`routing.category.${category}`)"
+              @update:model-value="(action: RouteAction) => choose(category, action)"
+            />
+          </div>
+        </div>
+        <p v-if="routes.global === 'block'" class="mb-7 px-1 text-xs text-muted">{{ t("routing.blockAllHint") }}</p>
+        <p v-else-if="routes.global === 'direct'" class="mb-7 px-1 text-xs text-muted">{{ t("routing.directAllHint") }}</p>
+        <div v-else class="mb-7" />
       </section>
 
       <section v-if="store.snapshot?.corpAvailable" class="xl:col-start-2 xl:row-span-2 xl:row-start-1">

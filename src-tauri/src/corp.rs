@@ -403,7 +403,14 @@ pub async fn corp_switch(app: AppHandle, id: String, on: bool) -> CmdResult<()> 
     switch(&app, &id, on).await
 }
 
+/// One switch at a time. Each reads which networks are live and starts the
+/// connection with the change; two at once (two calls of an MCP client, two
+/// buttons) would both read the old set, and the later start would drop the
+/// network the earlier one brought up.
+static SWITCHING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub async fn switch(app: &AppHandle, id: &str, on: bool) -> CmdResult<()> {
+    let _turn = SWITCHING.lock().await;
     let known = app.state::<App>().store.lock().unwrap().data.corps.iter().any(|corp| corp.id == id);
     if !known {
         return Err(CmdError::new("notFound", "no such corporate network"));
@@ -461,6 +468,11 @@ pub async fn corp_delete(app: AppHandle, id: String) -> CmdResult<()> {
     Ok(())
 }
 
+/// A reconnect for what the servers pushed is waiting (see `on_log`).
+static RELEARNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How long it waits for the other tunnels' reports.
+const RELEARN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Follows the engines' reports on the tunnels (engine/ovpn.go):
 /// `corp[<id>]: up {settings}`, `corp[<id>]: down <reason>`,
 /// `corp[<id>]: reconnecting`. When a server pushed other networks than the
@@ -502,9 +514,19 @@ pub fn on_log(app: &AppHandle, text: &str) {
         _ => false,
     });
     if let Ok(true) = relearned {
+        // Networks that come up together report together: one reconnect for
+        // all of them, which reads what each has learned by then, not one
+        // (and one more of each tunnel) per report.
+        if RELEARNING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         logs::push(app, "[Info] corp: the server pushed other networks; connecting again with them");
         let generation = state.generation.load(std::sync::atomic::Ordering::SeqCst);
         let app = app.clone();
-        tauri::async_runtime::spawn(async move { core::reconnect_run(&app, generation).await });
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(RELEARN_WAIT).await;
+            RELEARNING.store(false, std::sync::atomic::Ordering::SeqCst);
+            core::reconnect_run(&app, generation).await
+        });
     }
 }

@@ -43,7 +43,14 @@ export interface Subscription {
 }
 
 export type Mode = "proxy" | "tun";
-export type RoutingPreset = "global" | "bypassLan" | "bypassRu";
+export type RoutingPreset = "global" | "bypassLan" | "bypassRu" | "custom";
+export type RouteAction = "direct" | "proxy" | "block";
+/** What happens to each category of traffic. */
+export interface Routes {
+  local: RouteAction;
+  ru: RouteAction;
+  global: RouteAction;
+}
 export type RuleKind = "domain" | "ip";
 export type RuleAction = "proxy" | "direct" | "block";
 export type PerAppMode = "off" | "allow" | "disallow";
@@ -65,6 +72,8 @@ export interface Settings {
   proxyUser: string;
   proxyPassword: string;
   routingPreset: RoutingPreset;
+  /** The choices of the "custom" profile. */
+  customRoutes: Routes;
   customRules: Rule[];
   remoteDns: string;
   directDns: string;
