@@ -261,23 +261,21 @@ fn install(policy: &str, state: &Path, pf: &Pf<'_>) -> io::Result<()> {
 
 fn release_locked(state: &Path, pf: &Pf<'_>) -> io::Result<()> {
     let enabled = match std::fs::read_to_string(state) {
-        Ok(text) => match text.trim().parse::<u64>() {
-            Ok(value) => value.to_string(),
-            Err(error) => {
-                // A truncated or edited token cannot be released, but keeping
-                // it would refuse every later connect just the same.
-                let _ = std::fs::remove_file(state);
-                return Err(io::Error::other(format!("invalid Kill Switch token: {error}")));
-            }
-        },
+        Ok(text) => text.trim().parse::<u64>().map(|value| value.to_string()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
     // Every step runs even if an earlier one fails: a token left on disk
     // after the switch reads as off refuses every later connect with
-    // "Disable the active Kill Switch in Settings first".
+    // "Disable the active Kill Switch in Settings first", and rules left in
+    // the anchor keep blocking with nothing left to release them.
     let rules = pf(&["-a", ANCHOR, "-F", "rules"], None);
-    let disable = pf(&["-X", &enabled], None);
+    // A truncated or edited token cannot be handed back to PF; PF then
+    // stays enabled for it, harmlessly, with our anchor empty.
+    let disable = match &enabled {
+        Ok(token) => pf(&["-X", token], None).map(drop),
+        Err(error) => Err(io::Error::other(format!("invalid Kill Switch token: {error}"))),
+    };
     match std::fs::remove_file(state) {
         Ok(()) => (),
         Err(error) if error.kind() == io::ErrorKind::NotFound => (),
@@ -400,11 +398,22 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let state = dir.join("pf-token");
         std::fs::write(&state, "not-a-token").unwrap();
+        let flushed = std::cell::Cell::new(false);
         let pf = |args: &[&str], _: Option<&str>| -> io::Result<String> {
-            panic!("unexpected PF command {args:?}")
+            match args {
+                // The anchor's block rules go even without a usable token:
+                // otherwise they would cut the network with nothing left
+                // to release them.
+                ["-a", ANCHOR, "-F", "rules"] => {
+                    flushed.set(true);
+                    Ok(String::new())
+                }
+                _ => panic!("unexpected PF command {args:?}"),
+            }
         };
         let err = release_locked(&state, &pf).unwrap_err().to_string();
         assert!(err.contains("invalid Kill Switch token"), "{err}");
+        assert!(flushed.get());
         assert!(!state.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
