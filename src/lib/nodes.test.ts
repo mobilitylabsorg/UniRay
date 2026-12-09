@@ -1,6 +1,5 @@
-// Run with `pnpm test:unit` (node's own test runner, no extra dependencies).
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vitest";
 
 import type { Server } from "./api.ts";
 import { canChain, chainCandidates, chainOf, MAX_HOPS, targetCandidates } from "./nodes.ts";
