@@ -74,8 +74,6 @@ pub async fn update_check(app: AppHandle) -> CmdResult<Option<UpdateInfo>> {
 }
 
 async fn check(app: &AppHandle) -> CmdResult<Option<UpdateInfo>> {
-    // This standalone alpha has no update feed of its own.
-    if app.package_info().version.pre.as_str().starts_with("alpha") { return Ok(None); }
     let found = find(app).await?;
     *app.state::<Updates>().found.lock().unwrap() = found.clone();
     Ok(found)

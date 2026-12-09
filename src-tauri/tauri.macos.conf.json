@@ -1,7 +1,4 @@
 {
-  "productName": "UniRay Alpha",
-  "version": "0.4.4-alpha.3",
-  "identifier": "dev.uniray.fork",
   "bundle": {
     "externalBin": ["binaries/uniray-xray", "binaries/uniray-helper", "binaries/uniray-engine", "binaries/uniray-naive", "binaries/uniray-ovpn", "binaries/uniray-cp"],
     "macOS": {

@@ -1,4 +1,4 @@
-//! The alpha's own PF anchor. It stays installed if the core, helper or GUI
+//! UniRay's own PF anchor. It stays installed if the core, helper or GUI
 //! exits. Only the explicit release action removes it. PF enable references
 //! and states are kernel-wide, so acquire one reference and release only ours.
 
@@ -11,9 +11,9 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-const ANCHOR: &str = "com.apple/000.UniRayAlpha";
-const STATE: &str = "/var/run/dev.uniray.fork.pf-token";
-const LOCK: &str = "/var/run/dev.uniray.fork.pf-lock";
+const ANCHOR: &str = "com.apple/000.UniRay";
+const STATE: &str = "/var/run/dev.uniray.app.pf-token";
+const LOCK: &str = "/var/run/dev.uniray.app.pf-lock";
 
 fn pf(args: &[&str], rules: Option<&str>) -> io::Result<String> {
     let mut child = Command::new("/sbin/pfctl")
