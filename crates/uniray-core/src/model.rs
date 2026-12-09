@@ -23,6 +23,12 @@ impl ServerSource {
     pub fn is_xray(&self) -> bool {
         matches!(self, ServerSource::Outbound(_) | ServerSource::Config(_))
     }
+
+    /// Whether this is a single Xray outbound: the only kind that can be a
+    /// hop of a proxy chain or a rule's target server.
+    pub fn is_outbound(&self) -> bool {
+        matches!(self, ServerSource::Outbound(_))
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -48,6 +54,12 @@ pub struct Server {
     /// Last measured delay in milliseconds, `-1` when the test failed.
     #[serde(default)]
     pub delay_ms: Option<i64>,
+    /// "Advanced node settings": the id of the server this one is reached
+    /// through (a proxy chain, `me -> detour -> this`). Only Xray outbound
+    /// servers can be chained, see [`crate::nodes`]. Ignored while
+    /// `Settings::advanced_nodes` is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detour: Option<String>,
     /// Problems found while importing that do not prevent using the server.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -196,6 +208,16 @@ impl<'de> Deserialize<'de> for RoutingPreset {
     }
 }
 
+/// "Advanced node settings": the server each category of the routes goes
+/// through when its action is `Proxy`; `None` is the main server.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RouteTargets {
+    pub local: Option<String>,
+    pub ru: Option<String>,
+    pub global: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum DelayTestMode {
@@ -230,6 +252,12 @@ pub struct Rule {
     pub action: RuleAction,
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// "Advanced node settings": for a `Proxy` rule, the server the traffic
+    /// goes through instead of the main one. A server that is gone or cannot
+    /// be used falls back to the main one. Ignored while
+    /// `Settings::advanced_nodes` is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -270,6 +298,12 @@ pub struct Settings {
     pub routing_preset: RoutingPreset,
     /// The choices of the `Custom` profile (kept while a template is picked).
     pub custom_routes: Routes,
+    /// "Advanced node settings", the one switch for proxy chains, per-rule and
+    /// per-category target servers and node editing. Off: the servers' `detour`
+    /// and the `target`s are ignored and the config is what it always was.
+    pub advanced_nodes: bool,
+    /// The servers the `Proxy` categories go through, see [`RouteTargets`].
+    pub route_targets: RouteTargets,
     pub custom_rules: Vec<Rule>,
     /// DNS server reached through the proxy.
     pub remote_dns: String,
@@ -418,6 +452,8 @@ impl Default for Settings {
             proxy_password: new_id().replace('-', "")[..16].to_owned(),
             routing_preset: RoutingPreset::default(),
             custom_routes: Routes::default(),
+            advanced_nodes: false,
+            route_targets: RouteTargets::default(),
             custom_rules: Vec::new(),
             remote_dns: "https://1.1.1.1/dns-query".into(),
             // A different host than remote_dns, so one routing rule can send

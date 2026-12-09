@@ -148,6 +148,8 @@ pub fn reconcile(old: &[Server], mut new: Vec<Server>, subscription_id: &str) ->
             claimed.insert(previous.id.as_str());
             server.id = previous.id.clone();
             server.delay_ms = previous.delay_ms;
+            // A chain is the user's wiring, not the provider's: it survives an update.
+            server.detour = previous.detour.clone();
         }
     }
     new
@@ -257,6 +259,7 @@ fn config_server(mut config: Value) -> Result<Server> {
         link: None,
         subscription_id: None,
         delay_ms: None,
+        detour: None,
         warnings,
     })
 }
