@@ -776,6 +776,46 @@ fn two_corp_networks_at_once() {
 }
 
 #[test]
+fn nested_corp_networks_go_to_the_more_specific_one() {
+    let server = parse_link(VLESS_IP).unwrap();
+    let engine = |port| Engine { port, user: "c".into(), pass: "cp".into(), bypass: Vec::new(), block_udp: false, sniff_excluded: Vec::new() };
+    // The first network is the wide one, the second sits inside it.
+    let wide = Corp {
+        engine: engine(40200),
+        routes: vec!["10.0.0.0/8".into()],
+        domains: vec!["domain:corp.test".into()],
+        dns: vec!["10.0.0.53".parse().unwrap()],
+        front: None,
+        host: None,
+    };
+    let inner = Corp {
+        engine: engine(40210),
+        routes: vec!["10.5.0.0/16".into()],
+        domains: vec!["domain:vpn.corp.test".into()],
+        dns: vec!["10.5.0.53".parse().unwrap()],
+        front: None,
+        host: None,
+    };
+    let runtime = Runtime { corps: vec![wide, inner], ..proxy_runtime() };
+    let config = build(&server, &Settings::default(), &runtime).unwrap().config;
+    let rules = config["routing"]["rules"].as_array().unwrap();
+    let at = |rule: Value| rules.iter().position(|known| *known == rule).unwrap_or_else(|| panic!("no rule {rule}"));
+    let inner_net = at(json!({ "ip": ["10.5.0.0/16"], "outboundTag": "corp-2" }));
+    let wide_net = at(json!({ "ip": ["10.0.0.0/8"], "outboundTag": "corp" }));
+    assert!(inner_net < wide_net, "the /16 must be asked before the /8");
+    let inner_domain = at(json!({ "domain": ["domain:vpn.corp.test"], "outboundTag": "corp-2" }));
+    let wide_domain = at(json!({ "domain": ["domain:corp.test"], "outboundTag": "corp" }));
+    assert!(inner_domain < wide_domain);
+    // Each network's DNS stays with its own domains, the specific one first.
+    let servers = config["dns"]["servers"].as_array().unwrap();
+    assert_eq!(servers[0], json!({ "address": "10.5.0.53", "domains": ["domain:vpn.corp.test"], "skipFallback": true }));
+    assert_eq!(servers[1], json!({ "address": "10.0.0.53", "domains": ["domain:corp.test"], "skipFallback": true }));
+    // Both still reach their own DNS servers through their own tunnels.
+    at(json!({ "inboundTag": ["dns"], "ip": ["10.5.0.53/32"], "outboundTag": "corp-2" }));
+    at(json!({ "inboundTag": ["dns"], "ip": ["10.0.0.53/32"], "outboundTag": "corp" }));
+}
+
+#[test]
 fn corp_front_forwards_through_a_server() {
     let server = parse_link(VLESS_IP).unwrap();
     let front = |outbound| CorpFront { port: 40300, host: "vpn.corp.example".into(), remote_port: 1195, network: "udp", outbound };
