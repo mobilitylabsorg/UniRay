@@ -31,7 +31,6 @@ use tauri::RunEvent;
 use crate::app::{App, Paths};
 use crate::state::Store;
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
 /// A window restored larger than the screen's usable area (a maximized one,
 /// a screen that got smaller) would have its bottom under the Dock or the
 /// taskbar: it is shrunk and moved to fit inside it.
@@ -53,6 +52,7 @@ fn fit_to_screen(window: &tauri::WebviewWindow) {
     }
 }
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let mut builder = tauri::Builder::default();
     #[cfg(desktop)]
