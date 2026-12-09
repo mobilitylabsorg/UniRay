@@ -15,8 +15,9 @@ import ToggleSwitch from "../components/ToggleSwitch.vue";
 import UpdateCard from "../components/UpdateCard.vue";
 import { LOCALES } from "../i18n";
 import { api, type ColorMode, type DelayTestMode, type Mode, type PerAppMode, type PrivilegeState, type Settings } from "../lib/api";
+import { MASCOT_CHOICES, resolveMascot } from "../lib/mascot";
 import { COLOR_MODES, isDark, THEMES } from "../lib/theme";
-import type { Theme } from "../lib/api";
+import type { Mascot, Theme } from "../lib/api";
 import { useAppStore } from "../stores/app";
 
 const store = useAppStore();
@@ -304,6 +305,8 @@ onBeforeUnmount(() => observer?.disconnect());
 // The look: a theme and day, night or the system's.
 const THEME_OPTIONS: Theme[] = THEMES;
 const modeOptions = computed(() => COLOR_MODES.map((value) => ({ value, label: t(`settings.colorMode${value[0].toUpperCase()}${value.slice(1)}`) })));
+const mascotOptions = computed(() => MASCOT_CHOICES.map((value) => ({ value, label: t(`settings.mascot${value[0].toUpperCase()}${value.slice(1)}`) })));
+const mascotNow = computed(() => resolveMascot(store.settings?.mascot, store.settings?.theme));
 /** The swatches show each theme in the day or night in use now. */
 const swatchMode = computed(() => (isDark(store.settings?.colorMode) ? "dark" : "light"));
 
@@ -409,6 +412,17 @@ const proxyAddress = computed(() => `socks5://127.0.0.1:${store.settings?.mixedP
                 :label="t('settings.colorMode')"
                 block
                 @update:model-value="(colorMode: ColorMode) => save({ colorMode })"
+              />
+            </div>
+            <div class="px-4 py-3">
+              <div class="row-label">{{ t("settings.mascot") }}</div>
+              <span class="row-hint mb-2">{{ t("settings.mascotHint") }}</span>
+              <SegmentedControl
+                :model-value="mascotNow"
+                :options="mascotOptions"
+                :label="t('settings.mascot')"
+                block
+                @update:model-value="(mascot: Exclude<Mascot, 'auto'>) => save({ mascot })"
               />
             </div>
           </div>

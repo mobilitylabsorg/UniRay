@@ -3,10 +3,12 @@ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 
 import { formatDuration, formatSpeed } from "../lib/format";
-import { MASCOTS } from "../lib/mascot";
+import { mascotState, resolveMascot } from "../lib/mascot";
+import { dark } from "../lib/theme";
 import { dedupeParts, nameLine, parseServerName, protocolName } from "../lib/serverName";
 import { useAppStore } from "../stores/app";
 import AppIcon from "./AppIcon.vue";
+import MascotImage from "./MascotImage.vue";
 
 /**
  * The power button with the state under it: what it says, which server,
@@ -41,7 +43,8 @@ const subtitle = computed(() => {
   return dedupeParts([nameLine(name), kind, uptime.value]).join(" · ");
 });
 const error = computed(() => (store.connection?.error ? store.describe(store.connection.error) : null));
-const mascot = computed(() => MASCOTS[store.settings?.theme ?? "classic"] ?? null);
+const mascot = computed(() => resolveMascot(store.settings?.mascot, store.settings?.theme));
+const mascotLook = computed(() => mascotState(store.status, error.value !== null));
 </script>
 
 <template>
@@ -57,13 +60,16 @@ const mascot = computed(() => MASCOTS[store.settings?.theme ?? "classic"] ?? nul
       <AppIcon name="power" :size="48" />
     </button>
 
-    <div class="state">
-      <div class="status" aria-live="polite">{{ corpOnly ? t("home.corpOnly") : t(`status.${store.status}`) }}</div>
-      <div v-if="server" class="sub">{{ subtitle }}</div>
-      <div v-else class="sub">{{ t("home.chooseServer") }}</div>
+    <!-- The status, with the mascot beside it when one is chosen: the slot
+         exists only then, so nothing moves when it is off. -->
+    <div class="status-row" :class="{ 'with-mascot': mascot !== 'none' }">
+      <div class="state">
+        <div class="status" aria-live="polite">{{ corpOnly ? t("home.corpOnly") : t(`status.${store.status}`) }}</div>
+        <div v-if="server" class="sub">{{ subtitle }}</div>
+        <div v-else class="sub">{{ t("home.chooseServer") }}</div>
+      </div>
+      <MascotImage v-if="mascot !== 'none'" :kind="mascot" :state="mascotLook" :dark="dark" />
     </div>
-    <!-- A theme's own illustration, if it has one. -->
-    <component :is="mascot" v-if="mascot" class="mascot" />
 
     <Transition name="pop">
       <p v-if="error" class="selectable error" role="alert">
@@ -147,8 +153,23 @@ const mascot = computed(() => MASCOTS[store.settings?.theme ?? "classic"] ?? nul
   stroke-width: 2;
 }
 
+.status-row {
+  --mascot: 8.75rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  align-self: stretch;
+  gap: 0.5rem;
+}
+.compact .status-row {
+  --mascot: 6.5rem;
+}
 .state {
   text-align: center;
+}
+.with-mascot .state {
+  flex: 1;
+  min-width: 0;
 }
 .status {
   font-size: 1.125rem;
@@ -161,9 +182,6 @@ const mascot = computed(() => MASCOTS[store.settings?.theme ?? "classic"] ?? nul
   margin-top: 0.1875rem;
   color: var(--color-muted);
   font-size: 0.8125rem;
-}
-.mascot {
-  flex: none;
 }
 .error {
   display: flex;
@@ -223,6 +241,9 @@ const mascot = computed(() => MASCOTS[store.settings?.theme ?? "classic"] ?? nul
   font-size: 0.8125rem;
 }
 
+.tv .status-row {
+  --mascot: 11.25rem;
+}
 .tv .power-card {
   --pw: 7.4rem;
   gap: 0.8rem;

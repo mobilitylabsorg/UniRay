@@ -9,6 +9,7 @@ import PresetCards from "../components/PresetCards.vue";
 import RouteSummary from "../components/RouteSummary.vue";
 import ServerList from "../components/ServerList.vue";
 import ServerPreview from "../components/ServerPreview.vue";
+import { resolveMascot } from "../lib/mascot";
 import { useAppStore } from "../stores/app";
 
 /**
@@ -20,6 +21,7 @@ import { useAppStore } from "../stores/app";
 const store = useAppStore();
 const { t } = useI18n();
 
+const hasMascot = computed(() => resolveMascot(store.settings?.mascot, store.settings?.theme) !== "none");
 const phone = computed(() => !store.wide && !store.isTv);
 const killSwitch = computed(() => (store.tunSupported && store.settings ? store.settings.killSwitch : null));
 </script>
@@ -52,7 +54,7 @@ const killSwitch = computed(() => (store.tunSupported && store.settings ? store.
     </div>
 
     <!-- A TV. -->
-    <div v-else-if="store.isTv" class="tv-grid">
+    <div v-else-if="store.isTv" class="tv-grid" :class="{ roomy: hasMascot }">
       <PowerCard compact />
       <ServerPreview :limit="3" />
       <div class="presets">
@@ -127,6 +129,9 @@ const killSwitch = computed(() => (store.tunSupported && store.settings ? store.
   grid-template-columns: 18rem minmax(0, 1fr);
   gap: 1.1rem;
   align-items: start;
+}
+.tv-grid.roomy {
+  grid-template-columns: 23rem minmax(0, 1fr);
 }
 .tv-grid .presets,
 .tv-grid .span {

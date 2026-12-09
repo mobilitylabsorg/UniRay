@@ -423,6 +423,11 @@ const en: typeof ru = {
     colorModeSystem: "Same as the system",
     colorModeLight: "Day",
     colorModeDark: "Night",
+    mascot: "Mascot",
+    mascotHint: "A picture beside the connection status. The anime theme has the Cyber girl by default, the others none",
+    mascotNone: "None",
+    mascotCyber: "Cyber girl",
+    mascotChibi: "Chibi",
   },
   tools: {
     title: "Tools & Diagnostics",

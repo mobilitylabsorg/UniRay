@@ -1,12 +1,21 @@
-import type { Component } from "vue";
+import type { Mascot, Status, Theme } from "./api";
 
-import type { Theme } from "./api";
+/** What a mascot can be drawn as. */
+export type MascotKind = Exclude<Mascot, "auto">;
+export type MascotState = "offline" | "connecting" | "connected";
 
-/**
- * A small illustration a theme may have next to the connection's status text
- * (the power card). A theme without an entry shows nothing and takes no
- * space. Register a component here to give a theme one, e.g.
- * `anime: defineAsyncComponent(() => import("../components/mascots/Anime.vue"))`.
- * None is shipped yet.
- */
-export const MASCOTS: Partial<Record<Theme, Component>> = {};
+export const MASCOT_CHOICES: MascotKind[] = ["none", "cyber", "chibi"];
+
+/** The choice as the screen shows it: "auto" is the cyber girl in the anime
+ * theme and none in the others; anything else is the user's choice. */
+export function resolveMascot(setting: Mascot | undefined, theme: Theme | undefined): MascotKind {
+  if (setting === "none" || setting === "cyber" || setting === "chibi") return setting;
+  return theme === "anime" ? "cyber" : "none";
+}
+
+/** Connecting, reconnecting and switching are one look; an error is the offline one. */
+export function mascotState(status: Status, hasError: boolean): MascotState {
+  if (hasError) return "offline";
+  if (status === "connected") return "connected";
+  return status === "connecting" || status === "disconnecting" ? "connecting" : "offline";
+}
