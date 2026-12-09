@@ -3,25 +3,35 @@ import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
 
 import AppIcon from "../components/AppIcon.vue";
+import PresetCards from "../components/PresetCards.vue";
 import CorpNetworks from "../components/CorpNetworks.vue";
 import SegmentedControl from "../components/SegmentedControl.vue";
 import ToggleSwitch from "../components/ToggleSwitch.vue";
-import type { RouteAction, Routes, Rule, RuleAction, RuleKind, RoutingPreset } from "../lib/api";
-import { effectiveRoutes, presetOf, ROUTE_ACTIONS, TEMPLATES } from "../lib/routes";
+import type { RouteAction, Routes, Rule, RuleAction, RuleKind } from "../lib/api";
+import { DEFAULT_ROUTES, effectiveRoutes, presetOf, ROUTE_ACTIONS } from "../lib/routes";
 import { useAppStore } from "../stores/app";
 
 const store = useAppStore();
 const { t } = useI18n();
 
-const PRESETS: RoutingPreset[] = [...TEMPLATES, "custom"];
 const CATEGORIES: (keyof Routes)[] = ["local", "ru", "global"];
 const ACTIONS: RuleAction[] = ["proxy", "direct", "block"];
 
-const DEFAULT_ROUTES: Routes = { local: "direct", ru: "proxy", global: "proxy" };
 const routes = computed(() =>
   effectiveRoutes(store.settings?.routingPreset ?? "bypassLan", store.settings?.customRoutes ?? DEFAULT_ROUTES),
 );
-const actionOptions = computed(() => ROUTE_ACTIONS.map((value) => ({ value, label: t(`routing.short.${value}`) })));
+const TONES = { direct: "ink", proxy: "accent", block: "danger" } as const;
+const actionOptions = computed(() => ROUTE_ACTIONS.map((value) => ({ value, label: t(`routing.short.${value}`), tone: TONES[value] })));
+/** A phone: the choices take the whole width under the row's title. */
+const block = computed(() => !store.wide && !store.isTv);
+const WORDS = { direct: "Direct", proxy: "Proxy", block: "Block" } as const;
+const summary = computed(() =>
+  t("routing.summary", {
+    local: t(`routing.word${WORDS[routes.value.local]}`),
+    ru: t(`routing.word${WORDS[routes.value.ru]}`),
+    global: t(`routing.rest${WORDS[routes.value.global]}`),
+  }),
+);
 
 // A choice made by hand: if the three choices make up one of the templates,
 // that is the profile again, otherwise it is "custom".
@@ -71,60 +81,40 @@ function move(index: number, by: number) {
 </script>
 
 <template>
-  <div v-if="store.settings" class="page" :class="{ 'xl:max-w-[90rem]': store.snapshot?.corpAvailable }">
-    <header class="page-header">
+  <div v-if="store.settings" class="page routing">
+    <header class="mb-4">
       <h1 class="page-title">{{ t("routing.title") }}</h1>
+      <p class="page-sub">{{ t("routing.subtitle") }}</p>
     </header>
 
-    <!-- A wide window: the mode and the rules on the left, the corporate
-         network beside them. -->
-    <div
-      :class="store.snapshot?.corpAvailable ? 'xl:grid xl:grid-cols-2 xl:grid-rows-[auto_1fr] xl:items-start xl:gap-x-8' : ''"
-    >
-      <section class="xl:col-start-1">
-        <div class="section-title">{{ t("routing.preset") }}</div>
-        <div class="card group-card overflow-hidden" role="radiogroup" :aria-label="t('routing.preset')">
-          <button
-            v-for="preset in PRESETS"
-            :key="preset"
-            role="radio"
-            :aria-checked="store.settings.routingPreset === preset"
-            class="row-button"
-            @click="store.saveSettings({ routingPreset: preset })"
-          >
-            <span class="radio-mark" :class="{ 'is-on': store.settings.routingPreset === preset }">
-              <Transition name="pop">
-                <AppIcon v-if="store.settings.routingPreset === preset" name="check" :size="12" />
-              </Transition>
-            </span>
-            <span class="min-w-0">
-              <span class="row-label">{{ t(`routing.${preset}`) }}</span>
-              <span class="row-hint">{{ t(`routing.${preset}Hint`) }}</span>
-            </span>
-          </button>
-        </div>
+    <PresetCards class="mb-3" />
 
-        <div class="section-title">{{ t("routing.categories") }}</div>
-        <div class="card group-card mb-2 divide-y divide-line overflow-hidden">
-          <div v-for="category in CATEGORIES" :key="category" class="row flex-wrap">
-            <span class="min-w-0 flex-1 basis-40">
-              <span class="row-label">{{ t(`routing.category.${category}`) }}</span>
-              <span class="row-hint">{{ t(`routing.category.${category}Hint`) }}</span>
-            </span>
-            <SegmentedControl
-              :model-value="routes[category]"
-              :options="actionOptions"
-              :label="t(`routing.category.${category}`)"
-              @update:model-value="(action: RouteAction) => choose(category, action)"
-            />
-          </div>
+    <section class="card cats" :aria-label="t('routing.categories')">
+      <div v-for="category in CATEGORIES" :key="category" class="cat">
+        <div class="min-w-0 flex-1">
+          <div class="cat-title">{{ t(`routing.category.${category}`) }}</div>
+          <div class="cat-note">{{ t(`routing.category.${category}Hint`) }}</div>
         </div>
-        <p v-if="routes.global === 'block'" class="mb-7 px-1 text-xs text-muted">{{ t("routing.blockAllHint") }}</p>
-        <p v-else-if="routes.global === 'direct'" class="mb-7 px-1 text-xs text-muted">{{ t("routing.directAllHint") }}</p>
-        <div v-else class="mb-7" />
-      </section>
+        <SegmentedControl
+          :model-value="routes[category]"
+          :options="actionOptions"
+          :label="t(`routing.category.${category}`)"
+          :block="block"
+          @update:model-value="(action: RouteAction) => choose(category, action)"
+        />
+      </div>
+    </section>
 
-      <section v-if="store.snapshot?.corpAvailable" class="xl:col-start-2 xl:row-span-2 xl:row-start-1">
+    <section class="result" aria-live="polite">
+      <h2>{{ t("routing.summaryTitle") }}</h2>
+      <p>{{ summary }}</p>
+      <p v-if="routes.global === 'block'" class="extra">{{ t("routing.blockAllHint") }}</p>
+      <p v-else-if="routes.global === 'direct'" class="extra">{{ t("routing.directAllHint") }}</p>
+    </section>
+    <p class="note">{{ t("routing.corpNote") }}</p>
+
+    <div class="below" :class="store.snapshot?.corpAvailable ? 'xl:grid xl:grid-cols-2 xl:items-start xl:gap-x-8' : ''">
+      <section v-if="store.snapshot?.corpAvailable" id="corp" class="xl:col-start-2 xl:row-span-2 xl:row-start-1">
         <CorpNetworks />
       </section>
 
@@ -193,3 +183,73 @@ function move(index: number, by: number) {
     </div>
   </div>
 </template>
+
+<style scoped>
+.cats {
+  padding: 0.375rem 1.125rem;
+}
+.cat {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  min-height: 4.75rem;
+}
+.cat + .cat {
+  border-top: 1px solid var(--color-raised);
+}
+.cat-title {
+  font-size: 0.9375rem;
+  font-weight: 600;
+}
+.cat-note {
+  margin-top: 0.125rem;
+  color: var(--color-muted);
+  font-size: 0.75rem;
+}
+@container (max-width: 40rem) {
+  .cat {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.625rem;
+    padding: 0.75rem 0;
+  }
+}
+.result {
+  margin-top: 0.75rem;
+  padding: 0.875rem 1.125rem;
+  border-radius: var(--radius-2xl);
+  background: var(--color-accent-soft);
+  color: var(--color-ink);
+}
+.result h2 {
+  margin: 0 0 0.25rem;
+  color: var(--color-accent);
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.result p {
+  margin: 0;
+  font-size: 0.875rem;
+  line-height: 1.45;
+}
+.result .extra {
+  margin-top: 0.375rem;
+  font-size: 0.8125rem;
+}
+.note {
+  margin: 0.75rem 0.25rem 1.75rem;
+  color: var(--color-muted);
+  font-size: 0.75rem;
+  line-height: 1.45;
+}
+.tv .cat-note,
+.tv .note,
+.tv .result h2 {
+  font-size: 0.8rem;
+}
+.tv .result p {
+  font-size: 0.95rem;
+}
+</style>

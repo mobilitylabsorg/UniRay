@@ -3,8 +3,8 @@ import ServerList from "../components/ServerList.vue";
 </script>
 
 <template>
-  <!-- A TV: the servers as a tab of their own. -->
-  <div class="mx-auto w-full max-w-5xl">
+  <!-- The whole list: a tab of its own on a TV, "all servers" from a phone. -->
+  <div class="page">
     <ServerList standalone />
   </div>
 </template>

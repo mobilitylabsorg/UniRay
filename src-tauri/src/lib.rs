@@ -31,6 +31,27 @@ use crate::app::{App, Paths};
 use crate::state::Store;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// A window restored larger than the screen's usable area (a maximized one,
+/// a screen that got smaller) would have its bottom under the Dock or the
+/// taskbar: it is shrunk and moved to fit inside it.
+#[cfg(desktop)]
+fn fit_to_screen(window: &tauri::WebviewWindow) {
+    let (Ok(Some(monitor)), Ok(size), Ok(position)) = (window.current_monitor(), window.outer_size(), window.outer_position()) else {
+        return;
+    };
+    let area = monitor.work_area();
+    let width = size.width.min(area.size.width);
+    let height = size.height.min(area.size.height);
+    let x = position.x.clamp(area.position.x, area.position.x + (area.size.width - width) as i32);
+    let y = position.y.clamp(area.position.y, area.position.y + (area.size.height - height) as i32);
+    if (width, height) != (size.width, size.height) {
+        let _ = window.set_size(tauri::PhysicalSize::new(width, height));
+    }
+    if (x, y) != (position.x, position.y) {
+        let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+    }
+}
+
 pub fn run() {
     let mut builder = tauri::Builder::default();
     #[cfg(desktop)]
@@ -86,6 +107,9 @@ pub fn run() {
 
             #[cfg(desktop)]
             {
+                if let Some(window) = app.get_webview_window("main") {
+                    fit_to_screen(&window);
+                }
                 app.manage(mcp::Mcp::default());
                 mcp::apply(&handle);
                 if let Err(err) = tray::create(&handle) {

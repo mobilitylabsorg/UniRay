@@ -1,24 +1,27 @@
 @import "tailwindcss";
 
-/* Colors are semantic tokens so that every view follows the system theme. */
+/* Colors are semantic tokens (palettes below) so that every view follows the
+   chosen theme and the day or night. */
 @theme {
   --color-bg: #f4f5f7;
   --color-surface: #ffffff;
   --color-raised: #eceef2;
   --color-line: #dfe2e8;
   --color-ink: #14171c;
-  --color-muted: #667085;
-  --color-accent: #0f8f6f;
+  --color-muted: #5d6676;
+  --color-accent: #0b7a5e;
   --color-accent-ink: #ffffff;
   --color-accent-soft: #dff3ec;
-  --color-danger: #c93a3a;
+  --color-danger: #b02e2e;
   --color-danger-soft: #fbe7e7;
-  --color-warn: #b46a00;
+  --color-warn: #8a5a00;
   --color-warn-soft: #fbf0dc;
-  --color-good: #0f8f6f;
+  --color-down: #136f8f;
+  --color-up: #5b4bb0;
+  --color-good: #0b7a5e;
   --color-good-soft: #dff3ec;
-  /* Upload in the traffic chart, next to the accent's download. */
-  --color-up: #4f7cff;
+  /* Text on a danger-coloured button. */
+  --color-danger-ink: #ffffff;
 
   /* Sidebar or bottom bar: the window's width where the connection screen
      splits in two panes. */
@@ -28,25 +31,191 @@
   --font-mono: ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
 }
 
+/* The palettes: three themes, each by day and by night. The values are set
+ by lib/theme.ts as data-theme and data-mode on <html>; without them the
+ default theme follows the system. Every text colour is checked for 4.5:1
+ on the surfaces it is used on. */
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-mode]) {
     --color-bg: #0e1013;
     --color-surface: #171a1f;
     --color-raised: #20242b;
     --color-line: #2a2f38;
     --color-ink: #eceef2;
-    --color-muted: #8f98a8;
+    --color-muted: #a3acba;
     --color-accent: #2bc79c;
-    --color-accent-ink: #06231b;
-    --color-accent-soft: #12332a;
+    --color-accent-ink: #0e1013;
+    --color-accent-soft: #1d3a33;
     --color-danger: #f07070;
     --color-danger-soft: #3a1c1c;
     --color-warn: #e5a23c;
     --color-warn-soft: #3a2c14;
+    --color-down: #6cc4e6;
+    --color-up: #a99bf0;
     --color-good: #2bc79c;
-    --color-good-soft: #12332a;
-    --color-up: #7c9cff;
+    --color-good-soft: #1d3a33;
+    --color-danger-ink: #1a0606;
+  color-scheme: dark;
   }
+}
+[data-theme="classic"][data-mode="light"] {
+  --color-bg: #f4f5f7;
+  --color-surface: #ffffff;
+  --color-raised: #eceef2;
+  --color-line: #dfe2e8;
+  --color-ink: #14171c;
+  --color-muted: #5d6676;
+  --color-accent: #0b7a5e;
+  --color-accent-ink: #ffffff;
+  --color-accent-soft: #dff3ec;
+  --color-danger: #b02e2e;
+  --color-danger-soft: #fbe7e7;
+  --color-warn: #8a5a00;
+  --color-warn-soft: #fbf0dc;
+  --color-down: #136f8f;
+  --color-up: #5b4bb0;
+  --color-good: #0b7a5e;
+  --color-good-soft: #dff3ec;
+  color-scheme: light;
+}
+[data-theme="classic"][data-mode="dark"] {
+  --color-bg: #0e1013;
+  --color-surface: #171a1f;
+  --color-raised: #20242b;
+  --color-line: #2a2f38;
+  --color-ink: #eceef2;
+  --color-muted: #a3acba;
+  --color-accent: #2bc79c;
+  --color-accent-ink: #0e1013;
+  --color-accent-soft: #1d3a33;
+  --color-danger: #f07070;
+  --color-danger-soft: #3a1c1c;
+  --color-warn: #e5a23c;
+  --color-warn-soft: #3a2c14;
+  --color-down: #6cc4e6;
+  --color-up: #a99bf0;
+  --color-good: #2bc79c;
+  --color-good-soft: #1d3a33;
+  --color-danger-ink: #1a0606;
+  color-scheme: dark;
+}
+[data-theme="gamer"][data-mode="light"] {
+  --color-bg: #eef0f6;
+  --color-surface: #ffffff;
+  --color-raised: #e3e6f0;
+  --color-line: #d3d7e6;
+  --color-ink: #12131a;
+  --color-muted: #555b6e;
+  --color-accent: #6d28d9;
+  --color-accent-ink: #ffffff;
+  --color-accent-soft: #ebe4fb;
+  --color-danger: #b02e2e;
+  --color-danger-soft: #fbe7e7;
+  --color-warn: #8a5a00;
+  --color-warn-soft: #fbf0dc;
+  --color-down: #136f8f;
+  --color-up: #5b4bb0;
+  --color-good: #6d28d9;
+  --color-good-soft: #ebe4fb;
+  color-scheme: light;
+}
+[data-theme="gamer"][data-mode="dark"] {
+  --color-bg: #0a0b10;
+  --color-surface: #13151d;
+  --color-raised: #1c1f2b;
+  --color-line: #2b3044;
+  --color-ink: #eef0f7;
+  --color-muted: #9aa3b8;
+  --color-accent: #4da3ff;
+  --color-accent-ink: #06101c;
+  --color-accent-soft: #12263f;
+  --color-danger: #ff7a7a;
+  --color-danger-soft: #3a1c1c;
+  --color-warn: #f0b040;
+  --color-warn-soft: #3a2c14;
+  --color-down: #6cc4e6;
+  --color-up: #b4a6ff;
+  --color-good: #4da3ff;
+  --color-good-soft: #12263f;
+  --color-danger-ink: #1a0606;
+  color-scheme: dark;
+}
+[data-theme="anime"][data-mode="light"] {
+  --color-bg: #fff5f8;
+  --color-surface: #ffffff;
+  --color-raised: #fde8ef;
+  --color-line: #f3d3df;
+  --color-ink: #2a1b2e;
+  --color-muted: #6b5570;
+  --color-accent: #c42559;
+  --color-accent-ink: #ffffff;
+  --color-accent-soft: #ffe0eb;
+  --color-danger: #b02e2e;
+  --color-danger-soft: #fbe7e7;
+  --color-warn: #8a5a00;
+  --color-warn-soft: #fbf0dc;
+  --color-down: #136f8f;
+  --color-up: #5b4bb0;
+  --color-good: #c42559;
+  --color-good-soft: #ffe0eb;
+  color-scheme: light;
+}
+[data-theme="anime"][data-mode="dark"] {
+  --color-bg: #1a1426;
+  --color-surface: #241c33;
+  --color-raised: #30264a;
+  --color-line: #3f3158;
+  --color-ink: #f5edf9;
+  --color-muted: #b9aacb;
+  --color-accent: #ff8fb8;
+  --color-accent-ink: #2a0f1c;
+  --color-accent-soft: #4a2440;
+  --color-danger: #ff8a8a;
+  --color-danger-soft: #4a2030;
+  --color-warn: #f0b860;
+  --color-warn-soft: #3d2e1a;
+  --color-down: #7fd0ee;
+  --color-up: #c3b3ff;
+  --color-good: #ff8fb8;
+  --color-good-soft: #4a2440;
+  --color-danger-ink: #1a0606;
+  color-scheme: dark;
+}
+
+/* The shape of each theme: the corner radius of a card (--r) and what the
+   other radii derive from, and the power button's corners. */
+:root {
+  --r: 1rem;
+  /* A card is a little rounder than the controls in it. */
+  --r-card: calc(var(--r) * 1.125);
+  --power-radius: 50%;
+  --heading-case: none;
+  --heading-spacing: 0;
+  --radius-md: calc(var(--r) * 0.375);
+  --radius-lg: calc(var(--r) * 0.5);
+  --radius-xl: calc(var(--r) * 0.75);
+  --radius-2xl: var(--r);
+  --radius-3xl: calc(var(--r) * 1.25);
+}
+[data-theme="gamer"] {
+  --r: 0.375rem;
+  --power-radius: 22%;
+  --heading-case: uppercase;
+  --heading-spacing: 0.06em;
+}
+[data-theme="classic"] {
+  --r: 1rem;
+  --power-radius: 50%;
+}
+[data-theme="anime"] {
+  --r: 1.5rem;
+  --power-radius: 50%;
+}
+
+h1,
+h2 {
+  text-transform: var(--heading-case);
+  letter-spacing: var(--heading-spacing);
 }
 
 html,
@@ -85,7 +254,7 @@ button:disabled {
 }
 
 :focus-visible {
-  outline: 2px solid var(--color-accent);
+  outline: 3px solid var(--color-accent);
   outline-offset: 2px;
 }
 
@@ -100,19 +269,24 @@ html[data-pointer] :focus-visible:not(input, textarea, select) {
 /* Android TV: read from across the room and steered with a D-pad. Every size
    is in rem, so a larger root scales the whole UI; the focused control must
    stand out at a glance. */
+/* Android TV: read from across the room and steered with a D-pad. Every size
+   is in rem, so the root scales the whole UI with the screen (20px at
+   1280px wide, 15px at 960); the focused control must stand out at a glance:
+   a thick ring in the text color, set off from the control by a gap in the
+   page's color. */
 html.tv {
-  font-size: 125%;
+  font-size: clamp(11px, calc(100vw / 64), 30px);
 }
 
 .tv :focus-visible {
-  outline: 3px solid var(--color-accent);
-  outline-offset: 3px;
-  box-shadow: 0 0 0 6px color-mix(in srgb, var(--color-accent) 25%, transparent);
+  outline: 4px solid var(--color-ink);
+  outline-offset: 4px;
+  box-shadow: 0 0 0 4px var(--color-bg);
 }
 
 @layer components {
   .card {
-    @apply rounded-2xl border border-line bg-surface;
+    @apply rounded-[var(--r-card)] border border-line bg-surface;
   }
 
   .btn {
@@ -155,15 +329,41 @@ html.tv {
   /* --- Page layout: one column, centered; wider screens get more air. --- */
 
   .page {
-    @apply mx-auto w-full max-w-2xl px-4 pt-5 pb-8 md:px-8 md:pt-8;
+    @apply mx-auto w-full max-w-[72rem] px-4 pt-5 pb-8 md:px-7 md:pt-[1.625rem];
+  }
+
+  /* Pages that are lists of settings read better in a narrower column. */
+  .page-narrow {
+    @apply max-w-3xl;
+  }
+
+  .page-sub {
+    @apply mt-1 text-[0.8125rem] text-muted;
+  }
+
+  /* A card with a title bar: the servers, the corporate networks. */
+  .panel {
+    @apply rounded-[var(--r-card)] border border-line bg-surface p-2;
+  }
+
+  .panel-head {
+    @apply flex items-center justify-between gap-2 px-2.5 pt-2 pb-1.5;
+  }
+
+  .panel-title {
+    @apply text-[0.9375rem] font-semibold;
+  }
+
+  .btn-outline {
+    @apply inline-flex h-8 items-center justify-center gap-1.5 rounded-[var(--radius-xl)] border border-line bg-surface px-3 text-[0.8125rem] font-medium text-ink transition-colors hover:bg-raised disabled:opacity-50;
   }
 
   .page-header {
-    @apply mb-5 flex min-h-10 items-center gap-2;
+    @apply mb-4 flex min-h-10 items-center gap-2;
   }
 
   .page-title {
-    @apply min-w-0 flex-1 truncate text-xl font-semibold tracking-tight md:text-2xl;
+    @apply min-w-0 flex-1 truncate text-2xl font-bold tracking-tight md:text-[1.625rem];
   }
 
   /* A group of rows: settings, list items. */
@@ -220,6 +420,34 @@ html.tv {
   .tag {
     @apply inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] leading-4;
   }
+}
+
+/* Touch and D-pad: every control is at least 44px. */
+@media (pointer: coarse) {
+  .btn,
+  .btn-sm,
+  .btn-outline {
+    min-height: 2.75rem;
+  }
+  .icon-btn,
+  .sline-button {
+    min-width: 2.75rem;
+    min-height: 2.75rem;
+  }
+}
+.tv .page {
+  padding: 1.8rem 2.2rem 1.5rem;
+}
+.tv .btn,
+.tv .btn-sm,
+.tv .btn-outline {
+  min-height: 2.75rem;
+  font-size: 0.875rem;
+}
+.tv .icon-btn,
+.tv .sline-button {
+  min-width: 2.75rem;
+  min-height: 2.75rem;
 }
 
 /* Horizontal chip rows scroll without a bar. */
