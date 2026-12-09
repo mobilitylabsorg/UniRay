@@ -9,68 +9,211 @@ import AppIcon, { type IconName } from "./AppIcon.vue";
 
 /**
  * bar: the tab bar at the bottom of a phone or a narrow window.
- * sidebar: the column on the left of a wide desktop window.
- * rail: the TV's tabs on the left, one per row, in the 10-foot layout.
+ * sidebar: the column on the left of a wide window and of a TV (larger
+ * there, see styles.css), with the Kill Switch's state at the bottom.
  */
-const props = withDefaults(defineProps<{ variant?: "bar" | "sidebar" | "rail" }>(), { variant: "bar" });
+const props = withDefaults(defineProps<{ variant?: "bar" | "sidebar" }>(), { variant: "bar" });
 const { t } = useI18n();
 const store = useAppStore();
 
 const TABS: { to: string; icon: IconName; label: string; tvOnly?: boolean }[] = [
   { to: "/", icon: "power", label: "nav.connection" },
+  { to: "/routing", icon: "route", label: "nav.routing" },
   // Elsewhere the list is on the connection screen.
   { to: "/servers", icon: "server", label: "nav.servers", tvOnly: true },
-  { to: "/routing", icon: "route", label: "nav.routing" },
   { to: "/logs", icon: "logs", label: "nav.logs" },
   { to: "/settings", icon: "settings", label: "nav.settings" },
 ];
-const tabs = computed(() => TABS.filter((tab) => !tab.tvOnly || props.variant === "rail"));
+const tabs = computed(() => TABS.filter((tab) => !tab.tvOnly || (props.variant === "sidebar" && store.isTv)));
+const killSwitch = computed(() => (store.tunSupported && store.settings ? store.settings.killSwitch : null));
 </script>
 
 <template>
-  <nav
-    :data-nav-rail="variant === 'rail' || undefined"
-    :aria-label="t('nav.label')"
-    class="flex shrink-0"
-    :class="{
-      'border-t border-line bg-surface pb-[env(safe-area-inset-bottom)]': variant === 'bar',
-      'w-[14.75rem] flex-col gap-1 border-r border-line px-3.5 pt-[max(1.375rem,env(safe-area-inset-top))] pb-5': variant === 'sidebar',
-      'w-52 flex-col gap-1 self-start rounded-3xl bg-surface p-2': variant === 'rail',
-    }"
-  >
-    <div v-if="variant === 'sidebar'" class="flex items-center gap-[0.6875rem] px-2.5 pt-0.5 pb-[1.625rem] text-[1.0625rem] font-bold tracking-tight">
-      <img :src="logo" alt="" class="size-[2.125rem] shrink-0" draggable="false" />
-      UniRay
+  <nav :data-nav-rail="variant === 'sidebar' || undefined" :aria-label="t('nav.label')" class="nav" :class="variant">
+    <div v-if="variant === 'sidebar'" class="brand">
+      <img :src="logo" alt="" draggable="false" />
+      <span>UniRay</span>
     </div>
-    <RouterLink
-      v-for="tab in tabs"
-      :key="tab.to"
-      :to="tab.to"
-      class="group flex items-center text-muted transition-colors duration-200 hover:text-ink"
-      :class="
-        variant === 'bar'
-          ? 'flex-1 flex-col gap-0.5 rounded-xl py-2 text-[11px] font-medium'
-          : variant === 'sidebar'
-            ? 'gap-[0.8125rem] rounded-xl px-3.5 py-[0.6875rem] text-[0.9375rem] font-medium hover:bg-raised [&.is-active]:bg-accent-soft [&.is-active]:hover:bg-accent-soft'
-            : 'gap-3 rounded-2xl px-3 py-2.5 text-sm'
-      "
-      exact-active-class="is-active !text-accent"
-    >
-      <span
-        class="relative flex items-center justify-center transition-[background-color,transform] duration-300 ease-[var(--ease-out)] group-active:scale-90"
-        :class="variant === 'sidebar' ? '' : 'h-7 w-12 rounded-full group-[.is-active]:bg-accent-soft'"
-      >
-        <AppIcon :name="tab.icon" :size="20" />
+    <RouterLink v-for="tab in tabs" :key="tab.to" :to="tab.to" class="tab" exact-active-class="is-active" :active-class="tab.to === '/' ? '' : 'is-active'">
+      <span class="icon">
+        <AppIcon :name="tab.icon" :size="variant === 'bar' ? 20 : 19" />
         <!-- The connection tab says whether the VPN is on from every page, the
              settings tab that a new version is out. -->
-        <span
-          v-if="(tab.to === '/' && store.status === 'connected') || (tab.to === '/settings' && store.update)"
-          class="absolute size-[7px] rounded-full bg-accent"
-          :class="variant === 'sidebar' ? '-top-1 left-[0.6875rem] ring-2 ring-bg' : 'top-0.5 right-3'"
-          aria-hidden="true"
-        />
+        <span v-if="(tab.to === '/' && store.status === 'connected') || (tab.to === '/settings' && store.update)" class="dot" aria-hidden="true" />
       </span>
       {{ t(tab.label) }}
     </RouterLink>
+
+    <template v-if="variant === 'sidebar'">
+      <div class="grow" />
+      <RouterLink v-if="killSwitch !== null" to="/settings" class="ks" :class="{ on: killSwitch }">
+        <span class="ks-title"><span class="ks-dot" aria-hidden="true" />{{ killSwitch ? t("nav.killOn") : t("nav.killOff") }}</span>
+        <span class="ks-hint">{{ killSwitch ? t("nav.killOnHint") : t("nav.killOffHint") }}</span>
+      </RouterLink>
+    </template>
   </nav>
 </template>
+
+<style scoped>
+.nav {
+  display: flex;
+  flex: none;
+  background: var(--color-surface);
+}
+.tab {
+  display: flex;
+  color: var(--color-muted);
+  text-decoration: none;
+  transition:
+    color 0.2s,
+    background-color 0.2s;
+}
+.icon {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.dot {
+  position: absolute;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--color-accent);
+}
+
+/* --- bar: the phone's tabs, 68px high, the active one with a pill behind its icon. */
+.bar {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  min-height: 4.25rem;
+  padding: 0 0.375rem env(safe-area-inset-bottom);
+  border-top: 1px solid var(--color-line);
+}
+.bar .tab {
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.25rem;
+  min-height: 2.75rem;
+  font-size: 0.6875rem;
+  font-weight: 500;
+}
+.bar .icon {
+  width: 3.25rem;
+  height: 1.75rem;
+  border-radius: 999px;
+  transition: background-color 0.2s;
+}
+.bar .dot {
+  top: 0.125rem;
+  right: 0.75rem;
+}
+.bar .tab.is-active {
+  color: var(--color-accent);
+  font-weight: 600;
+}
+.bar .tab.is-active .icon {
+  background: var(--color-accent-soft);
+}
+
+/* --- sidebar: 212px, the TV's a little wider and its text larger. */
+.sidebar {
+  flex-direction: column;
+  gap: 0.375rem;
+  width: var(--nav-w, 13.25rem);
+  padding: max(1.375rem, env(safe-area-inset-top)) 0.875rem 1.25rem;
+  border-right: 1px solid var(--color-line);
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  padding: 0 0.625rem 1.125rem;
+  font-size: 1.1875rem;
+  font-weight: 700;
+}
+.brand img {
+  width: 1.75rem;
+  height: 1.75rem;
+}
+.sidebar .tab {
+  align-items: center;
+  gap: 0.6875rem;
+  min-height: 2.75rem;
+  padding: 0 0.75rem;
+  border-radius: var(--radius-xl);
+  font-size: 0.875rem;
+  font-weight: 500;
+}
+.sidebar .tab:hover {
+  background: var(--color-raised);
+  color: var(--color-ink);
+}
+.sidebar .tab.is-active {
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  font-weight: 600;
+}
+.sidebar .dot {
+  top: -0.25rem;
+  right: -0.25rem;
+  box-shadow: 0 0 0 2px var(--color-surface);
+}
+.grow {
+  flex: 1;
+}
+.ks {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.75rem;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-xl);
+  color: var(--color-muted);
+  font-size: 0.75rem;
+  line-height: 1.4;
+  text-decoration: none;
+}
+.ks:hover {
+  background: var(--color-raised);
+}
+.ks-title {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  color: var(--color-ink);
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+.ks-dot {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: var(--color-muted);
+}
+.ks.on .ks-dot {
+  background: var(--color-accent);
+}
+
+:global(.tv) .sidebar {
+  --nav-w: 11.8rem;
+  gap: 0.4rem;
+  padding: 1.8rem 0.9rem;
+}
+:global(.tv) .brand {
+  font-size: 1.2rem;
+}
+:global(.tv) .sidebar .tab {
+  min-height: 2.8rem;
+  gap: 0.7rem;
+  font-size: 0.95rem;
+}
+:global(.tv) .ks {
+  font-size: 0.8rem;
+}
+:global(.tv) .ks-title {
+  font-size: 0.85rem;
+}
+</style>
