@@ -1,5 +1,7 @@
 //! Routing presets and user rules -> Xray routing rules.
 
+use std::collections::HashMap;
+
 use serde_json::{json, Value};
 
 use crate::config::{TAG_BLOCK, TAG_DIRECT, TAG_PROXY};
@@ -19,30 +21,50 @@ fn outbound(action: RouteAction) -> &'static str {
 /// local, RU, and everything else as the last, catch-all rule. A category
 /// that goes where the rest of the internet goes needs no rule of its own.
 pub fn rules(settings: &Settings) -> Vec<Value> {
+    rules_to(settings, &HashMap::new())
+}
+
+/// [`rules`] with the servers `Proxy` rules and categories may go through
+/// ("Advanced node settings"): `nodes` maps a server id to its outbound tag.
+/// A target missing from it is the main server.
+pub fn rules_to(settings: &Settings, nodes: &HashMap<String, String>) -> Vec<Value> {
+    let proxy_tag = |target: &Option<String>| -> String {
+        target.as_ref().and_then(|id| nodes.get(id)).map_or(TAG_PROXY, String::as_str).to_owned()
+    };
+    let category_tag = |action: RouteAction, target: &Option<String>| -> String {
+        match action {
+            RouteAction::Proxy => proxy_tag(target),
+            other => outbound(other).to_owned(),
+        }
+    };
     let mut rules: Vec<Value> = settings
         .custom_rules
         .iter()
         .filter(|rule| rule.enabled && !rule.value.trim().is_empty())
-        .map(custom_rule)
+        .map(|rule| custom_rule(rule, &proxy_tag(&rule.target)))
         .collect();
 
     if settings.block_ads {
         rules.push(json!({ "domain": ["geosite:category-ads-all"], "outboundTag": TAG_BLOCK }));
     }
     let routes = settings.routes();
-    if routes.local != routes.global {
-        let tag = outbound(routes.local);
-        rules.push(json!({ "domain": ["geosite:private"], "outboundTag": tag }));
-        rules.push(json!({ "ip": ["geoip:private"], "outboundTag": tag }));
+    let targets = &settings.route_targets;
+    let (local, ru, global) = (
+        category_tag(routes.local, &targets.local),
+        category_tag(routes.ru, &targets.ru),
+        category_tag(routes.global, &targets.global),
+    );
+    if local != global {
+        rules.push(json!({ "domain": ["geosite:private"], "outboundTag": local }));
+        rules.push(json!({ "ip": ["geoip:private"], "outboundTag": local }));
     }
-    if routes.ru != routes.global {
-        let tag = outbound(routes.ru);
-        rules.push(json!({ "domain": RU_DOMAINS, "outboundTag": tag }));
-        rules.push(json!({ "ip": ["geoip:ru"], "outboundTag": tag }));
+    if ru != global {
+        rules.push(json!({ "domain": RU_DOMAINS, "outboundTag": ru }));
+        rules.push(json!({ "ip": ["geoip:ru"], "outboundTag": ru }));
     }
     // Xray sends what matches nothing to the first outbound, the proxy.
-    if routes.global != RouteAction::Proxy {
-        rules.push(json!({ "network": "tcp,udp", "outboundTag": outbound(routes.global) }));
+    if global != TAG_PROXY {
+        rules.push(json!({ "network": "tcp,udp", "outboundTag": global }));
     }
     rules
 }
@@ -84,9 +106,9 @@ pub fn dns_split(settings: &Settings) -> DnsSplit {
     split
 }
 
-fn custom_rule(rule: &Rule) -> Value {
+fn custom_rule(rule: &Rule, proxy_tag: &str) -> Value {
     let outbound = match rule.action {
-        RuleAction::Proxy => TAG_PROXY,
+        RuleAction::Proxy => proxy_tag,
         RuleAction::Direct => TAG_DIRECT,
         RuleAction::Block => TAG_BLOCK,
     };
@@ -114,7 +136,7 @@ mod tests {
     use crate::model::{new_id, RoutingPreset, Routes};
 
     fn rule(kind: RuleKind, value: &str, action: RuleAction) -> Rule {
-        Rule { id: new_id(), kind, value: value.into(), action, enabled: true }
+        Rule { id: new_id(), kind, value: value.into(), action, enabled: true, target: None }
     }
 
     #[test]

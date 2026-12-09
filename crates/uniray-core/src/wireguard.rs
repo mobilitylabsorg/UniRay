@@ -453,6 +453,7 @@ pub fn into_server(config: WgConfig, name: Option<String>, link: String, warning
         link: Some(link),
         subscription_id: None,
         delay_ms: None,
+        detour: None,
         warnings,
     })
 }

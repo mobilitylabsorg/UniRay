@@ -153,6 +153,7 @@ pub fn server_from_link(link: &str) -> Result<Server> {
         link: Some(link.to_owned()),
         subscription_id: None,
         delay_ms: None,
+        detour: None,
         warnings,
     })
 }
