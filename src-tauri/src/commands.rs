@@ -52,6 +52,9 @@ pub async fn import(app: AppHandle, text: String) -> CmdResult<ImportReport> {
 pub async fn delete_servers(app: AppHandle, ids: Vec<String>) -> CmdResult<()> {
     let state = app.state::<App>();
     let active = state.connection.lock().unwrap().server_id.clone();
+    // Advanced node settings: a hop of the live chain or a server its rules
+    // go through is gone: the connection goes on without it, rebuilt.
+    let dependency = crate::nodes::live_dependencies(&app).is_some_and(|deps| deps.iter().any(|dep| ids.contains(dep)));
     if active.is_some_and(|id| ids.contains(&id)) {
         core::disconnect(&app).await;
     }
@@ -64,6 +67,9 @@ pub async fn delete_servers(app: AppHandle, ids: Vec<String>) -> CmdResult<()> {
         })
         .map_err(CmdError::io)?;
     emit_state(&app);
+    if dependency {
+        core::reconnect_if_connected(&app).await?;
+    }
     Ok(())
 }
 

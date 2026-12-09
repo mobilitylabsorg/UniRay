@@ -9,6 +9,7 @@ use serde_json::{json, Map, Value};
 
 use crate::error::{Error, Result};
 use crate::model::{Server, ServerSource, Settings};
+use crate::nodes::{self, Plan};
 use crate::{routes, routing};
 
 pub const TAG_PROXY: &str = "proxy";
@@ -208,16 +209,34 @@ pub fn build_direct(settings: &Settings, runtime: &Runtime) -> Built {
     // Fragmenting would apply to all the direct traffic, not to one server's.
     let settings = Settings { tls_fragment: false, ..settings.clone() };
     let direct = json!({ "protocol": "freedom", "streamSettings": { "sockopt": { "domainStrategy": ip_strategy } } });
-    from_outbound(&direct, &settings, runtime, None)
+    from_outbound(&direct, &settings, runtime, None, &Plan::default())
 }
 
 pub fn build(server: &Server, settings: &Settings, runtime: &Runtime) -> Result<Built> {
+    build_with_nodes(server, &[], settings, runtime)
+}
+
+/// [`build`] knowing the other servers, which "Advanced node settings"
+/// (`settings.advanced_nodes`) needs for proxy chains and the servers that
+/// rules go through. With the setting off `servers` is not looked at.
+///
+/// A provider's JSON config keeps its own routing, so it has no rule targets;
+/// and it cannot be chained. A chain on it is an error, see [`crate::nodes`].
+pub fn build_with_nodes(server: &Server, servers: &[Server], settings: &Settings, runtime: &Runtime) -> Result<Built> {
+    let advanced = settings.advanced_nodes;
+    let plan = |server: &Server| if advanced { nodes::plan(server, servers, settings) } else { Ok(Plan::default()) };
     match &server.source {
-        ServerSource::Outbound(outbound) => Ok(from_outbound(outbound, settings, runtime, None)),
-        ServerSource::Config(config) => from_config(config, settings, runtime),
+        ServerSource::Outbound(outbound) => Ok(from_outbound(outbound, settings, runtime, None, &plan(server)?)),
+        ServerSource::Config(config) => {
+            if advanced {
+                // Refuses a chain it cannot make.
+                nodes::chain(server, servers)?;
+            }
+            from_config(config, settings, runtime)
+        }
         ServerSource::WireGuard(_) | ServerSource::Naive(_) => {
             let engine = runtime.engine.as_ref().ok_or_else(no_engine)?;
-            Ok(from_outbound(&engine.outbound(), settings, runtime, Some(engine)))
+            Ok(from_outbound(&engine.outbound(), settings, runtime, Some(engine), &plan(server)?))
         }
     }
 }
@@ -276,7 +295,7 @@ fn apply_tls_fingerprint(outbound: &mut Value, fingerprint: &str) {
 }
 
 /// Applies outbound DPI tweaks: uTLS fingerprint, TCP Fast Open, Allow Insecure.
-fn apply_outbound_dpi_tweaks(outbound: &mut Value, settings: &Settings) {
+pub(crate) fn apply_outbound_dpi_tweaks(outbound: &mut Value, settings: &Settings) {
     apply_tls_fingerprint(outbound, &settings.tls_fingerprint);
 
     if settings.tcp_fast_open {
@@ -295,7 +314,7 @@ fn apply_outbound_dpi_tweaks(outbound: &mut Value, settings: &Settings) {
     }
 }
 
-fn from_outbound(outbound: &Value, settings: &Settings, runtime: &Runtime, engine: Option<&Engine>) -> Built {
+fn from_outbound(outbound: &Value, settings: &Settings, runtime: &Runtime, engine: Option<&Engine>, plan: &Plan) -> Built {
     let ip_strategy = if settings.ipv6 { "UseIP" } else { "UseIPv4" };
     // Without UDP through the proxy, plain DNS to the remote server goes over
     // TCP instead (Xray's `tcp://`); DoH and the like are TCP already.
@@ -310,14 +329,18 @@ fn from_outbound(outbound: &Value, settings: &Settings, runtime: &Runtime, engin
     proxy["tag"] = TAG_PROXY.into();
     // Resolve the server through the built-in DNS (see `dns` below) instead of
     // the system resolver, whose queries may be routed back into the tunnel.
+    // Chained, the server is reached through the last hop, and the hop's
+    // address is what this machine resolves (the plan has it).
     let server_domain = proxy["settings"]["address"]
         .as_str()
-        .filter(|address| address.parse::<IpAddr>().is_err())
+        .filter(|address| address.parse::<IpAddr>().is_err() && plan.main_dialer.is_none())
         .map(str::to_owned);
     if server_domain.is_some() {
         proxy["streamSettings"]["sockopt"]["domainStrategy"] = ip_strategy.into();
     }
-    if settings.tls_fragment && engine.is_none() {
+    if let Some(dialer) = &plan.main_dialer {
+        proxy["streamSettings"]["sockopt"]["dialerProxy"] = dialer.as_str().into();
+    } else if settings.tls_fragment && engine.is_none() {
         proxy["streamSettings"]["sockopt"]["dialerProxy"] = TAG_FRAGMENT.into();
     }
     apply_outbound_dpi_tweaks(&mut proxy, settings);
@@ -331,7 +354,8 @@ fn from_outbound(outbound: &Value, settings: &Settings, runtime: &Runtime, engin
         }),
         json!({ "tag": TAG_BLOCK, "protocol": "blackhole" }),
     ];
-    if settings.tls_fragment && engine.is_none() {
+    outbounds.extend(plan.outbounds.iter().cloned());
+    if (settings.tls_fragment && engine.is_none()) || plan.uses_fragment {
         outbounds.push(fragment_outbound(settings));
     }
 
@@ -345,7 +369,7 @@ fn from_outbound(outbound: &Value, settings: &Settings, runtime: &Runtime, engin
     }
     rules.push(dns_server_rule(&settings.direct_dns, TAG_DIRECT, TAG_DNS));
     rules.push(dns_server_rule(&remote_dns, TAG_PROXY, TAG_DNS));
-    rules.extend(routing::rules(settings));
+    rules.extend(routing::rules_to(settings, &plan.targets));
     if engine.is_some_and(|engine| engine.block_udp) {
         // Last, so that UDP the user routes `direct` still goes there.
         rules.push(json!({ "network": "udp", "outboundTag": TAG_BLOCK }));
@@ -354,6 +378,7 @@ fn from_outbound(outbound: &Value, settings: &Settings, runtime: &Runtime, engin
     let split = routing::dns_split(settings);
     let mut direct_domains = split.direct;
     direct_domains.extend(server_domain.map(|domain| format!("full:{domain}")));
+    direct_domains.extend(plan.server_domains.iter().cloned());
     let mut dns_servers = Vec::new();
     if split.direct_by_default {
         // Direct is the rule: the remote DNS only serves what goes through the proxy.
@@ -376,10 +401,9 @@ fn from_outbound(outbound: &Value, settings: &Settings, runtime: &Runtime, engin
     });
     apply_corps(&mut config, settings, &runtime.corps, Some(TAG_PROXY), TAG_DIRECT);
     apply_observability(&mut config, settings, runtime);
-    Built {
-        config,
-        proxy_tags: vec![TAG_PROXY.into()],
-    }
+    let mut proxy_tags = vec![TAG_PROXY.to_owned()];
+    proxy_tags.extend(plan.proxy_tags.iter().cloned());
+    Built { config, proxy_tags }
 }
 
 /// A complete config from a JSON subscription: its outbounds, routing and DNS
@@ -1084,9 +1108,17 @@ pub fn probe_outbound(server: &Server, tag: &str, settings: &Settings) -> Result
 /// A config that only measures delays: one loopback SOCKS inbound per server,
 /// each wired to that server's outbound. `ports[i]` belongs to `servers[i]`.
 pub fn build_probe(servers: &[&Server], ports: &[u16], settings: &Settings) -> Result<Value> {
+    build_probe_in(servers, &[], ports, settings)
+}
+
+/// [`build_probe`] where a server with a proxy chain ("Advanced node
+/// settings") is measured through it: `all` is the whole list the chain is
+/// looked up in. A chain that cannot be made is measured without it.
+pub fn build_probe_in(servers: &[&Server], all: &[Server], ports: &[u16], settings: &Settings) -> Result<Value> {
     let mut inbounds = Vec::new();
     let mut outbounds = Vec::new();
     let mut rules = Vec::new();
+    let mut fragment = settings.tls_fragment && !servers.is_empty();
     for (index, (server, port)) in servers.iter().zip(ports).enumerate() {
         let (inbound, outbound) = (format!("in-{index}"), format!("out-{index}"));
         inbounds.push(json!({
@@ -1095,10 +1127,26 @@ pub fn build_probe(servers: &[&Server], ports: &[u16], settings: &Settings) -> R
             "port": port,
             "protocol": "mixed",
         }));
-        outbounds.push(probe_outbound(server, &outbound, settings)?);
+        let links = if settings.advanced_nodes { nodes::chain(server, all).ok() } else { None };
+        match links.filter(|links| links.len() > 1) {
+            Some(links) => {
+                // `links` runs from the first hop to the server; the server's own outbound is `out-N`.
+                let mut dialer: Option<String> = None;
+                for (hop, link) in links.iter().enumerate() {
+                    let last = hop + 1 == links.len();
+                    let tag = if last { outbound.clone() } else { format!("{outbound}-hop-{}", hop + 1) };
+                    let (value, _, uses_fragment) = nodes::hop_outbound(link, &tag, dialer.as_deref(), settings)
+                        .ok_or_else(|| Error::InvalidConfig("a link of the chain is not a plain Xray server".into()))?;
+                    fragment |= uses_fragment;
+                    outbounds.push(value);
+                    dialer = Some(tag);
+                }
+            }
+            None => outbounds.push(probe_outbound(server, &outbound, settings)?),
+        }
         rules.push(json!({ "inboundTag": [inbound], "outboundTag": outbound }));
     }
-    if settings.tls_fragment && !servers.is_empty() {
+    if fragment {
         outbounds.push(fragment_outbound(settings));
     }
     Ok(json!({

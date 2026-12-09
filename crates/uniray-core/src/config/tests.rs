@@ -97,6 +97,7 @@ fn bypass_ru_resolves_ru_domains_directly() {
             value: "bank.example".into(),
             action: RuleAction::Direct,
             enabled: true,
+            target: None,
         }],
         ..Default::default()
     };
@@ -198,6 +199,7 @@ fn config_server(config: Value) -> Server {
         link: None,
         subscription_id: None,
         delay_ms: None,
+        detour: None,
         warnings: Vec::new(),
     }
 }

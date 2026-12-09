@@ -5,6 +5,7 @@ import { useI18n } from "vue-i18n";
 import AppIcon from "../components/AppIcon.vue";
 import PresetCards from "../components/PresetCards.vue";
 import CorpNetworks from "../components/CorpNetworks.vue";
+import NodeTargetSelect from "../components/NodeTargetSelect.vue";
 import SegmentedControl from "../components/SegmentedControl.vue";
 import ToggleSwitch from "../components/ToggleSwitch.vue";
 import type { RouteAction, Routes, Rule, RuleAction, RuleKind } from "../lib/api";
@@ -38,6 +39,12 @@ const summary = computed(() =>
 function choose(category: keyof Routes, action: RouteAction) {
   const next: Routes = { ...routes.value, [category]: action };
   return store.saveSettings({ routingPreset: presetOf(next), customRoutes: next });
+}
+
+/** Advanced node settings: the server a `proxy` category goes through. */
+function chooseTarget(category: keyof Routes, target: string | null) {
+  const current = store.settings?.routeTargets ?? { local: null, ru: null, global: null };
+  return store.saveSettings({ routeTargets: { ...current, [category]: target } });
 }
 
 const rules = computed(() => store.settings?.customRules ?? []);
@@ -102,6 +109,14 @@ function move(index: number, by: number) {
           :block="block"
           @update:model-value="(action: RouteAction) => choose(category, action)"
         />
+        <div v-if="store.settings.advancedNodes && routes[category] === 'proxy'" class="flex basis-full items-center gap-2">
+          <span class="text-xs text-muted">{{ t("nodes.through") }}</span>
+          <NodeTargetSelect
+            :model-value="store.settings.routeTargets?.[category] ?? null"
+            :label="t('nodes.through') + ': ' + t(`routing.category.${category}`)"
+            @update:model-value="(target: string | null) => chooseTarget(category, target)"
+          />
+        </div>
       </div>
     </section>
 
@@ -190,8 +205,10 @@ function move(index: number, by: number) {
 }
 .cat {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 1rem;
+  gap: 0.5rem 1rem;
+  padding: 0.5rem 0;
   min-height: 4.75rem;
 }
 .cat + .cat {
