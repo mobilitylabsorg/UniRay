@@ -79,6 +79,7 @@ const settings = {
   locale: params.get("lang"),
   theme: params.get("theme") ?? "classic",
   colorMode: params.get("mode") ?? "system",
+  mascot: params.get("mascot") ?? "auto",
   delayTestMode: "http",
   probeUrl: "http://cp.cloudflare.com/generate_204",
   tlsFragment: false,

@@ -421,6 +421,11 @@ export default {
     colorModeSystem: "Как в системе",
     colorModeLight: "День",
     colorModeDark: "Ночь",
+    mascot: "Маскот",
+    mascotHint: "Рисунок рядом со статусом подключения. В анимешной теме по умолчанию Кибер-девушка, в остальных его нет",
+    mascotNone: "Нет",
+    mascotCyber: "Кибер-девушка",
+    mascotChibi: "Чиби",
   },
   tools: {
     title: "Инструменты и диагностика",

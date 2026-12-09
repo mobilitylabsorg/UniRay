@@ -204,6 +204,7 @@ fn affects_core(settings: &Settings) -> Settings {
         locale: None,
         theme: Default::default(),
         color_mode: Default::default(),
+        mascot: Default::default(),
         selected_server: None,
         // Applied to the running tunnel without a reconnect (set_keep_awake).
         keep_awake: false,

@@ -342,7 +342,7 @@ async function confirm() {
         @click="testAll"
       >
         <AppIcon name="zap" :size="16" :class="testing ? 'animate-pulse' : ''" />
-        <span class="max-[380px]:hidden">{{ testing ? t("servers.testing") : t("servers.testAllShort") }}</span>
+        <span class="max-[480px]:hidden">{{ testing ? t("servers.testing") : t("servers.testAllShort") }}</span>
       </button>
       <button class="btn-outline add" @click="importing = true">
         <AppIcon name="plus" :size="16" />{{ t("servers.import") }}

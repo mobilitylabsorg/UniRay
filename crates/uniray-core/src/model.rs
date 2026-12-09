@@ -217,6 +217,31 @@ pub enum ColorMode {
     Dark,
 }
 
+/// The small illustration on the connection screen. `Auto` (the default) is
+/// the one that goes with the theme: the cyber girl for the anime theme,
+/// none for the others; the other values are the user's choice.
+#[derive(Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum Mascot {
+    #[default]
+    Auto,
+    None,
+    Cyber,
+    Chibi,
+}
+
+impl<'de> Deserialize<'de> for Mascot {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            Some("none") => Self::None,
+            Some("cyber") => Self::Cyber,
+            Some("chibi") => Self::Chibi,
+            _ => Self::Auto,
+        })
+    }
+}
+
 /// An unknown value (a newer version's theme, a hand edit) falls back to the
 /// default instead of making the whole state unreadable.
 impl<'de> Deserialize<'de> for Theme {
@@ -368,6 +393,8 @@ pub struct Settings {
     pub theme: Theme,
     /// Day, night or the system's.
     pub color_mode: ColorMode,
+    /// The illustration on the connection screen.
+    pub mascot: Mascot,
     /// Server delay test method: `Http` (real HTTP 204 through proxy) or `Tcp` (TCP handshake RTT).
     #[serde(default)]
     pub delay_test_mode: DelayTestMode,
@@ -489,6 +516,7 @@ impl Default for Settings {
             locale: None,
             theme: Theme::default(),
             color_mode: ColorMode::default(),
+            mascot: Mascot::default(),
             delay_test_mode: DelayTestMode::Http,
             probe_url: default_probe_url(),
             tls_fragment: false,
@@ -528,19 +556,22 @@ mod theme_tests {
         let settings: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(settings.theme, Theme::Classic);
         assert_eq!(settings.color_mode, ColorMode::System);
+        assert_eq!(settings.mascot, Mascot::Auto);
     }
 
     #[test]
     fn unknown_theme_values_fall_back() {
-        let settings: Settings = serde_json::from_str(r#"{"theme":"retro","colorMode":7}"#).unwrap();
+        let settings: Settings = serde_json::from_str(r#"{"theme":"retro","colorMode":7,"mascot":"dragon"}"#).unwrap();
+        assert_eq!(settings.mascot, Mascot::Auto);
         assert_eq!(settings.theme, Theme::Classic);
         assert_eq!(settings.color_mode, ColorMode::System);
     }
 
     #[test]
     fn theme_and_mode_round_trip() {
-        let settings = Settings { theme: Theme::Anime, color_mode: ColorMode::Dark, ..Settings::default() };
+        let settings = Settings { theme: Theme::Anime, color_mode: ColorMode::Dark, mascot: Mascot::Chibi, ..Settings::default() };
         let json = serde_json::to_value(&settings).unwrap();
+        assert_eq!(json["mascot"], "chibi");
         assert_eq!(json["theme"], "anime");
         assert_eq!(json["colorMode"], "dark");
         let back: Settings = serde_json::from_value(json).unwrap();
