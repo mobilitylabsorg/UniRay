@@ -305,6 +305,27 @@ fn xray_accepts_generated_configs() {
         checked += 2;
     }
 
+    // Two networks that share address space and domains: their rules are
+    // ordered by specificity (one rule and one DNS server per route/domain).
+    let nested: Vec<config::Corp> = [("10.0.0.0/8", "domain:corp.test", "10.0.0.53"), ("10.5.0.0/16", "full:vpn.corp.test", "10.5.0.53")]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (route, domain, dns))| config::Corp {
+            engine: config::Engine { port: 28120 + index as u16, bypass: Vec::new(), ..corp_engine.clone() },
+            routes: vec![route.into()],
+            domains: vec![domain.into()],
+            dns: vec![dns.parse().unwrap()],
+            front: None,
+            host: None,
+        })
+        .collect();
+    for (runtime_index, runtime) in runtimes.iter().enumerate() {
+        let runtime = Runtime { corps: nested.clone(), ..runtime.clone() };
+        let built = build(&servers[0], &settings[1], &runtime).unwrap();
+        xray_accepts(&xray, &dir, &format!("nested corporate networks (runtime #{runtime_index})"), &built.config);
+        checked += 1;
+    }
+
     let refs: Vec<&Server> = servers.iter().collect();
     let ports: Vec<u16> = (0..refs.len() as u16).map(|index| 29000 + index).collect();
     xray_accepts(&xray, &dir, "delay probe", &build_probe(&refs, &ports, &Settings::default()).unwrap());

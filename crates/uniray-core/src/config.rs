@@ -782,6 +782,13 @@ fn apply_corps(config: &mut Value, settings: &Settings, corps: &[Corp], main: Op
         return;
     }
     let mut new_outbounds = Vec::new();
+    // Networks that share addresses or domains: the more specific route or
+    // domain must win whichever network is first in the list, so their rules
+    // are put in that order after the loop instead of network by network.
+    let contended = corps.iter().enumerate().any(|(at, a)| corps[at + 1..].iter().any(|b| !crate::corp::conflicts(a, b).is_empty()));
+    let mut by_route: Vec<(u8, Value)> = Vec::new();
+    let mut by_domain: Vec<(usize, Value)> = Vec::new();
+    let mut dns_by_domain: Vec<(usize, Value)> = Vec::new();
     let mut rules: Vec<Value> = corps.iter().flat_map(|corp| &corp.engine.bypass)
         .map(|bypass| bypass_rule(bypass, direct)).collect();
     let mut dns_servers = Vec::new();
@@ -829,6 +836,20 @@ fn apply_corps(config: &mut Value, settings: &Settings, corps: &[Corp], main: Op
             let servers: Vec<String> = corp.dns.iter().map(|ip| format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 })).collect();
             rules.push(json!({ "inboundTag": [dns_tag], "ip": servers, "outboundTag": tag }));
         }
+        if contended {
+            for route in &corp.routes {
+                let len = crate::routes::parse_cidr(route).map_or(0, |(_, len)| len);
+                by_route.push((len, json!({ "ip": [route], "outboundTag": tag })));
+            }
+            for domain in &corp.domains {
+                let rank = domain_rank(domain);
+                by_domain.push((rank, json!({ "domain": [domain], "outboundTag": tag })));
+                for ip in &corp.dns {
+                    dns_by_domain.push((rank, json!({ "address": ip.to_string(), "domains": [domain], "skipFallback": true })));
+                }
+            }
+            continue;
+        }
         if !corp.routes.is_empty() {
             rules.push(json!({ "ip": corp.routes, "outboundTag": tag }));
         }
@@ -841,6 +862,14 @@ fn apply_corps(config: &mut Value, settings: &Settings, corps: &[Corp], main: Op
             }
         }
     }
+
+    // Stable: of equally specific ones the first network keeps what it had.
+    by_route.sort_by_key(|(len, _)| std::cmp::Reverse(*len));
+    by_domain.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
+    dns_by_domain.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
+    rules.extend(by_route.into_iter().map(|(_, rule)| rule));
+    rules.extend(by_domain.into_iter().map(|(_, rule)| rule));
+    dns_servers.extend(dns_by_domain.into_iter().map(|(_, server)| server));
 
     if let Some(outbounds) = config["outbounds"].as_array_mut() {
         let fragment_missing = new_outbounds.iter().any(|outbound| outbound["streamSettings"]["sockopt"]["dialerProxy"] == TAG_FRAGMENT)
@@ -863,6 +892,16 @@ fn apply_corps(config: &mut Value, settings: &Settings, corps: &[Corp], main: Op
         if let Some(servers) = servers.as_array_mut() {
             servers.splice(0..0, dns_servers);
         }
+    }
+}
+
+/// How specific a domain matcher is: a `full:` name beats any `domain:`, and a
+/// longer `domain:` is inside a shorter one.
+fn domain_rank(matcher: &str) -> usize {
+    match matcher.split_once(':') {
+        Some(("full", _)) => usize::MAX,
+        Some((_, value)) => value.len(),
+        None => matcher.len(),
     }
 }
 
