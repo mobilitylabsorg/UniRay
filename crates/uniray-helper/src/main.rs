@@ -36,6 +36,8 @@
 
 #[cfg(target_os = "macos")]
 mod kill_switch;
+#[cfg(any(windows, test))]
+mod kill_switch_windows;
 
 #[cfg(target_os = "macos")]
 mod macos_broker;
@@ -193,7 +195,7 @@ mod unix {
             _ => {
                 eprintln!(
                     "usage: uniray-helper <xray> <config.json> <asset dir> [<GUI pid> <stop file> <log file>] \
-                     [--engine <engine> <mode> <config>]..."
+                     [--kill-switch <policy.json>] [--engine <engine> <mode> <config>]..."
                 );
                 return ExitCode::from(2);
             }
@@ -785,11 +787,24 @@ mod windows {
 
     pub fn run() -> ExitCode {
         let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+        if args.len() == 1 && args[0] == "--release-kill-switch" {
+            return match crate::kill_switch_windows::release() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    crate::kill_switch_windows::log_error(&format!("release: {err}"));
+                    ExitCode::FAILURE
+                }
+            };
+        }
         let (args, engines) = super::split_engines(&args);
+        let (args, policy) = match args {
+            [base @ .., flag, path] if flag == "--kill-switch" => (base, Some(PathBuf::from(path))),
+            base => (base, None),
+        };
         let [xray, config, assets, gui_pid, stop_file, log_file] = args else {
             eprintln!(
                 "usage: uniray-helper <xray> <config.json> <asset dir> <GUI pid> <stop file> <log file> \
-                 [--engine <engine> <mode> <config>]..."
+                 [--kill-switch <policy.json>] [--engine <engine> <mode> <config>]..."
             );
             return ExitCode::from(2);
         };
@@ -804,6 +819,18 @@ mod windows {
                 eprintln!("uniray-helper: cannot create the log file: {err}");
                 return ExitCode::FAILURE;
             }
+        };
+        // Parsed before Xray starts so a malformed policy fails fast; the
+        // rules themselves wait for the Wintun adapter Xray creates.
+        let mut kill_switch = match policy {
+            Some(path) => match crate::kill_switch_windows::Pending::load(&path) {
+                Ok(pending) => Some(pending),
+                Err(err) => {
+                    let _ = writeln!(&output, "uniray-helper: cannot arm Kill Switch: {err}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => None,
         };
         let probe = match super::windows_tun_dns::Probe::from_config(Path::new(config)) {
             Ok(probe) => probe,
@@ -859,7 +886,7 @@ mod windows {
             gui.is_null() || unsafe { WaitForSingleObject(gui, 0) } != WAIT_OBJECT_0
         };
 
-        let dns_deadline = Instant::now() + DNS_TIMEOUT;
+        let mut dns_deadline = Instant::now() + DNS_TIMEOUT;
         let mut dns_ready = false;
         let code = loop {
             match child.try_wait() {
@@ -874,6 +901,22 @@ mod windows {
                 let _ = child.kill();
                 let _ = child.wait();
                 break u8::from(engine_gone);
+            }
+            if let Some(pending) = kill_switch.as_mut() {
+                if !pending.is_armed() {
+                    match pending.try_arm() {
+                        // PowerShell may take a while on its first run; the
+                        // DNS probe deserves a fresh window after the arming.
+                        Ok(true) => dns_deadline = Instant::now() + DNS_TIMEOUT,
+                        Ok(false) => {}
+                        Err(err) => {
+                            let _ = writeln!(&helper_log, "uniray-helper: cannot arm Kill Switch: {err}");
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break 1;
+                        }
+                    }
+                }
             }
             if !dns_ready {
                 match probe.check() {

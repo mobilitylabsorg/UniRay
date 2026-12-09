@@ -1,6 +1,7 @@
-//! macOS TUN transport exceptions. The privileged helper accepts only a
-//! numeric interface unit, the tunnel's gateway CIDRs and socket addresses,
-//! never PF syntax from a profile.
+//! TUN transport exceptions for the Kill Switch: a PF anchor on macOS and
+//! Windows Firewall rules on Windows. The privileged helper accepts only the
+//! tunnel interface, its gateway CIDRs and socket addresses, never rules from
+//! a profile.
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -10,10 +11,27 @@ use crate::error::{CmdError, CmdResult};
 use crate::state::write_private;
 use serde_json::Value;
 
+#[cfg(target_os = "macos")]
 pub fn armed() -> bool {
     Path::new("/var/run/dev.uniray.fork.pf-token").exists()
 }
 
+/// The helper leaves this file while the Windows firewall rules are active.
+/// Keep in sync with `crates/uniray-helper/src/kill_switch_windows.rs`.
+#[cfg(windows)]
+fn state_path() -> PathBuf {
+    let base = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    base.join("UniRay Alpha").join("kill-switch.json")
+}
+
+#[cfg(windows)]
+pub fn armed() -> bool {
+    state_path().exists()
+}
+
+#[cfg(target_os = "macos")]
 pub async fn release(helper: PathBuf) -> CmdResult<()> {
     use super::elevated::{LaunchError, Process};
 
@@ -27,6 +45,37 @@ pub async fn release(helper: PathBuf) -> CmdResult<()> {
             LaunchError::Cancelled => CmdError::new("elevationCancelled", "administrator rights were not granted"),
             LaunchError::Failed(message) => CmdError::core(format!("Kill Switch: {message}")),
         })
+}
+
+/// The release is a one-shot elevated run of the helper, so it needs the UAC
+/// prompt just like arming the tunnel does.
+#[cfg(windows)]
+pub async fn release(helper: PathBuf) -> CmdResult<()> {
+    use super::elevated::{LaunchError, Process};
+
+    if !armed() {
+        return Ok(());
+    }
+    tokio::task::spawn_blocking(move || {
+        let args = [std::ffi::OsStr::new("--release-kill-switch")];
+        let process = Process::launch(&helper, &args)?;
+        if !process.wait(Some(180_000)) {
+            process.terminate();
+            return Err(LaunchError::Failed("the helper did not finish releasing the Kill Switch".into()));
+        }
+        match process.exit_code() {
+            Some(0) => Ok(()),
+            _ => Err(LaunchError::Failed(
+                "the release failed; see %ProgramData%\\UniRay Alpha\\kill-switch.log".into(),
+            )),
+        }
+    })
+    .await
+    .map_err(|err| CmdError::core(err.to_string()))?
+    .map_err(|err| match err {
+        LaunchError::Cancelled => CmdError::new("elevationCancelled", "administrator rights were not granted"),
+        LaunchError::Failed(message) => CmdError::core(format!("Kill Switch: {message}")),
+    })
 }
 
 fn endpoint(settings: &Value) -> Option<(String, u16)> {

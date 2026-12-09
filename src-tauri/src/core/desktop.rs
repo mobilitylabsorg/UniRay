@@ -133,7 +133,7 @@ impl Running {
         let config_bytes = serde_json::to_vec(&built.config).map_err(|err| CmdError::core(err.to_string()))?;
         write_private(&config_path, &config_bytes).map_err(CmdError::io)?;
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let policy = if settings.kill_switch {
             if !tun { return Err(CmdError::core("Kill Switch requires TUN mode")); }
             let peers = runtime.engines().flat_map(|engine| engine.bypass.iter().map(|bypass| bypass.addr)).collect();
@@ -145,7 +145,7 @@ impl Running {
             if super::kill_switch::armed() { return Err(CmdError::core("Disable the active Kill Switch in Settings first")); }
             None
         };
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         let policy: Option<std::path::PathBuf> = None;
         let log_mark = logs::mark();
         let (stop, supervisor, mut exited, tailer, engine_children) =

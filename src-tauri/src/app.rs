@@ -162,9 +162,9 @@ pub fn snapshot(app: &AppHandle) -> Snapshot {
         features: crate::edition::FEATURES,
         corps: store.data.corps.iter().map(crate::corp::CorpView::of).collect(),
         corp_available: crate::corp::available(app),
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         kill_switch_armed: crate::core::kill_switch::armed(),
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         kill_switch_armed: false,
         corp_kinds: crate::corp::kinds(app),
     }
