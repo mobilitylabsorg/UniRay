@@ -14,6 +14,12 @@ pub struct Probe {
     server: IpAddr,
 }
 
+/// The Wintun adapter Xray creates for the tunnel is present.
+#[cfg(windows)]
+pub(crate) fn adapter_exists(name: &str) -> bool {
+    interface_index(name).is_ok()
+}
+
 impl Probe {
     #[cfg(windows)]
     pub fn from_config(path: &Path) -> io::Result<Self> {

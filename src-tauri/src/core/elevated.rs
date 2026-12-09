@@ -49,7 +49,7 @@ mod process {
     use std::path::Path;
 
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, WAIT_OBJECT_0};
-    use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject, INFINITE};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, TerminateProcess, WaitForSingleObject, INFINITE};
     use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
@@ -114,6 +114,13 @@ mod process {
             unsafe {
                 TerminateProcess(self.0 as _, 1);
             }
+        }
+
+        /// The exit code, once `wait` has reported the end.
+        pub fn exit_code(&self) -> Option<u32> {
+            let mut code = 0u32;
+            // SAFETY: a process handle owned by `self`.
+            (unsafe { GetExitCodeProcess(self.0 as _, &mut code) } != 0).then_some(code)
         }
     }
 

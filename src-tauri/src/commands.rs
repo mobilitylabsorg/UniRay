@@ -165,14 +165,14 @@ pub async fn save_settings(app: AppHandle, mut settings: Settings) -> CmdResult<
 // Only the explicit switch can change this machine's firewall preference.
 fn preserve_kill_switch(next: &mut Settings, current: &Settings) {
     next.kill_switch = current.kill_switch;
-    if cfg!(target_os = "macos") && current.kill_switch {
+    if cfg!(any(target_os = "macos", windows)) && current.kill_switch {
         next.mode = uniray_core::model::Mode::Tun;
     }
 }
 
 #[tauri::command]
 pub async fn set_kill_switch(app: AppHandle, enabled: bool) -> CmdResult<()> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     {
         let state = app.state::<App>();
         {
@@ -190,10 +190,10 @@ pub async fn set_kill_switch(app: AppHandle, enabled: bool) -> CmdResult<()> {
         emit_state(&app);
         core::reconnect_if_connected(&app).await
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = (app, enabled);
-        Err(CmdError::new("unsupported", "Kill Switch requires macOS"))
+        Err(CmdError::new("unsupported", "Kill Switch is not available on this platform"))
     }
 }
 
