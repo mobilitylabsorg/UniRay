@@ -64,6 +64,8 @@ const en: typeof ru = {
     speedUp: "Upload",
     routesLabel: "Routing",
     trafficTo: "Where the traffic goes",
+    subtitle: "One server for the internet and as many work networks as you need",
+    killShort: "Kill Switch",
   },
   servers: {
     title: "Servers",
@@ -118,6 +120,12 @@ const en: typeof ru = {
     all: "All {n}",
     testAllShort: "Test all",
     back: "Back",
+    mine: "Mine",
+    groupFilter: "Server groups",
+    now: "Selected",
+    nowConnected: "Connected now",
+    collapseAll: "Collapse all",
+    expandAll: "Expand all",
   },
   routing: {
     title: "Routing",

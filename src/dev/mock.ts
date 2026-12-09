@@ -1,7 +1,7 @@
 // Development only (imported behind `import.meta.env.DEV` in main.ts, so it is
 // never part of a production build): a stand-in for the Tauri backend, so the
 // UI can be looked at in a plain browser. `?tv=1` shows the Android TV layout,
-// `?empty=1` a first start without servers.
+// `?empty=1` a first start without servers, `?theme=gamer|anime`, `?mode=light|dark`, `?lang=en`, `?off=1` disconnected, `?subs=4` four subscriptions and some servers of your own.
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
 
@@ -28,6 +28,29 @@ const SERVERS: Snapshot["servers"] = [
   delayMs: delay as number,
 }));
 
+const SUBS = Number(params.get("subs") ?? 1);
+const subscriptions: Snapshot["subscriptions"] = Array.from({ length: SUBS }, (_, n) => ({
+  id: n === 0 ? "sub" : `sub${n}`,
+  name: ["Моя подписка", "Резерв", "Работа", "Друзья", "Тест"][n] ?? `Подписка ${n + 1}`,
+  url: "https://example.test/sub",
+  updatedAt: now() - 600 * (n + 1),
+  updateIntervalHours: 12,
+  userInfo: { upload: 2e9, download: (18 - n * 4) * 1e9, total: 100e9, expire: now() + 86400 * (20 + n) },
+  hwidActive: n === 0,
+  supportUrl: null,
+  webPageUrl: null,
+  announce: null,
+  lastError: null,
+}));
+const servers: Snapshot["servers"] = SUBS > 1
+  ? [
+      ...SERVERS.slice(0, 2).map((server) => ({ ...server, id: `own-${server.id}`, subscriptionId: null, name: `🇸🇪 Свой ${server.id}` })),
+      ...subscriptions.flatMap((sub, n) =>
+        SERVERS.map((server, k) => ({ ...server, id: n === 0 ? server.id : `${sub.id}-${server.id}`, subscriptionId: sub.id, delayMs: k === 3 ? -1 : 40 + n * 17 + k * 23 })),
+      ),
+    ]
+  : SERVERS;
+
 const settings = {
   mode: "tun",
   mixedPort: 10808,
@@ -52,10 +75,10 @@ const settings = {
   keepAwake: false,
   blockAds: false,
   autoUpdateHours: 12,
-  selectedServer: "ams",
+  selectedServer: SUBS > 1 ? "sub2-hel" : "ams",
   locale: params.get("lang"),
-  theme: "classic",
-  colorMode: "system",
+  theme: params.get("theme") ?? "classic",
+  colorMode: params.get("mode") ?? "system",
   delayTestMode: "http",
   probeUrl: "http://cp.cloudflare.com/generate_204",
   tlsFragment: false,
@@ -100,14 +123,12 @@ const corp = (id: string, name: string) => ({
 
 const connected = params.get("off") === null;
 const snapshot = {
-  servers: params.has("empty") ? [] : SERVERS,
-  subscriptions: params.has("empty")
-    ? []
-    : [{ id: "sub", name: "Моя подписка", url: "https://example.test/sub", updatedAt: now() - 600, updateIntervalHours: 12, userInfo: { upload: 2e9, download: 18e9, total: 100e9, expire: now() + 86400 * 20 }, hwidActive: true, supportUrl: null, webPageUrl: null, announce: null, lastError: null }],
+  servers: params.has("empty") ? [] : servers,
+  subscriptions: params.has("empty") ? [] : subscriptions,
   settings,
   connection: {
     status: connected ? "connected" : "disconnected",
-    serverId: connected ? "ams" : null,
+    serverId: connected ? (SUBS > 1 ? "sub2-hel" : "ams") : null,
     mode: "tun",
     since: connected ? now() - 2537 : null,
     error: null,

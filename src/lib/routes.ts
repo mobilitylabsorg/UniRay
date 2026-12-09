@@ -28,3 +28,5 @@ export function presetOf(routes: Routes): RoutingPreset {
     }) ?? "custom"
   );
 }
+
+export const DEFAULT_ROUTES: Routes = { local: "direct", ru: "proxy", global: "proxy" };

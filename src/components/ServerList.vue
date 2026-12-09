@@ -1,16 +1,28 @@
 <script setup lang="ts">
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { computed, ref, watch } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 
 import { api, type Server, type Subscription } from "../lib/api";
 import { formatBytes, formatDate, formatDateTime } from "../lib/format";
+import {
+  anyOpen,
+  bestPing,
+  isOpen,
+  MANUAL,
+  prune,
+  setAll,
+  validChip,
+  visibleGroups,
+  withCollapsed,
+  type GroupMeta,
+  type OpenContext,
+} from "../lib/serverGroups";
 import { dedupeParts, nameLine, parseServerName, protocolName, type ServerName } from "../lib/serverName";
 import { useAppStore } from "../stores/app";
 import AppIcon from "./AppIcon.vue";
 import ImportDialog from "./ImportDialog.vue";
 import ModalSheet from "./ModalSheet.vue";
-import ServerAvatar from "./ServerAvatar.vue";
 import ServerTitle from "./ServerTitle.vue";
 import ShareDialog from "./ShareDialog.vue";
 
@@ -107,28 +119,95 @@ function sortServers(list: Server[]): Server[] {
   return filtered;
 }
 
-interface Group {
+interface Group extends GroupMeta {
   subscription: Subscription | null;
+  /** The servers that pass the search and the filter. */
   servers: Server[];
-  total: number;
+  /** The best ping of the whole group. */
+  best: number | null;
+  name: string;
 }
 
 const filtering = computed(() => searchQuery.value.trim() !== "" || activeFilter.value !== "all");
 
 /** Manually added servers first, then one group per subscription. */
-const groups = computed<Group[]>(() => {
-  const manualAll = store.servers.filter((server) => !server.subscriptionId);
-  const manual = sortServers(manualAll);
-  const result: Group[] = manual.length > 0 ? [{ subscription: null, servers: manual, total: manualAll.length }] : [];
-  for (const subscription of store.subscriptions) {
-    const all = store.servers.filter((server) => server.subscriptionId === subscription.id);
+const allGroups = computed<Group[]>(() => {
+  const make = (id: string, subscription: Subscription | null, all: Server[], name: string): Group => {
     const servers = sortServers(all);
-    if (servers.length > 0 || !filtering.value) {
-      result.push({ subscription, servers, total: all.length });
-    }
+    return { id, subscription, servers, total: all.length, matches: servers.length, best: bestPing(all.map((server) => server.delayMs)), name };
+  };
+  const manual = store.servers.filter((server) => !server.subscriptionId);
+  const result: Group[] = manual.length > 0 ? [make(MANUAL, null, manual, t("servers.manual"))] : [];
+  for (const subscription of store.subscriptions) {
+    result.push(make(subscription.id, subscription, store.servers.filter((server) => server.subscriptionId === subscription.id), subscription.name));
   }
   return result;
 });
+
+/** The group chips: all, then each group; none with a single group. */
+const chip = ref("all");
+const groupChips = computed(() =>
+  allGroups.value.length > 1
+    ? [{ id: "all", label: t("servers.filterAll") }, ...allGroups.value.map((group) => ({ id: group.id, label: group.id === MANUAL ? t("servers.mine") : group.name }))]
+    : [],
+);
+watch(allGroups, (next) => {
+  chip.value = validChip(chip.value, next);
+  const pruned = prune(store.groupsCollapsed, next);
+  if (Object.keys(pruned).length !== Object.keys(store.groupsCollapsed).length) store.setGroupsCollapsed(pruned);
+});
+
+const groups = computed(() => visibleGroups(allGroups.value, chip.value, filtering.value));
+
+/** The group the selected server is in. */
+const selectedGroup = computed(() => {
+  const server = store.selectedServer;
+  return server ? (server.subscriptionId ?? MANUAL) : null;
+});
+const openContext = computed<OpenContext>(() => ({
+  groupCount: allGroups.value.length,
+  selectedGroup: selectedGroup.value,
+  collapsed: store.groupsCollapsed,
+  chip: chip.value,
+  filtering: filtering.value,
+}));
+const open = (group: Group) => isOpen(group, openContext.value);
+const anyGroupOpen = computed(() => anyOpen(groups.value, openContext.value));
+
+function toggleGroup(group: Group, value = open(group)) {
+  // The click closes an open group and opens a closed one; while a search
+  // or a chip decides, the choice is saved for when it is gone.
+  store.setGroupsCollapsed(withCollapsed(store.groupsCollapsed, group.id, value));
+}
+function toggleAll() {
+  chip.value = "all";
+  store.setGroupsCollapsed(setAll(allGroups.value, anyGroupOpen.value));
+}
+/** Left closes a group, Right opens it (the D-pad, the keyboard). */
+function onHeaderKey(event: KeyboardEvent, group: Group) {
+  const isOpenNow = open(group);
+  if ((event.key === "ArrowLeft" && isOpenNow) || (event.key === "ArrowRight" && !isOpenNow)) {
+    event.preventDefault();
+    event.stopPropagation();
+    toggleGroup(group, event.key === "ArrowLeft");
+  }
+}
+
+/** The "now" row: to the selected server, opening its group. */
+const current = computed(() => store.selectedServer);
+async function showCurrent() {
+  const server = current.value;
+  if (!server) return;
+  const id = server.subscriptionId ?? MANUAL;
+  searchQuery.value = "";
+  activeFilter.value = "all";
+  if (chip.value !== "all" && chip.value !== id) chip.value = "all";
+  store.setGroupsCollapsed(withCollapsed(store.groupsCollapsed, id, false));
+  await nextTick();
+  const row = document.getElementById(`server-${server.id}`);
+  row?.scrollIntoView({ block: "center", behavior: "smooth" });
+  row?.querySelector<HTMLElement>("button")?.focus({ preventScroll: true });
+}
 
 const fastestServer = computed<Server | null>(() => {
   const alive = store.servers.filter((s) => s.delayMs !== null && s.delayMs > 0);
@@ -231,32 +310,70 @@ async function confirm() {
 </script>
 
 <template>
-  <section id="server-list" class="list" :class="{ wide: store.wide && !standalone }">
-    <div class="list-head">
-      <h1>{{ t("servers.title") }}</h1>
+  <section id="server-list" class="panel list" :class="{ standalone }">
+    <div class="panel-head list-head">
+      <h2 class="panel-title">{{ t("servers.title") }}</h2>
+      <button
+        v-if="allGroups.length > 1"
+        class="btn-outline"
+        :aria-label="anyGroupOpen ? t('servers.collapseAll') : t('servers.expandAll')"
+        :title="anyGroupOpen ? t('servers.collapseAll') : t('servers.expandAll')"
+        @click="toggleAll"
+      >
+        <AppIcon :name="anyGroupOpen ? 'collapse' : 'expand'" :size="16" />
+        <span class="max-[560px]:hidden">{{ anyGroupOpen ? t("servers.collapseAll") : t("servers.expandAll") }}</span>
+      </button>
       <button
         v-if="store.subscriptions.length > 1"
-        class="btn btn-quiet"
+        class="btn-outline"
         :disabled="updatingAll"
         :aria-label="t('servers.updateAll')"
         :title="t('servers.updateAll')"
         @click="updateAll"
       >
-        <AppIcon name="refresh" :size="20" :class="updatingAll ? 'animate-spin' : ''" />
+        <AppIcon name="refresh" :size="16" :class="updatingAll ? 'animate-spin' : ''" />
         <span class="max-[560px]:hidden">{{ t("servers.updateAll") }}</span>
       </button>
       <button
-        class="btn btn-quiet"
+        class="btn-outline"
         :disabled="testing || store.servers.length === 0"
         :aria-label="t('servers.testAll')"
         :title="t('servers.testAll')"
         @click="testAll"
       >
-        <AppIcon name="zap" :size="20" :class="testing ? 'animate-pulse' : ''" />
-        <span class="max-[380px]:hidden">{{ testing ? t("servers.testing") : t("servers.test") }}</span>
+        <AppIcon name="zap" :size="16" :class="testing ? 'animate-pulse' : ''" />
+        <span class="max-[380px]:hidden">{{ testing ? t("servers.testing") : t("servers.testAllShort") }}</span>
       </button>
-      <button class="btn btn-primary" @click="importing = true">
-        <AppIcon name="plus" :size="20" />{{ t("servers.import") }}
+      <button class="btn-outline add" @click="importing = true">
+        <AppIcon name="plus" :size="16" />{{ t("servers.import") }}
+      </button>
+    </div>
+
+    <!-- The chosen server, pinned: one tap to its group. -->
+    <button v-if="current" type="button" class="now" @click="showCurrent">
+      <span class="dot on" aria-hidden="true" />
+      <span class="body">
+        <span class="now-label">{{ store.vpnOn ? t("servers.nowConnected") : t("servers.now") }}</span>
+        <span class="row-title"><ServerTitle :name="nameOf(current)" /></span>
+      </span>
+      <span v-if="current.delayMs !== null" class="ping tabular-nums" :class="current.delayMs < 0 ? 'text-danger' : delayClass(current.delayMs)">
+        {{ current.delayMs < 0 ? t("servers.timeout") : `${current.delayMs} ${t("servers.ms")}` }}
+      </span>
+      <AppIcon name="down" :size="16" class="shrink-0 text-muted" />
+    </button>
+
+    <div v-if="groupChips.length" class="chips" role="radiogroup" :aria-label="t('servers.groupFilter')">
+      <button
+        v-for="item in groupChips"
+        :key="item.id"
+        type="button"
+        role="radio"
+        :aria-checked="chip === item.id"
+        class="chip"
+        :class="{ on: chip === item.id }"
+        @click="chip = item.id"
+      >
+        {{ item.label }}
       </button>
     </div>
 
@@ -315,12 +432,25 @@ async function confirm() {
     </div>
     <p v-else-if="groups.length === 0" class="text-muted">{{ t("servers.nothingFound") }}</p>
 
-    <section v-for="group in groups" :key="group.subscription?.id ?? 'manual'" class="group">
-      <template v-if="group.subscription">
-        <div class="group-head">
-          <h2 class="name">
-            <span class="truncate">{{ group.subscription.name }}</span><span class="count">{{ group.total }}</span>
-          </h2>
+    <section v-for="group in groups" :id="`group-${group.id}`" :key="group.id" class="group">
+      <!-- The header stays at the top while its group scrolls; it is one
+           button (chevron, name, count, best ping) with the group's actions
+           beside it. -->
+      <div class="group-head" :class="{ shut: !open(group) }">
+        <button
+          type="button"
+          class="toggle"
+          :aria-expanded="open(group)"
+          :aria-controls="`rows-${group.id}`"
+          @click="toggleGroup(group)"
+          @keydown="onHeaderKey($event, group)"
+        >
+          <AppIcon name="chevron" :size="16" class="chev" :class="{ turned: open(group) }" />
+          <h2 class="name"><span class="truncate">{{ group.name }}</span></h2>
+          <span class="count">{{ group.total }}</span>
+          <span v-if="group.best !== null" class="best-ping tabular-nums" :class="delayClass(group.best)">{{ group.best }} {{ t("servers.ms") }}</span>
+        </button>
+        <template v-if="group.subscription">
           <button
             v-if="group.subscription.supportUrl"
             class="icon-btn"
@@ -347,7 +477,10 @@ async function confirm() {
           >
             <AppIcon name="trash" :size="16" />
           </button>
-        </div>
+        </template>
+      </div>
+      <div v-show="open(group)" :id="`rows-${group.id}`">
+        <template v-if="group.subscription">
         <div class="sub-meta">
           <span v-if="usage(group.subscription)">{{ usage(group.subscription) }}</span>
           <span v-if="usedShare(group.subscription) !== null" class="bar" aria-hidden="true">
@@ -368,15 +501,10 @@ async function confirm() {
             <AppIcon name="alert" :size="14" class="mt-0.5 shrink-0" />{{ group.subscription.lastError }}
           </p>
         </Transition>
-      </template>
-      <div v-else class="group-head">
-        <h2 class="name">
-          <span class="truncate">{{ t("servers.manual") }}</span><span class="count">{{ group.total }}</span>
-        </h2>
-      </div>
+        </template>
 
-      <TransitionGroup tag="ul" name="list" class="rows" role="radiogroup" :aria-label="group.subscription?.name ?? t('servers.manual')">
-        <li v-for="server in group.servers" :key="server.id" class="server" :class="{ sel: server.id === selectedId }" :title="server.name">
+      <TransitionGroup tag="ul" name="list" class="rows" role="radiogroup" :aria-label="group.name">
+        <li v-for="server in group.servers" :id="`server-${server.id}`" :key="server.id" class="server" :class="{ sel: server.id === selectedId }" :title="server.name">
           <button
             role="radio"
             :aria-checked="server.id === selectedId"
@@ -384,7 +512,7 @@ async function confirm() {
             class="row-main"
             @click="select(server)"
           >
-            <ServerAvatar :name="nameOf(server)" />
+            <span class="dot" aria-hidden="true" />
             <span class="body">
               <span class="row-title"><ServerTitle :name="nameOf(server)" /></span>
               <span class="row-sub">
@@ -418,6 +546,7 @@ async function confirm() {
         </li>
         <li v-if="group.servers.length === 0" key="empty" class="text-muted">{{ t("servers.empty") }}</li>
       </TransitionGroup>
+      </div>
     </section>
 
     <Transition name="sheet">
@@ -439,51 +568,39 @@ async function confirm() {
 </template>
 
 <style scoped>
-/* Sizes follow the approved mock (px / 16 = rem). */
 .list {
-  /* rem, not the body's 15px, so that a TV scales the text too. */
+  /* The text of rows scales with the root, a TV's too. */
   font-size: 0.9375rem;
-  /* Scrolled to, the list starts under a phone's mini bar. */
-  scroll-margin-top: 3.625rem;
+  /* Scrolled to, the list starts under the top edge. */
+  scroll-margin-top: 1rem;
   container-type: inline-size;
-  padding: 1.5rem 1rem 1.75rem;
 }
-
 .list-head {
-  display: flex;
-  align-items: center;
-  gap: 0.625rem;
-  margin-bottom: 1.375rem;
+  flex-wrap: wrap;
 }
-.list-head h1 {
+.list-head .panel-title {
   flex: 1;
   min-width: 0;
-  margin: 0;
-  font-size: 1.6875rem;
-  font-weight: 700;
-  letter-spacing: -0.02em;
 }
-.list-head .btn {
-  padding-inline: 1rem;
-  border-radius: 0.6875rem;
-  font-size: 0.9375rem;
+.add {
+  color: var(--color-accent);
 }
 
 .toolbar {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.625rem;
-  margin-bottom: 1rem;
+  gap: 0.5rem;
+  padding: 0.25rem 0.5rem 0.5rem;
 }
 .search {
   display: flex;
-  flex-basis: 100%;
+  flex: 1 1 12rem;
   align-items: center;
   gap: 0.5rem;
   height: 2.75rem;
-  padding: 0 0.875rem;
+  padding: 0 0.75rem;
   border: 1px solid var(--color-line);
-  border-radius: 0.75rem;
+  border-radius: var(--radius-xl);
   background: var(--color-surface);
   color: var(--color-muted);
 }
@@ -504,19 +621,20 @@ async function confirm() {
 .search .clear {
   display: grid;
   place-items: center;
-  width: 1.75rem;
-  height: 1.75rem;
-  border-radius: 0.5rem;
+  width: 2.75rem;
+  height: 2.75rem;
+  margin-right: -0.75rem;
+  border-radius: var(--radius-lg);
 }
 .search .clear:hover {
   color: var(--color-ink);
 }
 .sort {
-  flex: 1;
+  flex: none;
   height: 2.75rem;
   padding: 0 0.625rem;
   border: 1px solid var(--color-line);
-  border-radius: 0.6875rem;
+  border-radius: var(--radius-xl);
   background: var(--color-surface);
   color: var(--color-ink);
 }
@@ -525,10 +643,11 @@ async function confirm() {
   display: flex;
   flex-wrap: wrap;
   gap: 0.375rem;
-  margin-bottom: 1.125rem;
+  padding: 0 0.5rem 0.5rem;
 }
 .chip {
-  padding: 0.375rem 0.8125rem;
+  min-height: 2.75rem;
+  padding: 0 0.875rem;
   border-radius: 999px;
   color: var(--color-muted);
   font-size: 0.8125rem;
@@ -547,13 +666,15 @@ async function confirm() {
   flex-wrap: wrap;
   align-items: center;
   gap: 0.125rem 0.625rem;
-  margin: 0 0.25rem 1.5rem;
+  margin: 0 0.625rem 0.5rem;
   font-size: 0.875rem;
 }
 .best .pick {
-  border-radius: 0.375rem;
+  min-height: 2.75rem;
+  padding: 0 0.5rem;
+  border-radius: var(--radius-md);
   color: var(--color-accent);
-  font-weight: 500;
+  font-weight: 600;
 }
 .best .pick:hover {
   text-decoration: underline;
@@ -564,42 +685,109 @@ async function confirm() {
   flex-direction: column;
   align-items: center;
   gap: 0.5rem;
-  padding: 3rem 1.5rem;
+  margin: 0.5rem;
+  padding: 2.5rem 1.5rem;
   text-align: center;
 }
 
-.group {
-  margin-bottom: 2.25rem;
-}
-.group-head {
+.now {
   display: flex;
   align-items: center;
-  gap: 0.5rem;
-  padding: 0 0.25rem 0.625rem;
+  gap: 0.75rem;
+  width: calc(100% - 1rem);
+  min-height: 3.25rem;
+  margin: 0.25rem 0.5rem 0.5rem;
+  padding: 0 0.625rem;
+  border-radius: var(--radius-xl);
+  background: var(--color-accent-soft);
+  text-align: left;
 }
-.group-head .name {
+.now .dot {
+  border-color: var(--color-accent);
+  background: var(--color-accent);
+}
+.now .body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.now-label {
+  color: var(--color-accent);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.group {
+  margin-bottom: 0.25rem;
+}
+/* Stays under the top edge while the group's servers scroll past. */
+.group-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0 0.25rem;
+  border-bottom: 1px solid var(--color-raised);
+  background: var(--color-surface);
+}
+.group-head.shut {
+  border-bottom-color: transparent;
+}
+.toggle {
   display: flex;
   flex: 1;
   align-items: center;
   gap: 0.5rem;
   min-width: 0;
+  min-height: 2.75rem;
+  padding: 0 0.375rem;
+  border-radius: var(--radius-lg);
+  text-align: left;
+}
+.toggle:hover {
+  background: var(--color-raised);
+}
+.chev {
+  flex: none;
+  color: var(--color-muted);
+  transition: transform 0.2s;
+}
+.chev.turned {
+  transform: rotate(90deg);
+}
+.group-head .name {
+  display: flex;
+  min-width: 0;
   margin: 0;
-  font-size: 1rem;
+  font-size: 0.8125rem;
   font-weight: 600;
 }
 .group-head .count {
+  flex: none;
+  padding: 0 0.375rem;
+  border-radius: 999px;
+  background: var(--color-raised);
   color: var(--color-muted);
+  font-size: 0.6875rem;
+  line-height: 1.25rem;
+}
+.best-ping {
+  margin-left: auto;
+  flex: none;
   font-size: 0.75rem;
-  font-weight: 400;
+  font-weight: 600;
 }
 .sub-meta {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 0.25rem 1rem;
-  padding: 0 0.25rem 0.75rem;
+  padding: 0.5rem 0.625rem;
   color: var(--color-muted);
-  font-size: 0.8125rem;
+  font-size: 0.75rem;
 }
 .bar {
   width: 7.5rem;
@@ -615,9 +803,9 @@ async function confirm() {
 .notice {
   display: flex;
   gap: 0.375rem;
-  margin: 0 0 0.75rem;
+  margin: 0 0.5rem 0.5rem;
   padding: 0.625rem 0.875rem;
-  border-radius: 0.75rem;
+  border-radius: var(--radius-xl);
   background: var(--color-warn-soft);
   color: var(--color-warn);
   font-size: 0.8125rem;
@@ -628,51 +816,47 @@ async function confirm() {
 }
 
 .rows {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 0.625rem;
   margin: 0;
   padding: 0;
   list-style: none;
-}
-@container (min-width: 840px) {
-  .rows {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-@container (min-width: 1320px) {
-  .rows {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
 }
 .server {
   display: flex;
   align-items: center;
   min-width: 0;
-  padding-right: 0.625rem;
-  border: 1px solid var(--color-line);
-  border-radius: 1rem;
-  background: var(--color-surface);
-  transition:
-    border-color 0.15s,
-    background-color 0.15s;
+  min-height: 3.25rem;
+  padding-right: 0.25rem;
+  border-radius: var(--radius-xl);
+  transition: background-color 0.15s;
 }
 .server:hover {
-  border-color: color-mix(in srgb, var(--color-accent) 45%, var(--color-line));
+  background: var(--color-raised);
 }
 .server.sel {
-  border-color: var(--color-accent);
-  background: color-mix(in srgb, var(--color-accent-soft) 55%, var(--color-surface));
+  background: var(--color-accent-soft);
 }
 .row-main {
   display: flex;
   flex: 1;
   align-items: center;
-  gap: 0.875rem;
+  gap: 0.75rem;
   min-width: 0;
-  padding: 0.875rem 0.5rem 0.875rem 1rem;
-  border-radius: 1rem;
+  min-height: 3.25rem;
+  padding: 0.25rem 0.5rem 0.25rem 0.625rem;
+  border-radius: var(--radius-xl);
   text-align: left;
+}
+.dot {
+  flex: none;
+  box-sizing: border-box;
+  width: 0.625rem;
+  height: 0.625rem;
+  border: 2px solid var(--color-muted);
+  border-radius: 50%;
+}
+.sel .dot {
+  border-color: var(--color-accent);
+  background: var(--color-accent);
 }
 .body {
   flex: 1;
@@ -680,44 +864,53 @@ async function confirm() {
 }
 .row-title {
   display: block;
+  font-size: 0.875rem;
   font-weight: 500;
+}
+.sel .row-title {
+  font-weight: 600;
 }
 .row-sub {
   display: flex;
   align-items: center;
   gap: 0.25rem;
-  margin-top: 1px;
   color: var(--color-muted);
-  font-size: 0.8125rem;
+  font-size: 0.75rem;
+}
+.sel .row-sub {
+  color: var(--color-ink);
 }
 .ping {
   flex: none;
   min-width: 3.375rem;
   font-size: 0.8125rem;
-  font-weight: 500;
+  font-weight: 600;
   text-align: right;
 }
 .acts {
   display: flex;
   flex: none;
 }
-.acts .icon-btn,
-.group-head .icon-btn {
-  width: 2rem;
-  height: 2rem;
-}
 
-/* Wide: the right pane. */
-.list.wide {
-  padding: 2.5rem 3rem 3.5rem;
+.tv .list {
+  padding: 0.9rem;
 }
-.list.wide .toolbar {
-  flex-wrap: nowrap;
+.tv .panel-title {
+  font-size: 1rem;
 }
-.list.wide .search {
-  flex: 1;
+.tv .server,
+.tv .row-main {
+  min-height: 3.4rem;
 }
-.list.wide .sort {
-  flex: none;
+.tv .row-title {
+  font-size: 1rem;
+}
+.tv .row-sub,
+.tv .sub-meta,
+.tv .group-head .name {
+  font-size: 0.8rem;
+}
+.tv .ping {
+  font-size: 0.9rem;
 }
 </style>

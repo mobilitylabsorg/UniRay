@@ -197,23 +197,23 @@ const killSwitch = computed(() => (store.tunSupported && store.settings ? store.
   background: var(--color-accent);
 }
 
-:global(.tv) .sidebar {
+.tv .sidebar {
   --nav-w: 11.8rem;
   gap: 0.4rem;
   padding: 1.8rem 0.9rem;
 }
-:global(.tv) .brand {
+.tv .brand {
   font-size: 1.2rem;
 }
-:global(.tv) .sidebar .tab {
+.tv .sidebar .tab {
   min-height: 2.8rem;
   gap: 0.7rem;
   font-size: 0.95rem;
 }
-:global(.tv) .ks {
+.tv .ks {
   font-size: 0.8rem;
 }
-:global(.tv) .ks-title {
+.tv .ks-title {
   font-size: 0.85rem;
 }
 </style>
