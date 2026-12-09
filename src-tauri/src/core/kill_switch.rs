@@ -283,6 +283,54 @@ pub async fn prepare(
 mod tests {
     use super::*;
 
+    /// Two OpenVPN networks in one run: both gateways are looked up ahead of
+    /// the policy, and both servers' addresses are allowed peers.
+    #[cfg(any(target_os = "macos", windows))]
+    #[tokio::test]
+    async fn two_openvpn_gateways_are_both_allowed() {
+        let network = |name: &str, host: &str| CorpNetwork {
+            id: name.into(),
+            name: name.into(),
+            profile: format!("client\nremote {host} 1194\n"),
+            ..Default::default()
+        };
+        let corps = [network("a", "vpn-a.test"), network("b", "198.51.100.7")];
+        assert_eq!(
+            hosts_to_remember(None, "https://192.0.2.53/dns-query", &corps),
+            [("192.0.2.53".to_owned(), 443), ("198.51.100.7".to_owned(), 443), ("vpn-a.test".to_owned(), 443)]
+        );
+
+        let dir = std::env::temp_dir().join(uniray_core::model::new_id());
+        std::fs::create_dir(&dir).unwrap();
+        let config = serde_json::json!({
+            "inbounds": [{"protocol":"tun","settings":{"name":"utun9","gateway":["172.19.0.1/30"]}}],
+            // Each network's tunnel is a SOCKS outbound on loopback: not a peer itself.
+            "outbounds": [
+                {"settings":{"address":"192.0.2.5","port":443}},
+                {"settings":{"address":"127.0.0.1","port":40200}},
+                {"settings":{"address":"127.0.0.1","port":40210}}
+            ]
+        });
+        // What `Runtime::engines` hands over: each engine's way out.
+        let engines = ["203.0.113.4:1194", "198.51.100.7:1194"].map(|peer| peer.parse().unwrap()).into();
+        let path = prepare(
+            &config,
+            "https://192.0.2.53/dns-query",
+            engines,
+            &[("vpn-a.test".into(), "203.0.113.4".parse().unwrap())],
+            &dir,
+        )
+        .await
+        .unwrap();
+        let (_, _, peers): (String, BTreeSet<String>, BTreeSet<SocketAddr>) =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        for peer in ["203.0.113.4:1194", "198.51.100.7:1194", "192.0.2.5:443", "192.0.2.53:443"] {
+            assert!(peers.contains(&peer.parse().unwrap()), "{peer}");
+        }
+        assert!(peers.iter().all(|peer| !peer.ip().is_loopback()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn collects_only_numeric_transport_and_bootstrap_exceptions() {
         let dir = std::env::temp_dir().join(uniray_core::model::new_id());
