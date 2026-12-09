@@ -4,6 +4,12 @@
 //! exactly ours, and the profile actions changed by the first arm are saved
 //! next to the state file and restored on release.
 //!
+//! The default action alone is not enough: it applies only to traffic no
+//! allow rule matches, and Windows ships dozens of enabled outbound allow
+//! rules (DNS client, Teredo, IP-HTTPS, SMB, every Store app). So one block
+//! rule, which beats any allow rule, covers whatever leaves from outside the
+//! tunnel's own subnets to anywhere but the exceptions above.
+//!
 //! Unlike PF on macOS, Windows Firewall cannot name an interface that does
 //! not exist yet, so the helper arms right after Xray creates the Wintun
 //! adapter and before it reports the tunnel ready.
@@ -11,7 +17,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::collections::BTreeSet;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 const GROUP: &str = "UniRay Alpha Kill Switch";
@@ -54,12 +60,92 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
+/// An inclusive address range of one family, as integers.
+type Range = (u128, u128);
+
+const V4_MAX: u128 = u32::MAX as u128;
+
+/// The addresses of a CIDR such as `172.19.0.1/30`, or of one address.
+fn cidr_range(text: &str) -> Option<(bool, Range)> {
+    let (ip, prefix) = match text.split_once('/') {
+        Some((ip, prefix)) => (ip.trim().parse::<IpAddr>().ok()?, Some(prefix.trim().parse::<u32>().ok()?)),
+        None => (text.trim().parse::<IpAddr>().ok()?, None),
+    };
+    let (v4, value, bits) = match ip {
+        IpAddr::V4(ip) => (true, u128::from(u32::from(ip)), 32),
+        IpAddr::V6(ip) => (false, u128::from(ip), 128),
+    };
+    let prefix = prefix.unwrap_or(bits);
+    if prefix > bits {
+        return None;
+    }
+    let host_bits = bits - prefix;
+    let mask = if host_bits == 128 { u128::MAX } else { (1u128 << host_bits) - 1 };
+    Some((v4, (value & !mask, value | mask)))
+}
+
+/// Every address of the family outside `excluded`, as Windows Firewall
+/// ranges (`a-b`).
+fn complement(v4: bool, mut excluded: Vec<Range>) -> Vec<String> {
+    let max = if v4 { V4_MAX } else { u128::MAX };
+    let show = |value: u128| -> String {
+        if v4 {
+            Ipv4Addr::from(value as u32).to_string()
+        } else {
+            Ipv6Addr::from(value).to_string()
+        }
+    };
+    excluded.sort_unstable();
+    let mut ranges = Vec::new();
+    let mut next = Some(0u128);
+    for (start, end) in excluded {
+        let Some(from) = next else { break };
+        if start > from {
+            ranges.push(format!("{}-{}", show(from), show(start - 1)));
+        }
+        if end >= from {
+            next = end.checked_add(1).filter(|value| *value <= max);
+        }
+    }
+    if let Some(from) = next {
+        ranges.push(format!("{}-{}", show(from), show(max)));
+    }
+    ranges
+}
+
+/// The local and remote address lists of the block rule: traffic is blocked
+/// unless it leaves from the tunnel's subnets or goes to an exception (the
+/// VPN endpoints, the DHCP broadcast, IPv6 link-local and link-scope
+/// multicast for neighbour discovery and DHCPv6, loopback).
+fn block_scope(sources: &BTreeSet<String>, peers: &BTreeSet<SocketAddr>) -> (Vec<String>, Vec<String>) {
+    let (mut local4, mut local6) = (Vec::new(), Vec::new());
+    for (v4, range) in sources.iter().filter_map(|source| cidr_range(source)) {
+        if v4 { local4.push(range) } else { local6.push(range) }
+    }
+    let (mut remote4, mut remote6) = (Vec::new(), Vec::new());
+    let fixed = ["127.0.0.0/8", "255.255.255.255", "::1", "fe80::/10", "ff02::/16"];
+    let peer_ips = peers.iter().map(|peer| peer.ip().to_string());
+    for (v4, range) in fixed.iter().map(|text| text.to_string()).chain(peer_ips).filter_map(|text| cidr_range(&text)) {
+        if v4 { remote4.push(range) } else { remote6.push(range) }
+    }
+    let mut local = complement(true, local4);
+    local.extend(complement(false, local6));
+    let mut remote = complement(true, remote4);
+    remote.extend(complement(false, remote6));
+    (local, remote)
+}
+
+fn ps_list(items: &[String]) -> String {
+    items.iter().map(|item| ps_literal(item)).collect::<Vec<_>>().join(",")
+}
+
 /// The arm script. It saves the current profile actions once, replaces our
 /// rule group, and only then blocks outbound traffic: a failure after that
 /// point rolls the profiles back only when this run saved them.
-fn arm_script(interface: &str, peers: &BTreeSet<SocketAddr>, state: &Path) -> String {
+fn arm_script(interface: &str, sources: &BTreeSet<String>, peers: &BTreeSet<SocketAddr>, state: &Path) -> String {
     let state = ps_literal(&state.to_string_lossy());
     let interface = ps_literal(interface);
+    let (local, remote) = block_scope(sources, peers);
     let mut script = format!(
         r#"$ErrorActionPreference = 'Stop'
 $group = {group}
@@ -94,6 +180,11 @@ try {{
             ));
         }
     }
+    script.push_str(&format!(
+        "  New-NetFirewallRule -Group $group -DisplayName 'UniRay: block outside the tunnel' -Direction Outbound -Action Block -Profile Any -LocalAddress {local} -RemoteAddress {remote} | Out-Null\n",
+        local = ps_list(&local),
+        remote = ps_list(&remote),
+    ));
     script.push_str(&format!(
         r#"  Set-NetFirewallProfile -Profile Domain,Private,Public -DefaultOutboundAction Block
 }} catch {{
@@ -153,6 +244,7 @@ mod run {
     /// A parsed policy, waiting for the Wintun adapter to come up.
     pub struct Pending {
         interface: String,
+        sources: BTreeSet<String>,
         peers: BTreeSet<SocketAddr>,
         armed: bool,
     }
@@ -165,10 +257,11 @@ mod run {
             if interface.is_empty()
                 || interface.chars().any(|c| c.is_control() || c == '\0')
                 || sources.is_empty()
+                || sources.iter().any(|source| super::cidr_range(source).is_none())
             {
                 return Err(bad());
             }
-            Ok(Self { interface, peers, armed: false })
+            Ok(Self { interface, sources, peers, armed: false })
         }
 
         pub fn is_armed(&self) -> bool {
@@ -184,7 +277,7 @@ mod run {
                 return Ok(false);
             }
             let state = super::state_path();
-            run(&super::arm_script(&self.interface, &self.peers, &state))?;
+            run(&super::arm_script(&self.interface, &self.sources, &self.peers, &state))?;
             self.armed = true;
             Ok(true)
         }
@@ -255,7 +348,8 @@ mod tests {
     fn arm_script_allows_tunnel_endpoints_and_then_blocks() {
         let peers: BTreeSet<SocketAddr> =
             ["192.0.2.5:443".parse().unwrap(), "[2001:db8::3]:8443".parse().unwrap()].into();
-        let script = arm_script("rmnet3", &peers, Path::new(r"C:\ProgramData\UniRay Alpha\kill-switch.json"));
+        let sources = BTreeSet::from(["172.19.0.1/30".to_owned()]);
+        let script = arm_script("rmnet3", &sources, &peers, Path::new(r"C:\ProgramData\UniRay Alpha\kill-switch.json"));
         assert!(script.contains("-InterfaceAlias 'rmnet3'"));
         assert_eq!(script.matches("-RemoteAddress '192.0.2.5' -RemotePort 443").count(), 2);
         assert!(script.contains("-RemoteAddress '2001:db8::3' -RemotePort 8443"));
@@ -264,13 +358,57 @@ mod tests {
         let block = script.find("-DefaultOutboundAction Block").unwrap();
         let endpoint = script.find("-RemoteAddress '192.0.2.5'").unwrap();
         assert!(endpoint < block, "rules must exist before the default block");
+        let rule = script.find("-Action Block").unwrap();
+        assert!(rule < block, "the block rule must exist before the default block");
         assert!(script.contains("$fresh = -not (Test-Path -LiteralPath $state)"));
     }
 
     #[test]
     fn interface_names_are_escaped_for_powershell() {
-        let script = arm_script("O'Brien", &BTreeSet::new(), Path::new(r"C:\state.json"));
+        let sources = BTreeSet::from(["172.19.0.1/30".to_owned()]);
+        let script = arm_script("O'Brien", &sources, &BTreeSet::new(), Path::new(r"C:\state.json"));
         assert!(script.contains("-InterfaceAlias 'O''Brien'"));
+    }
+
+    #[test]
+    fn cidrs_become_their_whole_subnet() {
+        let range = |a: &str, b: &str| (u128::from(u32::from(a.parse::<Ipv4Addr>().unwrap())), u128::from(u32::from(b.parse::<Ipv4Addr>().unwrap())));
+        assert_eq!(cidr_range("172.19.0.1/30"), Some((true, range("172.19.0.0", "172.19.0.3"))));
+        assert_eq!(cidr_range("10.0.0.7"), Some((true, range("10.0.0.7", "10.0.0.7"))));
+        assert_eq!(cidr_range("0.0.0.0/0"), Some((true, (0, V4_MAX))));
+        assert_eq!(cidr_range("::/0"), Some((false, (0, u128::MAX))));
+        assert_eq!(cidr_range("fe80::/10").unwrap().1 .0, u128::from("fe80::".parse::<Ipv6Addr>().unwrap()));
+        assert_eq!(cidr_range("10.0.0.0/33"), None);
+        assert_eq!(cidr_range("utun9"), None);
+    }
+
+    #[test]
+    fn complement_leaves_out_exactly_the_exceptions() {
+        let one = |text: &str| cidr_range(text).unwrap().1;
+        assert_eq!(complement(true, vec![]), ["0.0.0.0-255.255.255.255"]);
+        assert_eq!(
+            complement(true, vec![one("255.255.255.255"), one("127.0.0.0/8"), one("192.0.2.5"), one("127.0.0.1")]),
+            ["0.0.0.0-126.255.255.255", "128.0.0.0-192.0.2.4", "192.0.2.6-255.255.255.254"]
+        );
+        assert_eq!(complement(true, vec![one("0.0.0.0/0")]), Vec::<String>::new());
+        assert_eq!(complement(false, vec![one("::/0")]), Vec::<String>::new());
+        assert_eq!(
+            complement(false, vec![one("fe80::/10"), one("ff02::/16")]),
+            ["::-fe7f:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "fec0::-ff01:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "ff03::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"]
+        );
+    }
+
+    #[test]
+    fn the_block_rule_spares_the_tunnel_and_the_endpoints() {
+        let sources = BTreeSet::from(["172.19.0.1/30".to_owned()]);
+        let peers: BTreeSet<SocketAddr> = ["192.0.2.5:443".parse().unwrap()].into();
+        let (local, remote) = block_scope(&sources, &peers);
+        assert_eq!(local[..2], ["0.0.0.0-172.18.255.255", "172.19.0.4-255.255.255.255"]);
+        assert_eq!(local[2], "::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff");
+        assert!(remote.contains(&"128.0.0.0-192.0.2.4".to_owned()));
+        assert!(remote.contains(&"192.0.2.6-255.255.255.254".to_owned()));
+        assert!(remote.iter().all(|range| !range.starts_with("127.")));
+        assert!(remote.contains(&"::-::".to_owned()));
     }
 
     #[test]
