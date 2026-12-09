@@ -17,7 +17,7 @@ use uniray_core::model::Server;
 
 #[cfg(target_os = "macos")]
 pub fn armed() -> bool {
-    Path::new("/var/run/dev.uniray.fork.pf-token").exists()
+    Path::new("/var/run/dev.uniray.app.pf-token").exists()
 }
 
 /// The helper leaves this file while the Windows firewall rules are active.
@@ -27,7 +27,7 @@ fn state_path() -> PathBuf {
     let base = std::env::var_os("ProgramData")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    base.join("UniRay Alpha").join("kill-switch.json")
+    base.join("UniRay").join("kill-switch.json")
 }
 
 #[cfg(windows)]
@@ -70,7 +70,7 @@ pub async fn release(helper: PathBuf) -> CmdResult<()> {
         match process.exit_code() {
             Some(0) => Ok(()),
             _ => Err(LaunchError::Failed(
-                "the release failed; see %ProgramData%\\UniRay Alpha\\kill-switch.log".into(),
+                "the release failed; see %ProgramData%\\UniRay\\kill-switch.log".into(),
             )),
         }
     })

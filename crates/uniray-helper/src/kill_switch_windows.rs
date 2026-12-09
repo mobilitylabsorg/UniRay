@@ -20,7 +20,7 @@ use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-const GROUP: &str = "UniRay Alpha Kill Switch";
+const GROUP: &str = "UniRay Kill Switch";
 
 /// The file the GUI checks to show the "protection is active" state. Keep in
 /// sync with `src-tauri/src/core/kill_switch.rs`.
@@ -28,7 +28,7 @@ pub fn state_path() -> PathBuf {
     let base = std::env::var_os("ProgramData")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    base.join("UniRay Alpha").join("kill-switch.json")
+    base.join("UniRay").join("kill-switch.json")
 }
 
 pub fn armed() -> bool {
@@ -349,7 +349,7 @@ mod tests {
         let peers: BTreeSet<SocketAddr> =
             ["192.0.2.5:443".parse().unwrap(), "[2001:db8::3]:8443".parse().unwrap()].into();
         let sources = BTreeSet::from(["172.19.0.1/30".to_owned()]);
-        let script = arm_script("rmnet3", &sources, &peers, Path::new(r"C:\ProgramData\UniRay Alpha\kill-switch.json"));
+        let script = arm_script("rmnet3", &sources, &peers, Path::new(r"C:\ProgramData\UniRay\kill-switch.json"));
         assert!(script.contains("-InterfaceAlias 'rmnet3'"));
         assert_eq!(script.matches("-RemoteAddress '192.0.2.5' -RemotePort 443").count(), 2);
         assert!(script.contains("-RemoteAddress '2001:db8::3' -RemotePort 8443"));
@@ -413,8 +413,8 @@ mod tests {
 
     #[test]
     fn release_restores_saved_actions() {
-        let script = release_script(Path::new(r"C:\ProgramData\UniRay Alpha\kill-switch.json"));
-        assert!(script.contains("$group = 'UniRay Alpha Kill Switch'"));
+        let script = release_script(Path::new(r"C:\ProgramData\UniRay\kill-switch.json"));
+        assert!(script.contains("$group = 'UniRay Kill Switch'"));
         assert!(script.contains("Get-NetFirewallRule -Group $group"));
         assert!(script.contains("Set-NetFirewallProfile -Profile $entry.Name -DefaultOutboundAction $entry.Action"));
         assert!(script.contains("Remove-Item -LiteralPath $state -Force"));
