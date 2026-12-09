@@ -1,172 +1,145 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed } from "vue";
 import { useI18n } from "vue-i18n";
-import { useRoute } from "vue-router";
 
-import AppIcon from "../components/AppIcon.vue";
-import ConnectionPane from "../components/ConnectionPane.vue";
-import ServerAvatar from "../components/ServerAvatar.vue";
+import ConnectionExtras from "../components/ConnectionExtras.vue";
+import CorpList from "../components/CorpList.vue";
+import PowerCard from "../components/PowerCard.vue";
+import PresetCards from "../components/PresetCards.vue";
+import RouteSummary from "../components/RouteSummary.vue";
 import ServerList from "../components/ServerList.vue";
-import { formatDuration } from "../lib/format";
-import { nameLine, parseServerName } from "../lib/serverName";
+import ServerPreview from "../components/ServerPreview.vue";
 import { useAppStore } from "../stores/app";
 
 /**
- * The connection screen. A wide window: the connection and the servers side
- * by side. A phone or a narrow window: one page, the connection first (the
- * switch in the middle while scrolled to the top), the servers under it,
- * and a small bar with the switch once it has scrolled away. A TV: the
- * connection alone; its servers are a tab of their own.
+ * The connection screen. A wide window: the power card and where the traffic
+ * goes on the left, the servers and the work networks on the right. A phone
+ * or a narrow window: one column with a short list of servers. A TV: the
+ * power card beside a short list, the profiles under them.
  */
 const store = useAppStore();
 const { t } = useI18n();
-const route = useRoute();
 
 const phone = computed(() => !store.wide && !store.isTv);
-const root = ref<HTMLElement | null>(null);
-
-/** "/servers" and links to the list land here with #servers. */
-async function showList() {
-  if (route.hash !== "#servers" || store.isTv) return;
-  await nextTick();
-  const list = root.value?.querySelector<HTMLElement>("#server-list");
-  list?.scrollIntoView({ block: "start" });
-  list?.querySelector<HTMLElement>("[data-server-search]")?.focus({ preventScroll: true });
-}
-watch(() => route.hash, showList);
-
-// The mini bar: shown once the ring is out of sight.
-const ringVisible = ref(true);
-let observer: IntersectionObserver | null = null;
-async function watchRing() {
-  observer?.disconnect();
-  observer = null;
-  ringVisible.value = true;
-  if (!phone.value) return;
-  await nextTick();
-  const ring = root.value?.querySelector("[data-ring]");
-  if (!ring) return;
-  observer = new IntersectionObserver(([entry]) => (ringVisible.value = entry.isIntersecting), {
-    root: document.querySelector("main"),
-    rootMargin: "-40px 0px 0px 0px",
-  });
-  observer.observe(ring);
-}
-watch(phone, watchRing);
-
-// The bar's switch is the main one: the VPN itself, not the corporate
-// networks up alone.
-const connected = computed(() => store.vpnOn);
-const busy = computed(() => store.status === "connecting" || store.status === "disconnecting");
-const server = computed(() => {
-  const active = store.connection?.serverId;
-  return store.servers.find((item) => item.id === active) ?? store.selectedServer;
-});
-const name = computed(() => (server.value ? parseServerName(server.value.name) : null));
-
-const now = ref(Date.now());
-let ticker: ReturnType<typeof setInterval> | undefined;
-const state = computed(() => {
-  const since = store.connection?.since;
-  const corpOnly = store.status === "connected" && !store.vpnOn;
-  const text = corpOnly ? t("home.corpOnly") : t(`status.${store.status}`);
-  return store.status === "connected" && since ? `${text} · ${formatDuration(now.value / 1000 - since)}` : text;
-});
-
-onMounted(() => {
-  ticker = setInterval(() => (now.value = Date.now()), 1000);
-  void watchRing();
-  void showList();
-});
-onBeforeUnmount(() => {
-  clearInterval(ticker);
-  observer?.disconnect();
-});
+const killSwitch = computed(() => (store.tunSupported && store.settings ? store.settings.killSwitch : null));
 </script>
 
 <template>
-  <div ref="root" class="connect" :class="{ wide: store.wide, tv: store.isTv }">
-    <div v-if="phone" class="mini" :class="{ show: !ringVisible, on: connected }" :aria-hidden="ringVisible">
-      <ServerAvatar v-if="name" :name="name" />
-      <div class="min-w-0 flex-1">
-        <div class="truncate font-semibold">{{ name ? nameLine(name) : t("home.noServer") }}</div>
-        <div class="truncate text-xs text-muted">{{ state }}</div>
+  <div class="page connect" :class="{ wide: store.wide, phone, tv: store.isTv }">
+    <header class="head">
+      <div class="min-w-0">
+        <h1 class="page-title">{{ t("nav.connection") }}</h1>
+        <p v-if="store.wide" class="page-sub">{{ t("home.subtitle") }}</p>
       </div>
-      <button
-        class="mini-power"
-        :disabled="busy || !server"
-        :tabindex="ringVisible ? -1 : 0"
-        :aria-label="connected ? t('home.disconnect') : t('home.connect')"
-        @click="store.toggleConnection()"
-      >
-        <AppIcon name="power" :size="20" />
-      </button>
+      <RouteSummary v-if="store.wide" variant="pill" />
+      <!-- The sidebar has the Kill Switch's card; a phone and a TV have no sidebar. -->
+      <RouterLink v-else-if="killSwitch !== null" to="/settings" class="ks" :class="{ on: killSwitch }">
+        <span class="ks-dot" aria-hidden="true" />{{ killSwitch ? t("home.killShort") : t("nav.killOff") }}
+      </RouterLink>
+    </header>
+
+    <!-- A wide window. -->
+    <div v-if="store.wide" class="cols">
+      <div class="col side">
+        <PowerCard />
+        <RouteSummary variant="card" />
+        <ConnectionExtras />
+      </div>
+      <div class="col main-col">
+        <ServerList />
+        <CorpList />
+      </div>
     </div>
 
-    <ConnectionPane />
-    <ServerList v-if="!store.isTv" />
+    <!-- A TV. -->
+    <div v-else-if="store.isTv" class="tv-grid">
+      <PowerCard compact />
+      <ServerPreview :limit="3" />
+      <div class="presets">
+        <PresetCards hide-custom />
+      </div>
+      <CorpList class="span" />
+      <ConnectionExtras class="span" />
+    </div>
+
+    <!-- A phone or a narrow window. -->
+    <div v-else class="col">
+      <PowerCard compact />
+      <RouteSummary variant="row" />
+      <ServerPreview :limit="2" />
+      <CorpList />
+      <ConnectionExtras />
+    </div>
   </div>
 </template>
 
 <style scoped>
-.connect.wide {
-  display: grid;
-  grid-template-columns: minmax(380px, 460px) minmax(0, 1fr);
-  min-height: 100%;
+.head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 1.125rem;
 }
-.connect.tv {
-  height: 100%;
+.head .page-title {
+  white-space: normal;
+}
+.col {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+.phone .page-title {
+  font-size: 1.5rem;
+}
+.cols {
+  display: grid;
+  grid-template-columns: 19.5rem minmax(0, 1fr);
+  gap: 1rem;
+  align-items: start;
+}
+.cols .col {
+  gap: 1rem;
+}
+.ks {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4375rem;
+  min-height: 2.75rem;
+  border-radius: var(--radius-lg);
+  color: var(--color-ink);
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+.ks-dot {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: var(--color-muted);
+}
+.ks.on .ks-dot {
+  background: var(--color-accent);
 }
 
-/* A phone's bar, under its status bar too: <main> is padded by the safe
-   area, and the bar reaches up over that padding. */
-.mini {
-  --inset: env(safe-area-inset-top, 0px);
-  position: sticky;
-  top: calc(0px - var(--inset));
-  z-index: 4;
-  display: flex;
-  align-items: center;
-  gap: 0.625rem;
-  height: calc(3.625rem + var(--inset));
-  margin-bottom: calc(-3.625rem - var(--inset));
-  padding: calc(0.5rem + var(--inset)) 0.875rem 0.5rem;
-  border-bottom: 1px solid var(--color-line);
-  background: color-mix(in srgb, var(--color-bg) 88%, transparent);
-  backdrop-filter: blur(10px);
-  font-size: 0.9375rem;
-  opacity: 0;
-  transform: translateY(-100%);
-  visibility: hidden;
-  transition:
-    transform 0.2s var(--ease-out),
-    opacity 0.2s var(--ease-out),
-    visibility 0.2s;
-}
-.mini.show {
-  opacity: 1;
-  transform: none;
-  visibility: visible;
-}
-.mini :deep(.avatar) {
-  width: 1.875rem;
-  height: 1.875rem;
-}
-.mini-power {
+.tv-grid {
   display: grid;
-  flex: none;
-  place-items: center;
-  width: 2.375rem;
-  height: 2.375rem;
-  border-radius: 50%;
-  background: var(--color-raised);
-  color: var(--color-muted);
+  grid-template-columns: 18rem minmax(0, 1fr);
+  gap: 1.1rem;
+  align-items: start;
 }
-.mini.on .mini-power {
-  background: var(--color-accent);
-  color: var(--color-accent-ink);
+.tv-grid .presets,
+.tv-grid .span {
+  grid-column: 1 / -1;
 }
-.mini-power:disabled {
-  opacity: 0.6;
+.tv .page-title {
+  font-size: 1.7rem;
+}
+.tv .ks {
+  font-size: 0.9rem;
+}
+.tv .ks-dot {
+  width: 0.5rem;
+  height: 0.5rem;
 }
 </style>

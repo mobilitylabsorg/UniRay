@@ -2,6 +2,7 @@ import { defineStore } from "pinia";
 import { computed, ref, shallowRef } from "vue";
 
 import { i18n, resolveLocale } from "../i18n";
+import { loadCollapsed, type Collapsed } from "../lib/serverGroups";
 import { setAppearance } from "../lib/theme";
 import {
   api,
@@ -50,6 +51,19 @@ export const useAppStore = defineStore("app", () => {
   const pendingImport = ref<string | null>(null);
   /** A newer version, once a check found one. */
   const update = shallowRef<UpdateInfo | null>(null);
+
+  /** Which groups of the server list the user closed or opened, by group id;
+   * kept on this device (it is about the view, not the backend's settings). */
+  const GROUPS_KEY = "uniray.serverGroups";
+  const groupsCollapsed = ref<Collapsed>(loadCollapsed(localStorage.getItem(GROUPS_KEY)));
+  function setGroupsCollapsed(next: Collapsed) {
+    groupsCollapsed.value = next;
+    try {
+      localStorage.setItem(GROUPS_KEY, JSON.stringify(next));
+    } catch {
+      // Storage is full or off: the choice lasts until the app closes.
+    }
+  }
 
   const servers = computed(() => snapshot.value?.servers ?? []);
   const subscriptions = computed(() => snapshot.value?.subscriptions ?? []);
@@ -201,6 +215,8 @@ export const useAppStore = defineStore("app", () => {
     logs,
     toasts,
     pendingImport,
+    groupsCollapsed,
+    setGroupsCollapsed,
     update,
     init,
     toast,

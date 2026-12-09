@@ -62,6 +62,8 @@ export default {
     speedUp: "Отдача",
     routesLabel: "Маршруты",
     trafficTo: "Куда идёт трафик",
+    subtitle: "Один сервер для интернета и сколько нужно рабочих сетей",
+    killShort: "Kill Switch",
   },
   servers: {
     title: "Серверы",
@@ -116,6 +118,12 @@ export default {
     all: "Все {n}",
     testAllShort: "Проверить все",
     back: "Назад",
+    mine: "Свои",
+    groupFilter: "Группы серверов",
+    now: "Сейчас",
+    nowConnected: "Сейчас подключён",
+    collapseAll: "Свернуть все",
+    expandAll: "Развернуть все",
   },
   routing: {
     title: "Маршруты",

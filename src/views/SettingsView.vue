@@ -7,13 +7,16 @@ import AppIcon, { type IconName } from "../components/AppIcon.vue";
 import BackupModal from "../components/BackupModal.vue";
 import DiagnosticsModal from "../components/DiagnosticsModal.vue";
 import PerAppDialog from "../components/PerAppDialog.vue";
+import SegmentedControl from "../components/SegmentedControl.vue";
 import SettingRow from "../components/SettingRow.vue";
 import ServiceCheckModal from "../components/ServiceCheckModal.vue";
 import SpeedTestModal from "../components/SpeedTestModal.vue";
 import ToggleSwitch from "../components/ToggleSwitch.vue";
 import UpdateCard from "../components/UpdateCard.vue";
 import { LOCALES } from "../i18n";
-import { api, type DelayTestMode, type Mode, type PerAppMode, type PrivilegeState, type Settings } from "../lib/api";
+import { api, type ColorMode, type DelayTestMode, type Mode, type PerAppMode, type PrivilegeState, type Settings } from "../lib/api";
+import { COLOR_MODES, isDark, THEMES } from "../lib/theme";
+import type { Theme } from "../lib/api";
 import { useAppStore } from "../stores/app";
 
 const store = useAppStore();
@@ -257,7 +260,10 @@ onMounted(() => {
 // the one at the top of the view is marked there.
 const sections = computed(() => {
   const desktop = store.isDesktop;
-  const list: { id: string; title: string }[] = [{ id: "connection", title: t("settings.connection") }];
+  const list: { id: string; title: string }[] = [
+    { id: "connection", title: t("settings.connection") },
+    { id: "appearance", title: t("settings.appearance") },
+  ];
   if (store.tunSupported) list.push({ id: "mode", title: t("settings.mode") });
   if (desktop) list.push({ id: "proxy", title: t("settings.sectionProxy") });
   list.push({ id: "network", title: t("settings.network") }, { id: "dns", title: t("settings.dns") });
@@ -294,6 +300,12 @@ onMounted(() => {
   for (const element of document.querySelectorAll("[id^='settings-']")) observer.observe(element);
 });
 onBeforeUnmount(() => observer?.disconnect());
+
+// The look: a theme and day, night or the system's.
+const THEME_OPTIONS: Theme[] = THEMES;
+const modeOptions = computed(() => COLOR_MODES.map((value) => ({ value, label: t(`settings.colorMode${value[0].toUpperCase()}${value.slice(1)}`) })));
+/** The swatches show each theme in the day or night in use now. */
+const swatchMode = computed(() => (isDark(store.settings?.colorMode) ? "dark" : "light"));
 
 const proxyAddress = computed(() => `socks5://127.0.0.1:${store.settings?.mixedPort ?? ""}`);
 </script>
@@ -362,6 +374,43 @@ const proxyAddress = computed(() => `socks5://127.0.0.1:${store.settings?.mixedP
                 </p>
               </template>
             </SettingRow>
+          </div>
+        </section>
+
+        <section id="settings-appearance" class="settings-section">
+          <h2 class="section-title">{{ t("settings.appearance") }}</h2>
+          <div class="card divide-y divide-line">
+            <div class="px-4 py-3">
+              <div class="row-label">{{ t("settings.theme") }}</div>
+              <span class="row-hint">{{ t("settings.themeHint") }}</span>
+              <div class="themes" role="radiogroup" :aria-label="t('settings.theme')">
+                <button
+                  v-for="theme in THEME_OPTIONS"
+                  :key="theme"
+                  type="button"
+                  role="radio"
+                  class="theme"
+                  :aria-checked="store.settings.theme === theme"
+                  @click="save({ theme })"
+                >
+                  <span class="swatch" :data-theme="theme" :data-mode="swatchMode" aria-hidden="true">
+                    <span class="sw-power" />
+                    <span class="sw-lines"><i /><i /></span>
+                  </span>
+                  <span class="theme-name">{{ t(`settings.theme${theme[0].toUpperCase()}${theme.slice(1)}`) }}</span>
+                </button>
+              </div>
+            </div>
+            <div class="px-4 py-3">
+              <div class="row-label mb-2">{{ t("settings.colorMode") }}</div>
+              <SegmentedControl
+                :model-value="store.settings.colorMode"
+                :options="modeOptions"
+                :label="t('settings.colorMode')"
+                block
+                @update:model-value="(colorMode: ColorMode) => save({ colorMode })"
+              />
+            </div>
           </div>
         </section>
 
@@ -903,6 +952,67 @@ const proxyAddress = computed(() => `socks5://127.0.0.1:${store.settings?.mixedP
 
 <style scoped>
 @reference "../styles.css";
+
+.themes {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.625rem;
+  margin-top: 0.75rem;
+}
+.theme {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-height: 2.75rem;
+  padding: 0.5rem;
+  border: 2px solid var(--color-line);
+  border-radius: var(--radius-2xl);
+  text-align: left;
+  transition: border-color 0.2s;
+}
+.theme[aria-checked="true"] {
+  border-color: var(--color-accent);
+}
+.theme-name {
+  padding: 0 0.25rem 0.125rem;
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+/* A theme in miniature, in its own colors (the palette is set on the swatch). */
+.swatch {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.5rem;
+  border: 1px solid var(--color-line);
+  border-radius: var(--r);
+  background: var(--color-bg);
+}
+.sw-power {
+  flex: none;
+  width: 1.75rem;
+  height: 1.75rem;
+  border: 3px solid var(--color-accent-soft);
+  border-radius: var(--power-radius);
+  background: var(--color-accent);
+}
+.sw-lines {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+.sw-lines i {
+  display: block;
+  height: 0.375rem;
+  border-radius: 999px;
+  background: var(--color-surface);
+  box-shadow: inset 0 0 0 1px var(--color-line);
+}
+.sw-lines i:first-child {
+  background: var(--color-ink);
+  box-shadow: none;
+}
 
 /* A titled group; in two columns it never breaks across them. */
 .settings-section {

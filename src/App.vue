@@ -69,7 +69,7 @@ onMounted(async () => {
        TV: the sidebar on the left, the page in the rest. -->
   <div class="flex h-full" :class="store.isTv ? '' : 'flex-col nav:flex-row'">
     <BottomNav v-if="store.isTv" variant="sidebar" />
-    <BottomNav v-else variant="sidebar" class="max-nav:hidden" />
+    <div v-else class="flex shrink-0 max-nav:hidden"><BottomNav variant="sidebar" /></div>
     <main class="min-h-0 flex-1 overflow-y-auto pt-[env(safe-area-inset-top)] [container-type:size]">
       <RouterView v-if="store.snapshot" v-slot="{ Component }">
         <Transition name="page" mode="out-in" @after-enter="focusPage">
@@ -77,7 +77,7 @@ onMounted(async () => {
         </Transition>
       </RouterView>
     </main>
-    <BottomNav v-if="!store.isTv" class="nav:hidden" />
+    <div v-if="!store.isTv" class="nav:hidden"><BottomNav /></div>
     <ToastStack />
   </div>
 </template>
