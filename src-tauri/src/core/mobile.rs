@@ -410,8 +410,9 @@ async fn start_vpn_service(
         engine: engine_run.as_ref().map(|run| run.runtime.clone()),
         corps: corp_runs.iter().map(|run| run.runtime.clone()).collect(),
     };
+    let all_servers = app.state::<App>().store.lock().unwrap().data.servers.clone();
     let mut built = match server {
-        Some(server) => config::build(server, settings, &runtime)?,
+        Some(server) => config::build_with_nodes(server, &all_servers, settings, &runtime)?,
         None => config::build_direct(settings, &runtime),
     };
     apply_mobile_optimizations(&mut built.config);
@@ -491,7 +492,8 @@ async fn start_stealth(
         engine: engine_run.as_ref().map(|run| run.runtime.clone()),
         corps: Vec::new(),
     };
-    let mut built = config::build(server, settings, &runtime)?;
+    let all_servers = app.state::<App>().store.lock().unwrap().data.servers.clone();
+    let mut built = config::build_with_nodes(server, &all_servers, settings, &runtime)?;
     apply_mobile_optimizations(&mut built.config);
     // Xray runs as root, so the engine does too, accepting root's connections
     // (from /proc/net, which root reads). The setup script starts it and the

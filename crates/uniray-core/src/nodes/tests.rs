@@ -437,3 +437,74 @@ fn targets_resolve_in_the_order_rules_are_read() {
     let map: HashMap<_, _> = [(b.id.clone(), "node-1".to_owned()), (a.id.clone(), "node-2".to_owned())].into();
     assert_eq!(plan.targets, map);
 }
+
+#[test]
+fn a_server_of_your_own_can_be_edited() {
+    let mut server = node("mine", "old.example.com");
+    let id = server.id.clone();
+    apply_edit(&mut server, Edit { name: Some(" renamed ".into()), address: Some("new.example.com".into()), port: Some(8443), ..Default::default() }).unwrap();
+    assert_eq!((server.id.as_str(), server.name.as_str(), server.address.as_str(), server.port), (id.as_str(), "renamed", "new.example.com", 8443));
+    assert_eq!(server.link, None);
+    let ServerSource::Outbound(outbound) = &server.source else { panic!() };
+    assert_eq!(crate::config::outbound_endpoint(outbound), Some(("new.example.com".into(), 8443)));
+
+    // The whole outbound: the display fields follow it.
+    let mut replacement = outbound.clone();
+    replacement["streamSettings"]["security"] = "none".into();
+    replacement["tag"] = "ignored".into();
+    apply_edit(&mut server, Edit { outbound: Some(replacement), ..Default::default() }).unwrap();
+    assert_eq!(server.security, "none");
+    let ServerSource::Outbound(outbound) = &server.source else { panic!() };
+    assert!(outbound.get("tag").is_none());
+
+    // Rejected edits change nothing.
+    let before = server.clone();
+    for edit in [
+        Edit { name: Some("  ".into()), ..Default::default() },
+        Edit { port: Some(0), ..Default::default() },
+        Edit { address: Some(" ".into()), ..Default::default() },
+        Edit { outbound: Some(json!("nope")), ..Default::default() },
+        Edit { outbound: Some(json!({ "settings": {} })), ..Default::default() },
+        Edit { outbound: Some(json!({ "protocol": "vless", "settings": {} })), ..Default::default() },
+    ] {
+        assert!(apply_edit(&mut server, edit).is_err());
+    }
+    assert_eq!(server, before);
+}
+
+#[test]
+fn legacy_layouts_keep_their_shape_when_the_endpoint_is_edited() {
+    let mut server = node("legacy", "old.example.com");
+    server.source = ServerSource::Outbound(json!({
+        "protocol": "vless",
+        "settings": { "vnext": [{ "address": "old.example.com", "port": 443, "users": [] }] },
+    }));
+    apply_edit(&mut server, Edit { address: Some("new.example.com".into()), port: Some(444), ..Default::default() }).unwrap();
+    let ServerSource::Outbound(outbound) = &server.source else { panic!() };
+    assert_eq!(outbound["settings"]["vnext"][0]["address"], "new.example.com");
+    assert_eq!(outbound["settings"]["vnext"][0]["port"], 444);
+    assert!(outbound["settings"].get("address").is_none());
+}
+
+#[test]
+fn a_subscription_server_is_cloned_not_edited() {
+    let mut server = node("from sub", "sub.example.com");
+    server.subscription_id = Some("sub".into());
+    server.delay_ms = Some(40);
+    let rename = Edit { name: Some("x".into()), ..Default::default() };
+    assert!(apply_edit(&mut server, rename).unwrap_err().to_string().contains("clone"));
+
+    let mut copy = clone_to_manual(&server, "from sub (copy)".into());
+    assert_ne!(copy.id, server.id);
+    assert_eq!((copy.subscription_id.clone(), copy.delay_ms), (None, None));
+    assert_eq!(copy.source, server.source);
+    apply_edit(&mut copy, Edit { port: Some(8443), ..Default::default() }).unwrap();
+    assert_eq!(copy.port, 8443);
+    assert_eq!(server.port, 443);
+
+    // Engine servers: the name only.
+    let mut wg = wireguard();
+    apply_edit(&mut wg, Edit { name: Some("home".into()), ..Default::default() }).unwrap();
+    assert_eq!(wg.name, "home");
+    assert!(apply_edit(&mut wg, Edit { port: Some(1), ..Default::default() }).is_err());
+}

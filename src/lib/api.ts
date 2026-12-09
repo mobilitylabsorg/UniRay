@@ -17,6 +17,19 @@ export interface Server {
   /** Milliseconds; -1 when the test failed, null when not measured. */
   delayMs: number | null;
   warnings?: string[];
+  /** What the server is built from; `outbound` is a plain Xray server. */
+  source?: { kind: "outbound" | "config" | "wireGuard" | "naive"; value: unknown };
+  /** Advanced node settings: the id of the server this one is reached through. */
+  detour?: string | null;
+}
+
+/** What the node editor changes (src-tauri/src/nodes.rs); a field left out is kept. */
+export interface NodeEdit {
+  name?: string;
+  address?: string;
+  port?: number;
+  /** The whole Xray outbound, without `tag`. */
+  outbound?: unknown;
 }
 
 export interface UserInfo {
@@ -62,6 +75,15 @@ export interface Rule {
   value: string;
   action: RuleAction;
   enabled: boolean;
+  /** Advanced node settings: the server a `proxy` rule goes through; null is the main one. */
+  target?: string | null;
+}
+
+/** Advanced node settings: the server each `proxy` category goes through. */
+export interface RouteTargets {
+  local: string | null;
+  ru: string | null;
+  global: string | null;
 }
 
 export interface Settings {
@@ -74,6 +96,9 @@ export interface Settings {
   routingPreset: RoutingPreset;
   /** The choices of the "custom" profile. */
   customRoutes: Routes;
+  /** Advanced node settings: chains, target servers, node editing. */
+  advancedNodes: boolean;
+  routeTargets: RouteTargets;
   customRules: Rule[];
   remoteDns: string;
   directDns: string;
@@ -376,6 +401,9 @@ export const api = {
   handoffStop: () => invoke<void>("handoff_stop"),
   deleteServers: (ids: string[]) => invoke<void>("delete_servers", { ids }),
   selectServer: (id: string) => invoke<void>("select_server", { id }),
+  updateServer: (id: string, edit: NodeEdit) => invoke<void>("update_server", { id, edit }),
+  cloneServer: (id: string, name: string) => invoke<string>("clone_server", { id, name }),
+  setServerDetour: (id: string, detour: string | null) => invoke<void>("set_server_detour", { id, detour }),
   addSubscription: (url: string) => invoke<ImportReport>("add_subscription", { url }),
   updateSubscription: (id: string) => invoke<ImportReport>("update_subscription", { id }),
   updateAllSubscriptions: () => invoke<ImportReport[]>("update_all_subscriptions"),

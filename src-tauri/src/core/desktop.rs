@@ -125,8 +125,9 @@ impl Running {
             engine: engine_run.as_ref().map(|run| run.runtime.clone()),
             corps: corp_runs.iter().map(|run| run.runtime.clone()).collect(),
         };
+        let all_servers = state.store.lock().unwrap().data.servers.clone();
         let built = match server {
-            Some(server) => config::build(server, settings, &runtime)?,
+            Some(server) => config::build_with_nodes(server, &all_servers, settings, &runtime)?,
             None => config::build_direct(settings, &runtime),
         };
         let config_path = state.paths.run_dir.join("config.json");
@@ -827,7 +828,8 @@ async fn probe_batch(
 ) -> CmdResult<()> {
     let state = app.state::<App>();
     let ports = servers.iter().map(|_| free_port()).collect::<CmdResult<Vec<u16>>>()?;
-    let probe = config::build_probe(&servers.iter().collect::<Vec<_>>(), &ports, settings)?;
+    let all_servers = state.store.lock().unwrap().data.servers.clone();
+    let probe = config::build_probe_in(&servers.iter().collect::<Vec<_>>(), &all_servers, &ports, settings)?;
     let config_path = state.paths.run_dir.join(format!("probe-{}.json", ports[0]));
     let config_bytes = serde_json::to_vec(&probe).map_err(|err| CmdError::core(err.to_string()))?;
     write_private(&config_path, &config_bytes).map_err(CmdError::io)?;
