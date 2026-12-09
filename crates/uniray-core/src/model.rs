@@ -196,6 +196,51 @@ impl<'de> Deserialize<'de> for RoutingPreset {
     }
 }
 
+/// The look of the UI: one of three colour sets (each with a day and a night
+/// variant), with its own corner radius and power-button shape.
+#[derive(Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum Theme {
+    #[default]
+    Classic,
+    Gamer,
+    Anime,
+}
+
+/// Day, night, or whatever the system is set to.
+#[derive(Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ColorMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// An unknown value (a newer version's theme, a hand edit) falls back to the
+/// default instead of making the whole state unreadable.
+impl<'de> Deserialize<'de> for Theme {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            Some("gamer") => Self::Gamer,
+            Some("anime") => Self::Anime,
+            _ => Self::Classic,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for ColorMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            Some("light") => Self::Light,
+            Some("dark") => Self::Dark,
+            _ => Self::System,
+        })
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum DelayTestMode {
@@ -319,6 +364,10 @@ pub struct Settings {
     pub selected_server: Option<String>,
     /// UI language, `None` follows the system.
     pub locale: Option<String>,
+    /// The colour set of the UI.
+    pub theme: Theme,
+    /// Day, night or the system's.
+    pub color_mode: ColorMode,
     /// Server delay test method: `Http` (real HTTP 204 through proxy) or `Tcp` (TCP handshake RTT).
     #[serde(default)]
     pub delay_test_mode: DelayTestMode,
@@ -438,6 +487,8 @@ impl Default for Settings {
             auto_update_hours: 12,
             selected_server: None,
             locale: None,
+            theme: Theme::default(),
+            color_mode: ColorMode::default(),
             delay_test_mode: DelayTestMode::Http,
             probe_url: default_probe_url(),
             tls_fragment: false,
@@ -466,4 +517,33 @@ fn yes() -> bool {
 
 pub fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::*;
+
+    #[test]
+    fn old_state_without_a_theme_gets_the_defaults() {
+        let settings: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.theme, Theme::Classic);
+        assert_eq!(settings.color_mode, ColorMode::System);
+    }
+
+    #[test]
+    fn unknown_theme_values_fall_back() {
+        let settings: Settings = serde_json::from_str(r#"{"theme":"retro","colorMode":7}"#).unwrap();
+        assert_eq!(settings.theme, Theme::Classic);
+        assert_eq!(settings.color_mode, ColorMode::System);
+    }
+
+    #[test]
+    fn theme_and_mode_round_trip() {
+        let settings = Settings { theme: Theme::Anime, color_mode: ColorMode::Dark, ..Settings::default() };
+        let json = serde_json::to_value(&settings).unwrap();
+        assert_eq!(json["theme"], "anime");
+        assert_eq!(json["colorMode"], "dark");
+        let back: Settings = serde_json::from_value(json).unwrap();
+        assert_eq!((back.theme, back.color_mode), (Theme::Anime, ColorMode::Dark));
+    }
 }
