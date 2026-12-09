@@ -47,16 +47,16 @@ const chart = computed(() => {
       <svg class="chart" :viewBox="`0 0 ${WIDTH} ${HEIGHT}`" preserveAspectRatio="none" aria-hidden="true">
         <defs>
           <linearGradient id="chart-down" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0" stop-color="var(--color-accent)" stop-opacity="0.35" />
-            <stop offset="1" stop-color="var(--color-accent)" stop-opacity="0" />
+            <stop offset="0" stop-color="var(--color-down)" stop-opacity="0.35" />
+            <stop offset="1" stop-color="var(--color-down)" stop-opacity="0" />
           </linearGradient>
         </defs>
         <path :d="chart.area" fill="url(#chart-down)" />
-        <path :d="chart.down" fill="none" stroke="var(--color-accent)" stroke-width="2" vector-effect="non-scaling-stroke" />
+        <path :d="chart.down" fill="none" stroke="var(--color-down)" stroke-width="2" vector-effect="non-scaling-stroke" />
         <path :d="chart.up" fill="none" stroke="var(--color-up)" stroke-width="1.5" stroke-dasharray="3 3" vector-effect="non-scaling-stroke" />
       </svg>
       <div class="legend text-muted">
-        <span><i class="bg-accent" />{{ t("home.legendDown") }}</span>
+        <span><i class="bg-down" />{{ t("home.legendDown") }}</span>
         <span><i class="bg-up" />{{ t("home.legendUp") }}</span>
         <span class="ml-auto">{{ t("home.lastMinute") }}</span>
       </div>

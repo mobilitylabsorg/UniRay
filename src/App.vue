@@ -39,17 +39,6 @@ watch(
   },
 );
 
-// The servers are a tab of their own on a TV and part of the connection
-// screen elsewhere (known once the state has arrived).
-watch(
-  [() => store.isTv, () => router.currentRoute.value.fullPath],
-  ([tv]) => {
-    const route = router.currentRoute.value;
-    if (!tv && route.name === "servers") void router.replace({ name: "connect", hash: "#servers" });
-    else if (tv && route.name === "connect" && route.hash === "#servers") void router.replace({ name: "servers" });
-  },
-);
-
 function focusPage() {
   if (!store.isTv) return;
   const main = document.querySelector("main");
@@ -76,15 +65,10 @@ onMounted(async () => {
 </script>
 
 <template>
-  <!-- A phone or a narrow window: the tabs at the bottom. A wide desktop
-       window: a sidebar on the left, the page centered in the rest. A TV:
-       the tabs are a rail on the left, the margins keep everything inside
-       its overscan. -->
-  <div
-    class="flex h-full"
-    :class="store.isTv ? 'mx-auto max-w-6xl gap-6 px-[4vw] py-[4vh]' : 'flex-col nav:flex-row'"
-  >
-    <BottomNav v-if="store.isTv" variant="rail" />
+  <!-- A phone or a narrow window: the tabs at the bottom. A wide window or a
+       TV: the sidebar on the left, the page in the rest. -->
+  <div class="flex h-full" :class="store.isTv ? '' : 'flex-col nav:flex-row'">
+    <BottomNav v-if="store.isTv" variant="sidebar" />
     <BottomNav v-else variant="sidebar" class="max-nav:hidden" />
     <main class="min-h-0 flex-1 overflow-y-auto pt-[env(safe-area-inset-top)] [container-type:size]">
       <RouterView v-if="store.snapshot" v-slot="{ Component }">
