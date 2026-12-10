@@ -141,7 +141,7 @@ impl Running {
             let hosts: Vec<_> = runtime.corps.iter().filter_map(|corp| {
                 Some((corp.host.clone()?, corp.engine.bypass.first()?.addr.ip()))
             }).collect();
-            let path = super::kill_switch::prepare(&built.config, &settings.direct_dns, peers, &hosts, &state.paths.run_dir).await?;
+            let path = super::kill_switch::prepare(&built.config, peers, &hosts, &state.paths.run_dir).await?;
             // The list's endpoints for the helper's delay test (see the function).
             super::kill_switch::write_probe_scope(&all_servers, &state.paths.run_dir).map_err(CmdError::io)?;
             Some(path)

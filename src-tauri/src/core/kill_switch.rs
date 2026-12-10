@@ -96,20 +96,6 @@ fn endpoint(settings: &Value) -> Option<(String, u16)> {
     (port != 0).then(|| (address.to_owned(), port))
 }
 
-fn dns_endpoint(server: &str) -> Option<(String, u16)> {
-    if let Ok(ip) = server.parse::<IpAddr>() {
-        return Some((ip.to_string(), 53));
-    }
-    let url = tauri::Url::parse(server).ok()?;
-    let port = url.port().or_else(|| match url.scheme() {
-        "https" | "https+local" | "h3" => Some(443),
-        "tcp" | "udp" => Some(53),
-        "tls" | "quic" => Some(853),
-        _ => None,
-    })?;
-    Some((url.host_str()?.trim_matches(['[', ']']).to_owned(), port))
-}
-
 fn saved_hosts(dir: &Path) -> BTreeMap<String, BTreeSet<IpAddr>> {
     std::fs::read(dir.join("kill-switch-hosts.json"))
         .ok()
@@ -148,18 +134,17 @@ pub(super) fn cached_ip(dir: &Path, host: &str, ipv6: bool) -> Option<IpAddr> {
 }
 
 /// The names `prepare` will have to resolve for this run: the selected
-/// server, the direct DNS endpoint and the corporate gateways.
+/// server and the corporate gateways. Not the direct DNS endpoint: no program
+/// but Xray talks to it, and Xray has its own rule.
 #[cfg(any(target_os = "macos", windows))]
 pub(super) fn hosts_to_remember(
     server: Option<&Server>,
-    direct_dns: &str,
     corps: &[CorpNetwork],
 ) -> Vec<(String, u16)> {
     let mut hosts = Vec::new();
     if let Some(server) = server {
         hosts.push((server.address.clone(), server.port));
     }
-    hosts.extend(dns_endpoint(direct_dns));
     for corp in corps {
         if let Ok(info) = corp.info() {
             hosts.push((info.host, 443));
@@ -173,11 +158,10 @@ pub(super) fn hosts_to_remember(
 
 /// Every name a later run may have to resolve with ordinary DNS blocked:
 /// each server of the list (any can be chosen, or switched to by
-/// auto-failover, after a reboot), the direct DNS endpoint and every
-/// corporate gateway.
+/// auto-failover, after a reboot) and every corporate gateway.
 #[cfg(any(target_os = "macos", windows))]
-pub(super) fn every_host(servers: &[Server], direct_dns: &str, corps: &[CorpNetwork]) -> Vec<(String, u16)> {
-    let mut hosts = hosts_to_remember(None, direct_dns, corps);
+pub(super) fn every_host(servers: &[Server], corps: &[CorpNetwork]) -> Vec<(String, u16)> {
+    let mut hosts = hosts_to_remember(None, corps);
     hosts.extend(servers.iter().map(|server| (server.address.clone(), server.port)));
     hosts.retain(|(host, _)| !host.trim().is_empty());
     hosts.sort();
@@ -237,7 +221,6 @@ pub(super) async fn remember(hosts: &[(String, u16)], dir: &Path, prune: bool) {
 
 pub async fn prepare(
     config: &Value,
-    direct_dns: &str,
     mut peers: BTreeSet<SocketAddr>,
     corporate_hosts: &[(String, IpAddr)],
     dir: &Path,
@@ -284,7 +267,6 @@ pub async fn prepare(
             targets.extend(endpoint(obj));
         }
     }
-    targets.extend(dns_endpoint(direct_dns));
     // A reconnect while PF is armed can precede DNS recovery. Fall back only
     // to addresses resolved for this exact host on a previous run.
     let cache_path = dir.join("kill-switch-hosts.json");
@@ -350,10 +332,10 @@ mod tests {
             server
         };
         let servers = [server("localhost"), server("192.0.2.9"), server(""), server("localhost")];
-        let hosts = every_host(&servers, "https://192.0.2.53/dns-query", &[]);
+        let hosts = every_host(&servers, &[]);
         assert_eq!(
             hosts,
-            [("192.0.2.53".to_owned(), 443), ("192.0.2.9".to_owned(), 443), ("localhost".to_owned(), 443)]
+            [("192.0.2.9".to_owned(), 443), ("localhost".to_owned(), 443)]
         );
 
         let dir = std::env::temp_dir().join(uniray_core::model::new_id());
@@ -382,8 +364,8 @@ mod tests {
         };
         let corps = [network("a", "vpn-a.test"), network("b", "198.51.100.7")];
         assert_eq!(
-            hosts_to_remember(None, "https://192.0.2.53/dns-query", &corps),
-            [("192.0.2.53".to_owned(), 443), ("198.51.100.7".to_owned(), 443), ("vpn-a.test".to_owned(), 443)]
+            hosts_to_remember(None, &corps),
+            [("198.51.100.7".to_owned(), 443), ("vpn-a.test".to_owned(), 443)]
         );
 
         let dir = std::env::temp_dir().join(uniray_core::model::new_id());
@@ -401,7 +383,6 @@ mod tests {
         let engines = ["203.0.113.4:1194", "198.51.100.7:1194"].map(|peer| peer.parse().unwrap()).into();
         let path = prepare(
             &config,
-            "https://192.0.2.53/dns-query",
             engines,
             &[("vpn-a.test".into(), "203.0.113.4".parse().unwrap())],
             &dir,
@@ -410,7 +391,7 @@ mod tests {
         .unwrap();
         let (_, _, peers): (String, BTreeSet<String>, BTreeSet<SocketAddr>) =
             serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        for peer in ["203.0.113.4:1194", "198.51.100.7:1194", "192.0.2.5:443", "192.0.2.53:443"] {
+        for peer in ["203.0.113.4:1194", "198.51.100.7:1194", "192.0.2.5:443"] {
             assert!(peers.contains(&peer.parse().unwrap()), "{peer}");
         }
         assert!(peers.iter().all(|peer| !peer.ip().is_loopback()));
@@ -436,6 +417,8 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Exactly the transports' endpoints: the direct DNS (DoH on 443) is not
+    /// among them, or any program could use it to leave the tunnel.
     async fn collects_only_numeric_transport_and_bootstrap_exceptions() {
         let dir = std::env::temp_dir().join(uniray_core::model::new_id());
         std::fs::create_dir(&dir).unwrap();
@@ -451,7 +434,6 @@ mod tests {
         let engine = ["192.0.2.3:1194".parse().unwrap()].into();
         let path = prepare(
             &config,
-            "https://192.0.2.53/dns-query",
             engine,
             &[("intranet.test".into(), "192.0.2.3".parse().unwrap())],
             &dir,
@@ -475,8 +457,7 @@ mod tests {
                 "192.0.2.5:443",
                 "[2001:db8::3]:8443",
                 "192.0.2.10:1443",
-                "192.0.2.3:1194",
-                "192.0.2.53:443"
+                "192.0.2.3:1194"
             ]
             .map(|s| s.parse().unwrap())
             .into()

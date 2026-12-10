@@ -511,7 +511,7 @@ async fn start(app: &AppHandle, with_server: bool, corps: Vec<String>) -> CmdRes
             store.data.corps.iter().filter(|corp| corps.contains(&corp.id)).cloned().collect()
         };
         let server = if with_server { server.as_ref() } else { None };
-        let hosts = kill_switch::hosts_to_remember(server, &settings.direct_dns, &in_run);
+        let hosts = kill_switch::hosts_to_remember(server, &in_run);
         kill_switch::remember(&hosts, &state.paths.run_dir, false).await;
     }
 
@@ -575,7 +575,7 @@ async fn start(app: &AppHandle, with_server: bool, corps: Vec<String>) -> CmdRes
                     let store = state.store.lock().unwrap();
                     (store.data.servers.clone(), store.data.corps.clone())
                 };
-                let hosts = kill_switch::every_host(&servers, &settings.direct_dns, &corps);
+                let hosts = kill_switch::every_host(&servers, &corps);
                 let dir = state.paths.run_dir.clone();
                 tauri::async_runtime::spawn(async move { kill_switch::remember(&hosts, &dir, true).await });
             }
