@@ -12,6 +12,7 @@ mod logs;
 mod monitor;
 mod network;
 mod nodes;
+mod processes;
 mod state;
 mod stats;
 mod subscriptions;
@@ -183,6 +184,7 @@ pub fn run() {
             commands::export_backup,
             commands::import_backup,
             commands::probe_service,
+            processes::list_processes,
             commands::speed_test_download,
             commands::speed_test_upload,
             commands::speed_test_multistream_download,

@@ -2,7 +2,7 @@
 import { computed } from "vue";
 import { useI18n } from "vue-i18n";
 
-import { nameLine, parseServerName } from "../lib/serverName";
+import { parseServerName, pickerLine } from "../lib/serverName";
 import { targetCandidates } from "../lib/nodes";
 import { useAppStore } from "../stores/app";
 
@@ -26,6 +26,6 @@ const missing = computed(() => !!props.modelValue && !candidates.value.some((ser
   >
     <option value="">{{ t("nodes.mainServer") }}</option>
     <option v-if="missing" :value="modelValue!" disabled>{{ t("nodes.targetMissing") }}</option>
-    <option v-for="server in candidates" :key="server.id" :value="server.id">{{ nameLine(parseServerName(server.name)) }}</option>
+    <option v-for="server in candidates" :key="server.id" :value="server.id">{{ pickerLine(parseServerName(server.name)) }}</option>
   </select>
 </template>

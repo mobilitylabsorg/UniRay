@@ -24,6 +24,7 @@ const PATHS = {
   alert: '<path d="M12 4 2.5 20h19L12 4z"/><path d="M12 10v4M12 17h.01"/>',
   down: '<path d="M12 5v14M6 13l6 6 6-6"/>',
   up: '<path d="M12 19V5M6 11l6-6 6 6"/>',
+  activity: '<path d="M3 12h4l3-8 4 16 3-8h4"/>',
   chevron: '<path d="m9 6 6 6-6 6"/>',
   external:
     '<path d="M14 5h5v5M19 5l-8 8M11 7H6a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1v-5"/>',

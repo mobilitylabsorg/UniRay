@@ -4,7 +4,7 @@ import { useI18n } from "vue-i18n";
 
 import { api, type NodeEdit, type Server } from "../lib/api";
 import { canChain, chainCandidates, chainOf } from "../lib/nodes";
-import { nameLine, parseServerName } from "../lib/serverName";
+import { parseServerName, pickerLine } from "../lib/serverName";
 import { useAppStore } from "../stores/app";
 import ModalSheet from "./ModalSheet.vue";
 
@@ -25,7 +25,7 @@ const port = ref(String(props.server.port));
 const json = ref(props.server.source?.kind === "outbound" ? JSON.stringify(props.server.source.value, null, 2) : "");
 const jsonError = ref("");
 
-const label = (server: Server) => nameLine(parseServerName(server.name));
+const label = (server: Server) => pickerLine(parseServerName(server.name));
 const candidates = computed(() => chainCandidates(store.servers, live.value.id));
 const chain = computed(() => chainOf(store.servers, live.value.id) ?? []);
 const via = computed(() => chain.value.slice(0, -1));

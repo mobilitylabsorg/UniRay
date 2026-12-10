@@ -24,6 +24,7 @@ function secret() {
 const TABS: { to: string; icon: IconName; label: string; tvOnly?: boolean }[] = [
   { to: "/", icon: "power", label: "nav.connection" },
   { to: "/routing", icon: "route", label: "nav.routing" },
+  { to: "/connections", icon: "activity", label: "nav.connections" },
   // Elsewhere the list is on the connection screen.
   { to: "/servers", icon: "server", label: "nav.servers", tvOnly: true },
   { to: "/logs", icon: "logs", label: "nav.logs" },

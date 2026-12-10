@@ -306,6 +306,10 @@ pub enum DelayTestMode {
 pub enum RuleKind {
     Domain,
     Ip,
+    /// The app the traffic comes from (Xray's `process` matcher, desktop):
+    /// a process name (`chrome`, `chrome.exe`), the full path of its
+    /// executable, or a folder ending in a slash.
+    Process,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -321,8 +325,8 @@ pub enum RuleAction {
 pub struct Rule {
     pub id: String,
     pub kind: RuleKind,
-    /// A domain (`example.com`, `full:`, `keyword:`, `regexp:`, `geosite:`) or
-    /// an IP/CIDR (`10.0.0.0/8`, `geoip:`).
+    /// A domain (`example.com`, `full:`, `keyword:`, `regexp:`, `geosite:`),
+    /// an IP/CIDR (`10.0.0.0/8`, `geoip:`) or an app (see [`RuleKind::Process`]).
     pub value: String,
     pub action: RuleAction,
     #[serde(default = "yes")]

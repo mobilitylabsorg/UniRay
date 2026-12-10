@@ -150,7 +150,7 @@ pub fn applescript_string(script: &str) -> String {
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::{LaunchError, Process};
+pub use macos::{LaunchError, Probe, Process};
 
 #[cfg(target_os = "macos")]
 #[path = "../../../crates/uniray-helper/src/macos_protocol.rs"]
@@ -182,6 +182,28 @@ mod macos {
     pub struct Process {
         pid: libc::pid_t,
         link: UnixStream,
+    }
+
+    /// A delay-test Xray the service runs for the app (see [`Request::Probe`]);
+    /// it ends when this value is dropped.
+    pub struct Probe {
+        _link: UnixStream,
+    }
+
+    impl Probe {
+        /// Never installs or approves anything (no password prompt in the middle
+        /// of a delay test): without a ready service it is an error.
+        pub fn start(helper: &Path, config: &serde_json::Value) -> Result<Self, LaunchError> {
+            let Some(mut link) = ready(helper)? else {
+                return Err(LaunchError::Failed("the UniRay service is not ready".into()));
+            };
+            protocol::send(link.get_mut(), &Request::Probe { config: config.clone() })?;
+            match protocol::receive(&mut link, 4096)? {
+                Response::Started(_) => Ok(Self { _link: link.into_inner() }),
+                Response::Error(err) => Err(LaunchError::Failed(err)),
+                _ => Err(LaunchError::Failed("unexpected probe response".into())),
+            }
+        }
     }
 
     #[derive(Debug)]

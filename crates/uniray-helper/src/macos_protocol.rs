@@ -26,6 +26,12 @@ pub enum Request {
         engines: Vec<Engine>,
     },
     ReleaseKillSwitch,
+    /// A throwaway Xray for delay tests while the Kill Switch is armed: the
+    /// service runs the installed `uniray-xray` with `config` as the
+    /// approved user, in the Kill Switch's core group (so that the sockets the
+    /// test binds past the tunnel are let out), until this connection closes.
+    /// It answers `Started`, or `Error`.
+    Probe { config: Value },
 }
 
 #[derive(Deserialize, Serialize)]

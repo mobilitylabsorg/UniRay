@@ -819,6 +819,11 @@ pub async fn measure_delays(
 ) -> CmdResult<()> {
     let settings = app.state::<App>().store.lock().unwrap().data.settings.clone();
     if settings.delay_test_mode == uniray_core::model::DelayTestMode::Tcp {
+        #[cfg(target_os = "macos")]
+        if super::kill_switch::armed() {
+            tcp_delays_past_kill_switch(app, &servers, &on_result).await;
+            return Ok(());
+        }
         for batch in servers.chunks(PROBE_BATCH) {
             join_all(batch.iter().map(|server| async {
                 let delay = super::tcp_rtt(&server.address, server.port, super::PROBE_TIMEOUT).await;
@@ -843,6 +848,114 @@ pub async fn measure_delays(
     Ok(())
 }
 
+/// TCP delays with the macOS Kill Switch armed: PF lets a socket bound to the
+/// physical interface out only from the core's group, so the connects are made
+/// by a throwaway Xray the service runs in it (`freedom`, bound to the uplink),
+/// and each is timed as a SOCKS CONNECT through it, which answers once the
+/// server's handshake is done.
+#[cfg(target_os = "macos")]
+async fn tcp_delays_past_kill_switch(app: &AppHandle, servers: &[Server], on_result: &(impl Fn(&str, i64) + Sync)) {
+    let started = match free_port() {
+        Ok(port) => {
+            let config = serde_json::json!({
+                "inbounds": [{ "listen": "127.0.0.1", "port": port, "protocol": "socks", "settings": { "udp": false } }],
+                "outbounds": [{ "protocol": "freedom" }],
+            });
+            ProbeCore::start(app, config, "", true).await.map(|(core, exited)| (core, exited, port))
+        }
+        Err(err) => Err(err),
+    };
+    let (core, mut exited, port) = match started {
+        Ok(started) => started,
+        Err(err) => {
+            logs::push(app, &format!("[Warning] delay test failed: {}", err.message));
+            servers.iter().for_each(|server| on_result(&server.id, -1));
+            return;
+        }
+    };
+    let ready = wait_ready(&[port], &mut exited, READY_TIMEOUT, None).await;
+    for batch in servers.chunks(PROBE_BATCH) {
+        join_all(batch.iter().map(|server| async {
+            let delay = match ready {
+                Ok(()) => socks_tcp_rtt(port, &server.address, server.port, PROBE_TIMEOUT).await,
+                Err(_) => -1,
+            };
+            on_result(&server.id, delay);
+        }))
+        .await;
+    }
+    core.stop().await;
+}
+
+/// The time the SOCKS5 proxy at `127.0.0.1:proxy` takes to connect to
+/// `host:port`, in milliseconds, or -1: the name is resolved here (not timed),
+/// the proxy gets the address.
+#[cfg(any(target_os = "macos", test))]
+async fn socks_tcp_rtt(proxy: u16, host: &str, port: u16, timeout: Duration) -> i64 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let attempt = async {
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await.ok()?.collect();
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy)).await.ok()?;
+        stream.write_all(&[5, 1, 0]).await.ok()?;
+        let mut answer = [0u8; 2];
+        stream.read_exact(&mut answer).await.ok()?;
+        if answer != [5, 0] {
+            return None;
+        }
+        // The proxy takes one request per connection here, so a failed address
+        // costs a new connection to it.
+        for (index, addr) in addrs.iter().enumerate() {
+            if index > 0 {
+                stream = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy)).await.ok()?;
+                stream.write_all(&[5, 1, 0]).await.ok()?;
+                stream.read_exact(&mut answer).await.ok()?;
+            }
+            let mut request = vec![5, 1, 0];
+            match addr.ip() {
+                std::net::IpAddr::V4(ip) => request.extend([1].into_iter().chain(ip.octets())),
+                std::net::IpAddr::V6(ip) => request.extend([4].into_iter().chain(ip.octets())),
+            }
+            request.extend(addr.port().to_be_bytes());
+            let started = Instant::now();
+            stream.write_all(&request).await.ok()?;
+            let mut reply = [0u8; 4];
+            stream.read_exact(&mut reply).await.ok()?;
+            if reply[1] == 0 {
+                return Some(started.elapsed().as_millis() as i64);
+            }
+        }
+        None
+    };
+    tokio::time::timeout(timeout, attempt).await.ok().flatten().unwrap_or(-1)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn socks_tcp_rtt_reads_the_proxys_connect_answer() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let proxy = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let proxy_port = proxy.local_addr().unwrap().port();
+    let serve = tokio::spawn(async move {
+        for answer in [0u8, 5] {
+            let (mut peer, _) = proxy.accept().await.unwrap();
+            let mut hello = [0u8; 3];
+            peer.read_exact(&mut hello).await.unwrap();
+            peer.write_all(&[5, 0]).await.unwrap();
+            let mut request = [0u8; 10];
+            peer.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request[..4], &[5, 1, 0, 1]);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            peer.write_all(&[5, answer, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        }
+    });
+    let delay = socks_tcp_rtt(proxy_port, "127.0.0.1", 443, Duration::from_secs(3)).await;
+    assert!((25..2000).contains(&delay), "{delay}");
+    assert_eq!(socks_tcp_rtt(proxy_port, "127.0.0.1", 443, Duration::from_secs(3)).await, -1);
+    serve.await.unwrap();
+}
+
 async fn probe_batch(
     app: &AppHandle,
     servers: &[Server],
@@ -853,30 +966,114 @@ async fn probe_batch(
     let ports = servers.iter().map(|_| free_port()).collect::<CmdResult<Vec<u16>>>()?;
     let all_servers = state.store.lock().unwrap().data.servers.clone();
     let probe = config::build_probe_in(&servers.iter().collect::<Vec<_>>(), &all_servers, &ports, settings)?;
-    let config_path = state.paths.run_dir.join(format!("probe-{}.json", ports[0]));
-    let config_bytes = serde_json::to_vec(&probe).map_err(|err| CmdError::core(err.to_string()))?;
-    write_private(&config_path, &config_bytes).map_err(CmdError::io)?;
 
-    let command = xray_command(&state.paths.xray, &config_path, &state.paths.assets);
-    let spawned = spawn_supervised(app, command, None);
-    let result = match spawned {
-        Ok((stop, supervisor, mut exited, _)) => {
-            let ready = wait_ready(&ports, &mut exited, READY_TIMEOUT, None).await;
-            if ready.is_ok() {
-                let probe_url = &settings.probe_url;
-                join_all(servers.iter().zip(&ports).map(|(server, port)| async move {
-                    on_result(&server.id, probe_delay(*port, probe_url).await);
-                }))
-                .await;
+    let core = ProbeCore::start(app, probe, &format!("probe-{}.json", ports[0]), true).await;
+    let (core, mut exited) = core?;
+    let ready = wait_ready(&ports, &mut exited, READY_TIMEOUT, None).await;
+    if ready.is_ok() {
+        let probe_url = &settings.probe_url;
+        join_all(servers.iter().zip(&ports).map(|(server, port)| async move {
+            on_result(&server.id, probe_delay(*port, probe_url).await);
+        }))
+        .await;
+    }
+    core.stop().await;
+    ready.map_err(CmdError::core)
+}
+
+/// The throwaway Xray of a delay test, and how it ends.
+enum ProbeCore {
+    /// The app's own child.
+    Own { stop: oneshot::Sender<()>, supervisor: JoinHandle<()>, config: std::path::PathBuf },
+    /// Run by the macOS service while the Kill Switch is armed: PF lets only
+    /// the core's group out, and a child of the app is not in it. It ends when
+    /// the connection drops; `_alive` keeps the exit flag a never-ending one.
+    #[cfg(target_os = "macos")]
+    Service { _process: super::elevated::Probe, _alive: watch::Sender<bool> },
+}
+
+impl ProbeCore {
+    /// Starts it with `config`. `bind` sends its outbounds out of the physical
+    /// interface instead of whatever the routes say (see
+    /// [`bind_outbounds_to_uplink`]).
+    async fn start(
+        app: &AppHandle, mut config: serde_json::Value, file: &str, bind: bool,
+    ) -> CmdResult<(Self, watch::Receiver<bool>)> {
+        let state = app.state::<App>();
+        #[cfg(target_os = "macos")]
+        if bind {
+            bind_outbounds_to_uplink(&mut config);
+            if super::kill_switch::armed() {
+                let helper = state.paths.helper.clone();
+                let started = tokio::task::spawn_blocking(move || super::elevated::Probe::start(&helper, &config))
+                    .await
+                    .map_err(|err| CmdError::core(err.to_string()))?;
+                let process = started.map_err(|err| match err {
+                    super::elevated::LaunchError::Cancelled => CmdError::core("the delay test was cancelled"),
+                    super::elevated::LaunchError::Failed(message) => CmdError::core(message),
+                })?;
+                let (alive, exited) = watch::channel(false);
+                return Ok((Self::Service { _process: process, _alive: alive }, exited));
             }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = bind;
+        let path = state.paths.run_dir.join(file);
+        let bytes = serde_json::to_vec(&config).map_err(|err| CmdError::core(err.to_string()))?;
+        write_private(&path, &bytes).map_err(CmdError::io)?;
+        let command = xray_command(&state.paths.xray, &path, &state.paths.assets);
+        match spawn_supervised(app, command, None) {
+            Ok((stop, supervisor, exited, _)) => Ok((Self::Own { stop, supervisor, config: path }, exited)),
+            Err(err) => {
+                let _ = std::fs::remove_file(path);
+                Err(err)
+            }
+        }
+    }
+
+    async fn stop(self) {
+        if let Self::Own { stop, supervisor, config } = self {
             let _ = stop.send(());
             let _ = supervisor.await;
-            ready.map_err(CmdError::core)
+            let _ = std::fs::remove_file(config);
         }
-        Err(err) => Err(err),
-    };
-    let _ = std::fs::remove_file(config_path);
-    result
+    }
+}
+
+/// Binds every outbound of a probe config to the physical interface (Xray's
+/// `sockopt.interface`), so that its connection to a server is the machine's
+/// own, past a TUN that would otherwise carry it through the live connection:
+/// the delay is that of the server, not of the server behind the one in use.
+/// Without an uplink nothing changes.
+#[cfg(target_os = "macos")]
+fn bind_outbounds_to_uplink(config: &mut serde_json::Value) {
+    if let Some(uplink) = crate::uplink::detect() {
+        bind_outbounds(config, &uplink.name);
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn bind_outbounds(config: &mut serde_json::Value, interface: &str) {
+    for outbound in config["outbounds"].as_array_mut().into_iter().flatten() {
+        outbound["streamSettings"]["sockopt"]["interface"] = interface.into();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn probe_outbounds_are_bound_to_the_uplink() {
+    let mut config = serde_json::json!({
+        "outbounds": [
+            { "tag": "o0", "protocol": "vless", "streamSettings": { "network": "tcp", "sockopt": { "dialerProxy": "frag" } } },
+            { "tag": "frag", "protocol": "freedom" },
+        ],
+    });
+    bind_outbounds(&mut config, "en0");
+    for outbound in config["outbounds"].as_array().unwrap() {
+        assert_eq!(outbound["streamSettings"]["sockopt"]["interface"], "en0");
+    }
+    assert_eq!(config["outbounds"][0]["streamSettings"]["sockopt"]["dialerProxy"], "frag");
+    assert_eq!(config["outbounds"][0]["streamSettings"]["network"], "tcp");
 }
 
 /// One engine delay probe, see [`super::probe_engines`].
@@ -912,19 +1109,23 @@ pub(super) async fn run_engine_probe(app: &AppHandle, run: &EngineRun, probe_url
     }
 }
 
+/// How many timed requests follow the warm-up in an HTTP delay test.
+const PROBE_SAMPLES: usize = 3;
+
 async fn probe_delay(port: u16, probe_url: &str) -> i64 {
-    let request = async {
-        let proxy = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}")).ok()?;
-        let client = reqwest::Client::builder().proxy(proxy).build().ok()?;
+    let Some(client) = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}"))
+        .ok()
+        .and_then(|proxy| reqwest::Client::builder().proxy(proxy).build().ok())
+    else {
+        return -1;
+    };
+    // One client: the warm-up opens the connection the timed requests reuse.
+    super::warm_median(PROBE_TIMEOUT, PROBE_SAMPLES, || async {
         let started = Instant::now();
         let response = client.get(probe_url).send().await.ok()?;
         response.status().is_success().then(|| started.elapsed().as_millis() as i64)
-    };
-    tokio::time::timeout(PROBE_TIMEOUT, request)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(-1)
+    })
+    .await
 }
 
 #[cfg(all(test, not(any(windows, target_os = "macos"))))]

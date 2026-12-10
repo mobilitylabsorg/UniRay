@@ -71,13 +71,29 @@ pub(crate) const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_
 /// Measures true TCP handshake round-trip time (RTT) to `host:port`.
 /// Completing the TCP 3-way handshake (SYN -> SYN/ACK -> ACK) gives the exact network latency
 /// to the server port and proves that the port is not blocked by censorship/firewall.
+///
+/// On desktop the socket is bound to the physical interface, past the TUN:
+/// the TUN's userspace stack answers a handshake itself, which would read 1-7 ms
+/// to a server that is 650 ms away. Without an uplink (no TUN, nothing found) it
+/// is a plain connect. With the Kill Switch armed a bound socket of the app is
+/// dropped by PF (and the firewall); `desktop::measure_delays` then goes
+/// through a core-group process of the service instead.
 pub async fn tcp_rtt(host: &str, port: u16, timeout: std::time::Duration) -> i64 {
     let target = format!("{host}:{port}");
+    #[cfg(desktop)]
+    let uplink = if kill_switch_armed_on_windows() { None } else { crate::uplink::detect() };
     let started = std::time::Instant::now();
     let connect = async {
         let addrs = tokio::net::lookup_host(&target).await.ok()?;
         for addr in addrs {
-            if let Ok(_stream) = tokio::net::TcpStream::connect(addr).await {
+            #[cfg(desktop)]
+            let connected = match &uplink {
+                Some(uplink) => connect_bound(addr, uplink).await.is_ok(),
+                None => tokio::net::TcpStream::connect(addr).await.is_ok(),
+            };
+            #[cfg(not(desktop))]
+            let connected = tokio::net::TcpStream::connect(addr).await.is_ok();
+            if connected {
                 return Some(started.elapsed().as_millis() as i64);
             }
         }
@@ -88,6 +104,84 @@ pub async fn tcp_rtt(host: &str, port: u16, timeout: std::time::Duration) -> i64
         .ok()
         .flatten()
         .unwrap_or(-1)
+}
+
+/// The Windows firewall's Kill Switch rules let only Xray's program out (see
+/// `kill_switch_windows.rs`), so a bound socket of the app would never connect
+/// there: a plain connect, as before. (macOS goes through the service.)
+#[cfg(all(desktop, windows))]
+fn kill_switch_armed_on_windows() -> bool {
+    kill_switch::armed()
+}
+
+#[cfg(all(desktop, not(windows)))]
+fn kill_switch_armed_on_windows() -> bool {
+    false
+}
+
+/// Connects to `addr` from the physical interface (IP_BOUND_IF on macOS,
+/// SO_BINDTODEVICE on Linux, a source address on that interface on Windows),
+/// as `direct_client` in commands.rs does for the speed test.
+#[cfg(desktop)]
+async fn connect_bound(addr: SocketAddr, uplink: &crate::uplink::Uplink) -> std::io::Result<()> {
+    let socket = if addr.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
+    let sock = socket2::SockRef::from(&socket);
+    #[cfg(target_os = "macos")]
+    {
+        let name = std::ffi::CString::new(uplink.name.as_str()).map_err(std::io::Error::other)?;
+        // SAFETY: `name` is a NUL-terminated string.
+        let index = std::num::NonZeroU32::new(unsafe { libc::if_nametoindex(name.as_ptr()) })
+            .ok_or_else(std::io::Error::last_os_error)?;
+        if addr.is_ipv4() { sock.bind_device_by_index_v4(Some(index))? } else { sock.bind_device_by_index_v6(Some(index))? }
+    }
+    #[cfg(target_os = "linux")]
+    sock.bind_device(Some(uplink.name.as_bytes()))?;
+    #[cfg(windows)]
+    {
+        // Only an IPv4 source address is known.
+        let Some(source) = uplink.address.filter(|_| addr.is_ipv4()) else {
+            return Err(std::io::Error::other("no IPv4 source address on the uplink"));
+        };
+        socket.bind(SocketAddr::from((source, 0)))?;
+    }
+    socket.connect(addr).await.map(drop)
+}
+
+/// The middle of `samples` (the mean of the two middle ones for an even count).
+pub(crate) fn median(samples: &mut [i64]) -> Option<i64> {
+    samples.sort_unstable();
+    let n = samples.len();
+    match n {
+        0 => None,
+        _ if n % 2 == 1 => Some(samples[n / 2]),
+        _ => Some((samples[n / 2 - 1] + samples[n / 2]) / 2),
+    }
+}
+
+/// An HTTP delay: one warm-up request (it pays for the connection, the proxy
+/// chain's handshakes and DNS, and is not counted), then up to `measured`
+/// timed ones whose median is the delay. All of it within `budget`; `request`
+/// gives one request's milliseconds, `None` when it failed. A warm-up that
+/// fails is a failure (-1); when the budget ends mid-measurement the samples
+/// so far count, or the warm-up's own time when there are none.
+pub(crate) async fn warm_median<F, Fut>(budget: std::time::Duration, measured: usize, mut request: F) -> i64
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<i64>>,
+{
+    let deadline = tokio::time::Instant::now() + budget;
+    let Ok(Some(warm_up)) = tokio::time::timeout_at(deadline, request()).await else {
+        return -1;
+    };
+    let mut samples = Vec::with_capacity(measured);
+    for _ in 0..measured {
+        match tokio::time::timeout_at(deadline, request()).await {
+            Ok(Some(ms)) => samples.push(ms),
+            Ok(None) => {}
+            Err(_) => break,
+        }
+    }
+    median(&mut samples).unwrap_or(warm_up)
 }
 
 /// A loopback port that is free right now.
@@ -386,7 +480,7 @@ async fn start(app: &AppHandle, with_server: bool, corps: Vec<String>) -> CmdRes
         };
         let server = if with_server { server.as_ref() } else { None };
         let hosts = kill_switch::hosts_to_remember(server, &settings.direct_dns, &in_run);
-        kill_switch::remember(&hosts, &state.paths.run_dir).await;
+        kill_switch::remember(&hosts, &state.paths.run_dir, false).await;
     }
 
     if let Some(previous) = running.take() {
@@ -440,6 +534,19 @@ async fn start(app: &AppHandle, with_server: bool, corps: Vec<String>) -> CmdRes
                 info.mixed_port = mixed_port;
             });
             crate::monitor::start(app);
+            // DNS works now (through the tunnel): remember every server's
+            // address, so a run after a reboot with the Kill Switch's block
+            // in place can reach whichever server it picks.
+            #[cfg(any(target_os = "macos", windows))]
+            if settings.kill_switch {
+                let (servers, corps) = {
+                    let store = state.store.lock().unwrap();
+                    (store.data.servers.clone(), store.data.corps.clone())
+                };
+                let hosts = kill_switch::every_host(&servers, &settings.direct_dns, &corps);
+                let dir = state.paths.run_dir.clone();
+                tauri::async_runtime::spawn(async move { kill_switch::remember(&hosts, &dir, true).await });
+            }
             Ok(())
         }
         Err(err) => {
@@ -556,6 +663,71 @@ mod probe_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn median_of_samples() {
+        assert_eq!(median(&mut []), None);
+        assert_eq!(median(&mut [9, 1, 5]), Some(5));
+        assert_eq!(median(&mut [10, 2, 4, 100]), Some(7));
+    }
+
+    #[tokio::test]
+    async fn warm_up_is_not_counted_and_median_of_the_rest_is() {
+        // The first (cold) request is slow, the others 30, 10, 20.
+        let mut times = vec![900, 30, 10, 20].into_iter();
+        let delay = warm_median(std::time::Duration::from_secs(1), 3, || {
+            let next = times.next();
+            async move { next }
+        })
+        .await;
+        assert_eq!(delay, 20);
+    }
+
+    #[tokio::test]
+    async fn failed_warm_up_fails_and_failed_samples_are_skipped() {
+        let delay = warm_median(std::time::Duration::from_secs(1), 3, || async { None }).await;
+        assert_eq!(delay, -1);
+        let mut results = vec![Some(500), None, Some(40), None].into_iter();
+        let delay = warm_median(std::time::Duration::from_secs(1), 3, || {
+            let next = results.next().flatten();
+            async move { next }
+        })
+        .await;
+        assert_eq!(delay, 40);
+        // Only the warm-up worked: its time stands in.
+        let mut results = vec![Some(500), None, None, None].into_iter();
+        let delay = warm_median(std::time::Duration::from_secs(1), 3, || {
+            let next = results.next().flatten();
+            async move { next }
+        })
+        .await;
+        assert_eq!(delay, 500);
+    }
+
+    #[tokio::test]
+    async fn the_budget_bounds_the_whole_test() {
+        let started = std::time::Instant::now();
+        let delay = warm_median(std::time::Duration::from_millis(100), 3, || async {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            Some(1)
+        })
+        .await;
+        assert_eq!(delay, -1);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn bound_probe_reaches_a_local_listener_or_falls_back() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let delay = tcp_rtt("127.0.0.1", port, std::time::Duration::from_secs(3)).await;
+        // Bound to en0 a loopback target may be unreachable on some hosts; it
+        // must never hang, and a closed port is -1.
+        assert!(delay >= -1);
+        drop(listener);
+        assert_eq!(tcp_rtt("127.0.0.1", port, std::time::Duration::from_secs(3)).await, -1);
+    }
 
     #[test]
     fn engine_ports_chosen_in_a_row_differ() {

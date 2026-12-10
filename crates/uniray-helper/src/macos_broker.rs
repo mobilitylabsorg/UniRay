@@ -142,6 +142,10 @@ impl Service {
                 };
                 protocol::send(&mut peer, &response)
             }
+            Request::Probe { config } => match self.probe(config) {
+                Ok(child) => supervise_probe(child, &mut peer),
+                Err(err) => protocol::send(&mut peer, &Response::Error(err.to_string())),
+            },
             Request::Start {
                 config,
                 log_path,
@@ -163,6 +167,38 @@ impl Service {
                 }
             }
         }
+    }
+
+    /// The delay test's Xray: the installed binary, the approved user's own
+    /// account (no root), the core's group for the Kill Switch's sake and
+    /// nothing else: the config comes in over its stdin, no file, no log.
+    fn probe(&self, mut config: Value) -> io::Result<Child> {
+        if !config.is_object() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid probe configuration"));
+        }
+        config["log"] = json!({ "loglevel": "none" });
+        let mut probe = Command::new(self.bin.join("uniray-xray"));
+        probe
+            .args(["run", "-c", "stdin:"])
+            .env("XRAY_LOCATION_ASSET", &self.assets)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .gid(crate::kill_switch::CORE_GID)
+            .uid(self.uid)
+            .process_group(0);
+        let mut child = probe.spawn()?;
+        let written = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("no stdin"))
+            .and_then(|mut stdin| serde_json::to_writer(&mut stdin, &config).map_err(io::Error::other));
+        if let Err(err) = written {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+        Ok(child)
     }
 
     fn start(
@@ -332,6 +368,34 @@ fn supervise(mut child: Child, peer: &mut UnixStream) -> io::Result<()> {
     result
 }
 
+/// A delay test's Xray runs until the app closes the connection (or it exits
+/// by itself), then it is killed: it holds nothing to stop gracefully.
+fn supervise_probe(mut child: Child, peer: &mut UnixStream) -> io::Result<()> {
+    let result = (|| {
+        protocol::send(peer, &Response::Started(child.id()))?;
+        peer.set_read_timeout(Some(Duration::from_millis(250)))?;
+        loop {
+            if child.try_wait()?.is_some() {
+                return Ok(());
+            }
+            match peer.read(&mut [0u8; 1]) {
+                Ok(_) => return Ok(()),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(err) => return Err(err),
+            }
+        }
+    })();
+    // SAFETY: killpg to the group this daemon made for the child; ESRCH is fine.
+    unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+    let _ = child.kill();
+    let _ = child.wait();
+    result
+}
+
 /// SIGKILL to the whole process group of a worker, then reaps the worker. The
 /// system's DNS goes back to what it was if the worker could not do it: a
 /// worker that is killed does not.
@@ -486,6 +550,21 @@ mod tests {
         daemon.join().unwrap();
         fs::remove_file(&socket).unwrap();
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn probe_ends_with_the_connection() {
+        let (mut service, client) = UnixStream::pair().unwrap();
+        let mut command = Command::new("/bin/sleep");
+        let child = command.arg("15").process_group(0).spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let supervisor = thread::spawn(move || supervise_probe(child, &mut service));
+        let reply: Response = protocol::receive(&mut BufReader::new(&client), 1024).unwrap();
+        assert!(matches!(reply, Response::Started(value) if value == pid as u32));
+        drop(client);
+        supervisor.join().unwrap().unwrap();
+        // SAFETY: signal zero only checks for the reaped process.
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
     }
 
     #[test]

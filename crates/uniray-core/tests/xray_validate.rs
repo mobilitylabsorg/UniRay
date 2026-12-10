@@ -116,6 +116,9 @@ fn settings_variants() -> Vec<Settings> {
                 rule(RuleKind::Domain, "regexp:.*\\.bank\\.example$", RuleAction::Direct),
                 rule(RuleKind::Ip, "10.10.0.0/16", RuleAction::Direct),
                 rule(RuleKind::Ip, "geoip:cn", RuleAction::Block),
+                rule(RuleKind::Process, "chrome.exe", RuleAction::Proxy),
+                rule(RuleKind::Process, "C:/Program Files/App/app.exe", RuleAction::Direct),
+                rule(RuleKind::Process, "C:/Games/", RuleAction::Block),
             ],
             ..Default::default()
         },

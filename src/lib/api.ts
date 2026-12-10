@@ -64,7 +64,13 @@ export interface Routes {
   ru: RouteAction;
   global: RouteAction;
 }
-export type RuleKind = "domain" | "ip";
+export type RuleKind = "domain" | "ip" | "process";
+/** A running app: an executable's name, the path of one of its processes, how many run. */
+export interface RunningApp {
+  name: string;
+  path?: string;
+  count: number;
+}
 export type RuleAction = "proxy" | "direct" | "block";
 export type PerAppMode = "off" | "allow" | "disallow";
 export type Theme = "classic" | "gamer" | "anime" | "zebra";
@@ -436,6 +442,8 @@ export const api = {
   testDelays: (ids?: string[]) => invoke<void>("test_delays", { ids: ids ?? null }),
   checkConnection: () => invoke<CheckResult>("check_connection"),
   listApps: () => invoke<InstalledApp[]>("list_apps"),
+  /** Desktop: the running apps, one per executable name (the app picker of the routing rules). */
+  listProcesses: () => invoke<RunningApp[]>("list_processes"),
   systemColors: () => invoke<SystemColors | null>("system_colors"),
   privilegeState: () => invoke<PrivilegeState>("privilege_state"),
   requestShizuku: () => invoke<PrivilegeState>("request_shizuku"),

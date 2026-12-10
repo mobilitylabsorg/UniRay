@@ -6,6 +6,7 @@ import { api, type Server } from "../lib/api";
 import { dedupeParts, nameLine, parseServerName, protocolName } from "../lib/serverName";
 import { useAppStore } from "../stores/app";
 import AppIcon from "./AppIcon.vue";
+import ServerFlag from "./ServerFlag.vue";
 
 /**
  * A few servers of the list, the chosen one first and then the quickest:
@@ -71,7 +72,7 @@ const select = (server: Server) => store.run(() => api.selectServer(server.id));
       >
         <span class="dot" aria-hidden="true" />
         <span class="body">
-          <span class="title">{{ nameLine(parseServerName(server.name)) }}</span>
+          <span class="title"><ServerFlag :name="parseServerName(server.name)" />{{ nameLine(parseServerName(server.name)) }}</span>
           <span class="sub">{{ subtitle(server) }}</span>
         </span>
         <span v-if="server.delayMs !== null" class="ping tabular-nums" :class="delayClass(server.delayMs)">

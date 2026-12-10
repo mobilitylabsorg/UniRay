@@ -3,12 +3,14 @@ import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
 
 import AppIcon from "../components/AppIcon.vue";
+import AppPickerDialog from "../components/AppPickerDialog.vue";
 import PresetCards from "../components/PresetCards.vue";
 import CorpNetworks from "../components/CorpNetworks.vue";
 import NodeTargetSelect from "../components/NodeTargetSelect.vue";
 import SegmentedControl from "../components/SegmentedControl.vue";
 import ToggleSwitch from "../components/ToggleSwitch.vue";
 import type { RouteAction, Routes, Rule, RuleAction, RuleKind } from "../lib/api";
+import { appLabel, appsWithRules, withAppRules } from "../lib/apps";
 import { DEFAULT_ROUTES, effectiveRoutes, presetOf, ROUTE_ACTIONS } from "../lib/routes";
 import { useAppStore } from "../stores/app";
 
@@ -50,6 +52,14 @@ function chooseTarget(category: keyof Routes, target: string | null) {
 const rules = computed(() => store.settings?.customRules ?? []);
 
 const kind = ref<RuleKind>("domain");
+/** Picking apps to route by is there on Windows; elsewhere an app rule can still be typed in by hand. */
+const canPickApps = computed(() => store.snapshot?.platform === "windows");
+const picking = ref(false);
+const placeholder = computed(() => t({ domain: "routing.valuePlaceholderDomain", ip: "routing.valuePlaceholderIp", process: "routing.valuePlaceholderApp" }[kind.value]));
+async function addApps(names: string[]) {
+  picking.value = false;
+  await save(withAppRules(rules.value, names, action.value, () => crypto.randomUUID()));
+}
 const value = ref("");
 const action = ref<RuleAction>("direct");
 
@@ -141,12 +151,13 @@ function move(index: number, by: number) {
             <select v-model="kind" class="field w-24 shrink-0 px-2" :aria-label="t('routing.kind')">
               <option value="domain">{{ t("routing.domain") }}</option>
               <option value="ip">{{ t("routing.ip") }}</option>
+              <option v-if="store.isDesktop" value="process">{{ t("routing.app") }}</option>
             </select>
             <input
               v-model="value"
               class="field selectable min-w-0 flex-1 basis-40 font-mono text-xs"
-              :placeholder="t(kind === 'domain' ? 'routing.valuePlaceholderDomain' : 'routing.valuePlaceholderIp')"
-              :aria-label="t(kind === 'domain' ? 'routing.valuePlaceholderDomain' : 'routing.valuePlaceholderIp')"
+              :placeholder="placeholder"
+              :aria-label="placeholder"
               spellcheck="false"
               autocapitalize="off"
               @keydown.enter="add"
@@ -155,6 +166,9 @@ function move(index: number, by: number) {
               <select v-model="action" class="field min-w-0 flex-1 px-2 sm:w-32" :aria-label="t('routing.action')">
                 <option v-for="item in ACTIONS" :key="item" :value="item">{{ t(`routing.${item}`) }}</option>
               </select>
+              <button v-if="kind === 'process' && canPickApps" class="btn shrink-0" :title="t('routing.appPick')" @click="picking = true">
+                <AppIcon name="plus" :size="18" /><span>{{ t("routing.appPick") }}</span>
+              </button>
               <button class="btn btn-primary shrink-0" :disabled="!value.trim()" :title="t('routing.addRule')" @click="add">
                 <AppIcon name="plus" :size="18" /><span class="sm:hidden">{{ t("routing.addRule") }}</span><span class="max-sm:hidden">{{ t("common.add") }}</span>
               </button>
@@ -170,7 +184,8 @@ function move(index: number, by: number) {
                 @update:model-value="(enabled: boolean) => toggle(rule, enabled)"
               />
               <div class="flex min-w-0 flex-1 items-center gap-2 transition-opacity duration-200" :class="rule.enabled ? '' : 'opacity-50'">
-                <span class="selectable min-w-0 truncate font-mono text-xs">{{ rule.value }}</span>
+                <span class="selectable min-w-0 truncate font-mono text-xs" :title="rule.value">{{ rule.kind === "process" ? appLabel(rule.value) : rule.value }}</span>
+                <span v-if="rule.kind === 'process'" class="tag shrink-0 bg-raised text-muted">{{ t("routing.appTag") }}</span>
                 <span class="tag shrink-0" :class="ACTION_CLASS[rule.action]">{{ t(`routing.${rule.action}`) }}</span>
               </div>
               <div class="flex shrink-0 items-center">
@@ -194,6 +209,10 @@ function move(index: number, by: number) {
           </TransitionGroup>
         </div>
         <p v-if="rules.length" class="mt-2 px-1 text-xs text-muted">{{ t("routing.rulesHint") }}</p>
+        <p v-if="rules.some((rule) => rule.kind === 'process')" class="mt-1 px-1 text-xs text-muted">{{ t("routing.appHint") }}</p>
+        <Transition name="sheet">
+          <AppPickerDialog v-if="picking" :taken="appsWithRules(rules)" @close="picking = false" @pick="addApps" />
+        </Transition>
       </section>
     </div>
   </div>

@@ -244,6 +244,9 @@ mod unix {
             .arg(config)
             .env("XRAY_LOCATION_ASSET", assets)
             .stdin(Stdio::null());
+        // The Kill Switch lets this group's direct connections out.
+        #[cfg(target_os = "macos")]
+        std::os::unix::process::CommandExt::gid(&mut command, crate::kill_switch::CORE_GID);
         let mut child = match spawn(command) {
             Ok(child) => child,
             Err(err) => {

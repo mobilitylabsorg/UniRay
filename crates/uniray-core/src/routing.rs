@@ -41,6 +41,8 @@ pub fn rules_to(settings: &Settings, nodes: &HashMap<String, String>) -> Vec<Val
         .custom_rules
         .iter()
         .filter(|rule| rule.enabled && !rule.value.trim().is_empty())
+        // Android picks its apps in the VPN service (per-app), not by process.
+        .filter(|rule| rule.kind != RuleKind::Process || !cfg!(target_os = "android"))
         .map(|rule| custom_rule(rule, &proxy_tag(&rule.target)))
         .collect();
 
@@ -115,7 +117,15 @@ fn custom_rule(rule: &Rule, proxy_tag: &str) -> Value {
     match rule.kind {
         RuleKind::Domain => json!({ "domain": [domain_matcher(&rule.value)], "outboundTag": outbound }),
         RuleKind::Ip => json!({ "ip": [rule.value.trim()], "outboundTag": outbound }),
+        RuleKind::Process => json!({ "process": [process_matcher(&rule.value)], "outboundTag": outbound }),
     }
+}
+
+/// What Xray's `process` matcher reads: a name, an absolute path or a folder
+/// (a trailing `/`), with `/` as the separator, as Windows paths are written
+/// by Xray itself (`C:/Program Files/App/app.exe`).
+pub(crate) fn process_matcher(value: &str) -> String {
+    value.trim().replace('\\', "/")
 }
 
 /// A bare `example.com` means the domain and its subdomains; Xray would read
@@ -137,6 +147,35 @@ mod tests {
 
     fn rule(kind: RuleKind, value: &str, action: RuleAction) -> Rule {
         Rule { id: new_id(), kind, value: value.into(), action, enabled: true, target: None }
+    }
+
+    #[test]
+    #[cfg(not(target_os = "android"))]
+    fn app_rules_use_the_process_matcher_and_win_over_the_profile() {
+        let settings = Settings {
+            routing_preset: RoutingPreset::BypassRu,
+            custom_rules: vec![
+                rule(RuleKind::Process, "chrome.exe", RuleAction::Proxy),
+                rule(RuleKind::Process, r"C:\Program Files\Steam\steam.exe", RuleAction::Direct),
+                rule(RuleKind::Process, r"C:\Games\", RuleAction::Block),
+                rule(RuleKind::Process, "  ", RuleAction::Block),
+            ],
+            ..Default::default()
+        };
+        let built = rules(&settings);
+        assert_eq!(built[0], json!({ "process": ["chrome.exe"], "outboundTag": "proxy" }));
+        assert_eq!(built[1], json!({ "process": ["C:/Program Files/Steam/steam.exe"], "outboundTag": "direct" }));
+        assert_eq!(built[2], json!({ "process": ["C:/Games/"], "outboundTag": "block" }));
+        assert_ne!(built[3]["process"], json!([""]));
+    }
+
+    #[test]
+    fn app_rules_do_not_touch_the_dns_split() {
+        let settings = Settings {
+            custom_rules: vec![rule(RuleKind::Process, "chrome", RuleAction::Direct)],
+            ..Default::default()
+        };
+        assert_eq!(dns_split(&settings), dns_split(&Settings::default()));
     }
 
     #[test]

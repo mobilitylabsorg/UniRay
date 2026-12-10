@@ -9,6 +9,10 @@ import (
 	"syscall"
 )
 
+// ovpnPacketBuffer: each end's send and receive buffer of the packet
+// socket, as the Windows UDP socket has.
+const ovpnPacketBuffer = 4 << 20
+
 // ovpnPackets carries the tunnel's IP packets to and from uniray-ovpn, one
 // per Read or Write.
 type ovpnPackets interface {
@@ -39,6 +43,15 @@ func openPackets() (*ovpnChannel, error) {
 	if err == nil {
 		syscall.CloseOnExec(fds[0])
 		syscall.CloseOnExec(fds[1])
+		// macOS gives a datagram socket 4 KiB to receive: two packets. A
+		// burst from the stack or the server overflows it, the packet is
+		// dropped, and the tunnel's TCP takes each loss for congestion
+		// (under 1 MB/s into the work network). Both ends, as on Windows;
+		// best effort: a smaller limit (Linux's rmem_max) still helps.
+		for _, fd := range fds {
+			_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, ovpnPacketBuffer)
+			_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, ovpnPacketBuffer)
+		}
 	}
 	syscall.ForkLock.RUnlock()
 	if err != nil {

@@ -3,6 +3,8 @@
 // and after "|" what kind of server it is. The UI shows the flag as a round
 // picture, the emoji in front of the name, and the rest under it.
 
+import { flagOf } from "./flag";
+
 const REGIONAL_A = 0x1f1e6;
 const FLAG = /^([\u{1F1E6}-\u{1F1FF}]{2})\s*/u;
 const GLOBE = /^🌐️?\s*/u;
@@ -67,6 +69,15 @@ export function parseServerName(raw: string): ServerName {
 export function nameLine(name: ServerName): string {
   const head = name.emoji ? `${name.emoji} ${name.title}` : name.title;
   return name.details.length ? `${head} · ${name.details[0]}` : head;
+}
+
+/**
+ * `nameLine` with the country flag (or 🌐) in front, for plain-text places
+ * such as a `<select>`, where the round flag picture cannot go.
+ */
+export function pickerLine(name: ServerName): string {
+  const mark = name.globe ? "🌐" : flagOf(name.country);
+  return mark ? `${mark} ${nameLine(name)}` : nameLine(name);
 }
 
 /**

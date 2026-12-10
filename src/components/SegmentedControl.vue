@@ -7,12 +7,14 @@ defineProps<{
   label: string;
   /** Fills the width (a phone), the buttons sharing it. */
   block?: boolean;
+  /** Smaller buttons: one of many in a list. */
+  compact?: boolean;
 }>();
 defineEmits<{ "update:modelValue": [value: T] }>();
 </script>
 
 <template>
-  <div class="seg" :class="{ block }" role="group" :aria-label="label">
+  <div class="seg" :class="{ block, compact }" role="group" :aria-label="label">
     <button
       v-for="option in options"
       :key="option.value"
@@ -49,6 +51,22 @@ defineEmits<{ "update:modelValue": [value: T] }>();
   transition:
     color 0.2s,
     background-color 0.2s;
+}
+.seg.compact {
+  gap: 0.125rem;
+  padding: 0.1875rem;
+  border-radius: var(--radius-xl);
+}
+.seg.compact button {
+  min-width: 4.5rem;
+  height: 2rem;
+  border-radius: var(--radius-lg);
+  font-size: 0.75rem;
+}
+@media (pointer: coarse) {
+  .seg.compact button {
+    height: 2.5rem;
+  }
 }
 .seg.block button {
   flex: 1;

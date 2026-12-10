@@ -9,6 +9,7 @@ import { dedupeParts, nameLine, parseServerName, protocolName } from "../lib/ser
 import { useAppStore } from "../stores/app";
 import AppIcon from "./AppIcon.vue";
 import MascotImage from "./MascotImage.vue";
+import ServerFlag from "./ServerFlag.vue";
 
 /**
  * The power button with the state under it: what it says, which server,
@@ -35,10 +36,11 @@ const uptime = computed(() => {
   const since = store.connection?.since;
   return store.status === "connected" && since ? formatDuration(now.value / 1000 - since) : null;
 });
+const serverName = computed(() => (server.value ? parseServerName(server.value.name) : null));
 const subtitle = computed(() => {
   const current = server.value;
-  if (!current) return "";
-  const name = parseServerName(current.name);
+  const name = serverName.value;
+  if (!current || !name) return "";
   const kind = current.protocol === "balancer" ? t("servers.protoBalancer") : protocolName(current.protocol);
   return dedupeParts([nameLine(name), kind, uptime.value]).join(" · ");
 });
@@ -65,7 +67,7 @@ const mascotLook = computed(() => mascotState(store.status, error.value !== null
     <div class="status-row" :class="{ 'with-mascot': mascot !== 'none' }">
       <div class="state">
         <div class="status" aria-live="polite">{{ corpOnly ? t("home.corpOnly") : t(`status.${store.status}`) }}</div>
-        <div v-if="server" class="sub">{{ subtitle }}</div>
+        <div v-if="server" class="sub"><ServerFlag v-if="serverName" :name="serverName" />{{ subtitle }}</div>
         <div v-else class="sub">{{ t("home.chooseServer") }}</div>
       </div>
       <MascotImage v-if="mascot !== 'none'" :kind="mascot" :state="mascotLook" :dark="dark" />

@@ -121,9 +121,20 @@ fn rules(
             peer.port()
         ));
     }
+    // The core's own direct traffic (the RU category, rules sent direct, a
+    // provider's direct routing, its direct DNS) goes anywhere: the helper
+    // starts Xray with this group, and nothing else on the machine has it.
+    policy.push_str(&format!(
+        "pass out quick proto {{ tcp udp }} group {CORE_GID} no state\n"
+    ));
     policy.push_str(IDLE_POLICY);
     Ok(policy)
 }
+
+/// The group Xray runs with (its user stays root, which the TUN needs). A
+/// number no account or group of macOS uses: the Kill Switch lets this
+/// group's sockets out, and only Xray must match it.
+pub const CORE_GID: u32 = 34552;
 
 const IDLE_POLICY: &str = concat!(
     "pass out quick on lo0 all no state\n",
@@ -746,6 +757,9 @@ mod tests {
         assert!(text.contains("pass out quick on utun92 from fdfe:dcba:9876::/126 to any no state"));
         assert!(text.contains("to 192.0.2.4 port 443 user root"));
         assert!(text.contains("inet6 proto { tcp udp } to 2001:db8::1 port 1194 user root"));
+        // The core's direct traffic passes before the final block.
+        let core = text.find(&format!("pass out quick proto {{ tcp udp }} group {CORE_GID} no state\n")).unwrap();
+        assert!(core < text.find("block drop out quick all").unwrap());
         assert!(text.ends_with("block drop out quick all\n"));
         for invalid in ["en0", "utun", "utun1\npass out all"] {
             assert!(rules(invalid, &sources, &peers).is_err());

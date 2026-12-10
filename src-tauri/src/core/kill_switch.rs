@@ -149,19 +149,37 @@ pub(super) fn hosts_to_remember(
     hosts
 }
 
+/// Every name a later run may have to resolve with ordinary DNS blocked:
+/// each server of the list (any can be chosen, or switched to by
+/// auto-failover, after a reboot), the direct DNS endpoint and every
+/// corporate gateway.
+#[cfg(any(target_os = "macos", windows))]
+pub(super) fn every_host(servers: &[Server], direct_dns: &str, corps: &[CorpNetwork]) -> Vec<(String, u16)> {
+    let mut hosts = hosts_to_remember(None, direct_dns, corps);
+    hosts.extend(servers.iter().map(|server| (server.address.clone(), server.port)));
+    hosts.retain(|(host, _)| !host.trim().is_empty());
+    hosts.sort();
+    hosts.dedup();
+    hosts
+}
+
 /// Resolves `hosts` while the previous tunnel still passes DNS and remembers
 /// the answers for `prepare`, which runs after the Kill Switch has installed
 /// its idle policy and ordinary DNS stops working. Best effort: a name that
-/// does not resolve keeps whatever an earlier run saved.
+/// does not resolve keeps whatever an earlier run saved. With `prune`, `hosts`
+/// is the whole list ([`every_host`]): names no longer in it are forgotten.
 #[cfg(any(target_os = "macos", windows))]
-pub(super) async fn remember(hosts: &[(String, u16)], dir: &Path) {
-    let lookups = hosts
-        .iter()
-        .filter(|(host, _)| host.parse::<IpAddr>().is_err())
-        .map(|(host, port)| async move {
+pub(super) async fn remember(hosts: &[(String, u16)], dir: &Path, prune: bool) {
+    use futures_util::StreamExt;
+
+    // Owned first: the future is spawned, and a borrowing filter in it is
+    // not Send for every lifetime.
+    let names: Vec<(String, u16)> =
+        hosts.iter().filter(|(host, _)| host.parse::<IpAddr>().is_err()).cloned().collect();
+    let lookups = names.into_iter().map(|(host, port)| async move {
             let found = tokio::time::timeout(
                 Duration::from_secs(3),
-                tokio::net::lookup_host((host.as_str(), *port)),
+                tokio::net::lookup_host((host.clone(), port)),
             )
             .await;
             let ips = match found {
@@ -171,11 +189,18 @@ pub(super) async fn remember(hosts: &[(String, u16)], dir: &Path) {
                     .collect::<BTreeSet<_>>(),
                 _ => BTreeSet::new(),
             };
-            (host.clone(), ips)
+            (host, ips)
         });
+    // A list of a few hundred servers: a few lookups at a time.
+    let found: Vec<_> = futures_util::stream::iter(lookups).buffer_unordered(16).collect().await;
     let mut cache = saved_hosts(dir);
     let mut changed = false;
-    for (host, ips) in futures_util::future::join_all(lookups).await {
+    if prune {
+        let before = cache.len();
+        cache.retain(|host, _| hosts.iter().any(|(name, _)| name == host));
+        changed = cache.len() != before;
+    }
+    for (host, ips) in found {
         if !ips.is_empty() && cache.get(&host) != Some(&ips) {
             cache.insert(host, ips);
             changed = true;
@@ -264,7 +289,8 @@ pub async fn prepare(
         }
         let ips = cache.get(&host).ok_or_else(|| {
             CmdError::core(format!(
-                "Kill Switch cannot resolve the VPN endpoint {host}"
+                "Kill Switch cannot resolve the VPN endpoint {host}: DNS is blocked and its address \
+                 was never saved. Turn the Kill Switch off to connect once, or use the server's IP address"
             ))
         })?;
         peers.extend(ips.iter().map(|ip| SocketAddr::new(*ip, port)));
@@ -287,6 +313,39 @@ pub async fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every server is remembered, not only the selected one, and a full
+    /// remember forgets the servers that are gone.
+    #[cfg(any(target_os = "macos", windows))]
+    #[tokio::test]
+    async fn every_server_is_remembered_and_gone_ones_forgotten() {
+        let server = |address: &str| {
+            let mut server = uniray_core::links::parse_link(
+                "vless://00000000-0000-0000-0000-000000000000@192.0.2.1:443?security=tls#s",
+            )
+            .unwrap();
+            server.address = address.into();
+            server
+        };
+        let servers = [server("localhost"), server("192.0.2.9"), server(""), server("localhost")];
+        let hosts = every_host(&servers, "https://192.0.2.53/dns-query", &[]);
+        assert_eq!(
+            hosts,
+            [("192.0.2.53".to_owned(), 443), ("192.0.2.9".to_owned(), 443), ("localhost".to_owned(), 443)]
+        );
+
+        let dir = std::env::temp_dir().join(uniray_core::model::new_id());
+        std::fs::create_dir(&dir).unwrap();
+        let old: BTreeMap<String, BTreeSet<IpAddr>> =
+            [("gone.test".to_owned(), BTreeSet::from(["198.51.100.1".parse().unwrap()]))].into();
+        std::fs::write(dir.join("kill-switch-hosts.json"), serde_json::to_vec(&old).unwrap()).unwrap();
+        // Without prune (a reconnect's few names) the others stay.
+        remember(&[("unresolvable.invalid".to_owned(), 443)], &dir, false).await;
+        assert!(saved_hosts(&dir).contains_key("gone.test"));
+        remember(&hosts, &dir, true).await;
+        assert!(!saved_hosts(&dir).contains_key("gone.test"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     /// Two OpenVPN networks in one run: both gateways are looked up ahead of
     /// the policy, and both servers' addresses are allowed peers.
