@@ -135,6 +135,28 @@ pub fn dependencies(main: &Server, servers: &[Server], settings: &Settings) -> V
     ids
 }
 
+/// The chains of the connection to `main` as text, `"A → B"` (the first hop
+/// first), one per chained server: its own and those its rules go through.
+/// Empty without Advanced node settings or without a chain.
+pub fn chain_labels(main: &Server, servers: &[Server], settings: &Settings) -> Vec<String> {
+    if !settings.advanced_nodes {
+        return Vec::new();
+    }
+    let mut labels: Vec<String> = Vec::new();
+    let mut targets = vec![main];
+    targets.extend(wanted_targets(settings).iter().filter_map(|id| servers.iter().find(|server| &server.id == id)));
+    for server in targets {
+        let Ok(links) = chain(server, servers) else { continue };
+        if links.len() > 1 {
+            let label = links.iter().map(|link| link.name.as_str()).collect::<Vec<_>>().join(" → ");
+            if !labels.contains(&label) {
+                labels.push(label);
+            }
+        }
+    }
+    labels
+}
+
 /// The servers the rules and categories name, in the order they are read.
 fn wanted_targets(settings: &Settings) -> Vec<String> {
     let routes = settings.routes();

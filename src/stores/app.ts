@@ -139,6 +139,13 @@ export const useAppStore = defineStore("app", () => {
   /** The localized text of a backend error, with its detail when it adds any. */
   function describe(error: CmdError): string {
     const { t, te } = i18n.global;
+    if (error.code === "coreChain") {
+      // "A → B, C → D\nreason": the chains to look at, then what failed.
+      const [chains, ...rest] = error.message.split("\n");
+      const detail = rest.join("\n");
+      const title = t("errors.coreChain", { chains });
+      return detail ? `${title}: ${detail}` : title;
+    }
     const key = `errors.${error.code}`;
     const title = te(key) ? t(key) : t("errors.other");
     const detailed = ["update", "corpVia", "core", "coreStopped", "teardown", "network", "http", "invalidLink", "invalidConfig", "invalidSettings", "other", "io"];

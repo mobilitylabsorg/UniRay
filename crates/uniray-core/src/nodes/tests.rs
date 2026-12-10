@@ -508,3 +508,19 @@ fn a_subscription_server_is_cloned_not_edited() {
     assert_eq!(wg.name, "home");
     assert!(apply_edit(&mut wg, Edit { port: Some(1), ..Default::default() }).is_err());
 }
+
+#[test]
+fn chain_labels_name_the_hops_in_order() {
+    let hop = node("A", "hop.example.com");
+    let exit = chained(node("B", "exit.example.com"), &hop);
+    let all = vec![hop.clone(), exit.clone()];
+    assert_eq!(chain_labels(&exit, &all, &advanced()), ["A → B"]);
+    assert!(chain_labels(&exit, &all, &Settings::default()).is_empty());
+    assert!(chain_labels(&hop, &all, &advanced()).is_empty());
+    let settings = Settings {
+        route_targets: RouteTargets { global: Some(exit.id.clone()), ..Default::default() },
+        custom_rules: vec![proxy_rule("a.example", Some(&exit))],
+        ..advanced()
+    };
+    assert_eq!(chain_labels(&hop, &all, &settings), ["A → B"]);
+}
