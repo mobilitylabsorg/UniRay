@@ -164,6 +164,10 @@ impl Failover {
         let Some(best) = best else {
             self.retry_after = Some(now + SEARCH_BACKOFF[self.empty_searches.min(SEARCH_BACKOFF.len() - 1)]);
             self.empty_searches += 1;
+            // Nobody left to try: the servers that failed earlier may be back
+            // by the next search, so they are candidates again (the breaker
+            // still bounds the switching).
+            self.tried.clear();
             if self.said_no_candidates {
                 return Action::None;
             }
