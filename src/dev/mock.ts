@@ -60,6 +60,7 @@ const settings = {
   proxyPassword: "x",
   routingPreset: "bypassRu",
   customRoutes: { local: "direct", ru: "proxy", global: "proxy" },
+  serviceRoutes: params.has("svc") ? { youtube: "proxy", steam: "direct", telegram: "proxy" } : {},
   customRules: [{ id: "r1", kind: "domain", value: "example.com", action: "direct", enabled: true }],
   remoteDns: "https://1.1.1.1/dns-query",
   directDns: "https://8.8.8.8/dns-query",
@@ -161,7 +162,19 @@ export async function installMock() {
         case "get_state":
           return structuredClone(snapshot);
         case "get_logs":
-          return [1, 2, 3].map((id) => ({ id, time: Date.now() - id * 1000, level: id === 2 ? "warning" : "info", text: `sample log line ${id}` }));
+          return [
+            ...[1, 2, 3].map((id) => ({ id, time: Date.now() - id * 1000, level: id === 2 ? "warning" : "info", text: `sample log line ${id}` })),
+            ...[
+              "from 127.0.0.1:51514 accepted tcp:www.youtube.com:443 [mixed -> proxy]",
+              "from 127.0.0.1:51520 accepted tcp:example.com:443 [mixed -> direct]",
+              "from 192.168.1.23:40112 accepted tcp:api.telegram.org:443 [mixed -> proxy]",
+              "from 127.0.0.1:51533 accepted tcp:gosuslugi.ru:443 [mixed -> direct]",
+              "from 192.168.1.23:40118 accepted udp:149.154.167.51:443 [mixed -> proxy]",
+              "from 127.0.0.1:51540 accepted tcp:ads.tracker.test:443 [mixed -> block]",
+              "from 127.0.0.1:51544 accepted tcp:git.office.test:22 [mixed -> corp-via]",
+              "from 127.0.0.1:51551 accepted tcp:www.youtube.com:443 [mixed -> proxy]",
+            ].map((text, index) => ({ id: 10 + index, time: Date.now() - (9 - index) * 4000, level: "access", text })),
+          ];
         case "take_deep_links":
           return [];
         case "save_settings":

@@ -1,7 +1,8 @@
 //! Tray icon (desktop): the connection at a glance and at hand, and the way
 //! back to a hidden window.
 //!
-//! The menu opens the window, shows the current server (greyed out, as a
+//! A click opens the window; on macOS it opens the small panel under the
+//! icon instead (panel.rs). The menu (the right click) opens the window, shows the current server (greyed out, as a
 //! label), connects or disconnects, switches servers and quits. It follows the
 //! app's state and its language.
 
@@ -72,10 +73,19 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
+                rect,
                 ..
             } = event
             {
-                show_main_window(tray.app_handle());
+                // macOS: the small panel under the icon; the window is one
+                // press further, in the panel. Elsewhere the window itself.
+                #[cfg(target_os = "macos")]
+                crate::panel::toggle(tray.app_handle(), rect);
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = rect;
+                    show_main_window(tray.app_handle());
+                }
             }
         });
     if let Some(icon) = app.default_window_icon() {

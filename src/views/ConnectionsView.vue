@@ -52,7 +52,7 @@ async function choose(item: Connection, action: RuleAction) {
   await store.saveSettings({ customRules: withRule(rules.value, item, action, crypto.randomUUID()) });
   store.toast(t("connections.ruleSaved", { host: item.host, action: t(`routing.short.${action}`) }));
 }
-/** A narrow window or a phone stacks the choice under the row. */
+/** Phones do not get this page; a narrow window stacks the choice under the row. */
 const block = computed(() => !store.wide);
 </script>
 

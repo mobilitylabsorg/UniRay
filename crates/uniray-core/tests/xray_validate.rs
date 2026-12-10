@@ -12,7 +12,7 @@ use base64::Engine;
 use serde_json::{json, Value};
 use uniray_core::config::{self, build, build_probe, Bypass, LogSink, Runtime, Tun};
 use uniray_core::links::parse_link;
-use uniray_core::model::{new_id, RouteAction, RoutingPreset, Routes, Rule, RuleAction, RuleKind, Server, Settings};
+use uniray_core::model::{new_id, RouteAction, RoutingPreset, Routes, Rule, RuleAction, RuleKind, Server, ServiceAction, Settings};
 use uniray_core::subscription::parse_response;
 
 const UUID: &str = "5783a3e7-e373-51cd-8642-c83782b807c5";
@@ -105,6 +105,21 @@ fn settings_variants() -> Vec<Settings> {
         },
         // The network's own DNS as the direct one (provider's DNS).
         Settings { direct_dns: "192.168.1.1".into(), direct_dns_from_network: true, ..Default::default() },
+        // Every service of the catalog, so that Xray checks each geosite/geoip tag exists.
+        Settings {
+            routing_preset: RoutingPreset::Custom,
+            custom_routes: Routes { local: RouteAction::Direct, ru: RouteAction::Direct, global: RouteAction::Proxy },
+            block_ads: true,
+            service_routes: uniray_core::services::CATALOG
+                .iter()
+                .enumerate()
+                .map(|(index, service)| {
+                    let action = [ServiceAction::Direct, ServiceAction::Proxy, ServiceAction::Block][index % 3];
+                    (service.id.to_owned(), action)
+                })
+                .collect(),
+            ..Default::default()
+        },
         Settings {
             routing_preset: RoutingPreset::BypassRu,
             remote_dns: "https://dns.google/dns-query".into(),

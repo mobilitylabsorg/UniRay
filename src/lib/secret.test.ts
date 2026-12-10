@@ -1,13 +1,26 @@
-import assert from "node:assert/strict";
-import { test } from "vitest";
+import { createHash } from "node:crypto";
+import { describe, expect, it } from "vitest";
 
-import { tapCounter } from "./secret.ts";
+import { opens, suffixes } from "./secret";
 
-test("seven quick taps are the key, slow ones are not", () => {
-  const quick = tapCounter(7, 3000);
-  const results = [0, 100, 200, 300, 400, 500, 600].map((at) => quick(at));
-  assert.deepEqual(results, [false, false, false, false, false, false, true]);
+const digest = createHash("sha256").update("friends.example").digest("hex");
 
-  const slow = tapCounter(7, 3000);
-  assert.equal([0, 1000, 2000, 3000, 4000, 5000, 6000].some((at) => slow(at)), false);
+describe("the hidden theme's key", () => {
+  it("lists a host's domains down to two labels", () => {
+    expect(suffixes("VPN.eu.friends.example.")).toEqual(["vpn.eu.friends.example", "eu.friends.example", "friends.example"]);
+    expect(suffixes("10.8.0.1")).toEqual([]);
+    expect(suffixes("2a00::1")).toEqual([]);
+    expect(suffixes("localhost")).toEqual([]);
+  });
+
+  it("is a host in the domain, not one that only looks like it", async () => {
+    expect(await opens(["ams.example.test", "vpn.friends.example"], digest)).toBe(true);
+    expect(await opens(["friends.example"], digest)).toBe(true);
+    expect(await opens(["notfriends.example", "friends.example.test", "10.0.0.1"], digest)).toBe(false);
+    expect(await opens([], digest)).toBe(false);
+  });
+
+  it("is not opened by ordinary servers", async () => {
+    expect(await opens(["ams.example.test", "vpn.example.com"])).toBe(false);
+  });
 });

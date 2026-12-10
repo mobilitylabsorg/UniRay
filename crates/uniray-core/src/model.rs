@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -208,6 +210,30 @@ impl<'de> Deserialize<'de> for RoutingPreset {
     }
 }
 
+/// What to do with a service from the catalog (`crate::services`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ServiceAction {
+    /// Whatever the three choices of the routes decide for its addresses.
+    #[default]
+    Default,
+    Proxy,
+    Direct,
+    Block,
+}
+
+/// The service map without the entries whose action this build does not know.
+fn lenient_services<'de, D>(deserializer: D) -> Result<BTreeMap<String, ServiceAction>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = BTreeMap::<String, Value>::deserialize(deserializer).unwrap_or_default();
+    Ok(raw
+        .into_iter()
+        .filter_map(|(id, value)| ServiceAction::deserialize(value).ok().map(|action| (id, action)))
+        .collect())
+}
+
 /// The look of the UI: one of three colour sets (each with a day and a night
 /// variant), with its own corner radius and power-button shape.
 #[derive(Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -384,6 +410,11 @@ pub struct Settings {
     /// The servers the `Proxy` categories go through, see [`RouteTargets`].
     pub route_targets: RouteTargets,
     pub custom_rules: Vec<Rule>,
+    /// Service id (`crate::services`) -> action: the ready services of the
+    /// `Custom` profile (kept while a template is picked, which ignores them).
+    /// A missing id means `ServiceAction::Default`.
+    #[serde(deserialize_with = "lenient_services")]
+    pub service_routes: BTreeMap<String, ServiceAction>,
     /// DNS server reached through the proxy.
     pub remote_dns: String,
     /// DNS server reached directly, out the physical interface. It resolves the
@@ -523,6 +554,13 @@ impl Settings {
     pub fn routes(&self) -> Routes {
         self.routing_preset.routes().unwrap_or(self.custom_routes)
     }
+
+    /// The services that get a rule of their own, in the order the rules go:
+    /// none while a template is picked.
+    pub fn services(&self) -> impl Iterator<Item = (&'static crate::services::Service, ServiceAction)> + '_ {
+        let custom = self.routing_preset == RoutingPreset::Custom;
+        crate::services::chosen(&self.service_routes).filter(move |_| custom)
+    }
 }
 
 impl Default for Settings {
@@ -540,6 +578,7 @@ impl Default for Settings {
             advanced_nodes: false,
             route_targets: RouteTargets::default(),
             custom_rules: Vec::new(),
+            service_routes: BTreeMap::new(),
             remote_dns: "https://1.1.1.1/dns-query".into(),
             // A different host than remote_dns, so one routing rule can send
             // this resolver's queries out directly while remote_dns's go

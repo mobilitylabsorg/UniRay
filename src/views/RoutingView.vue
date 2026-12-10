@@ -6,11 +6,13 @@ import AppIcon from "../components/AppIcon.vue";
 import AppPickerDialog from "../components/AppPickerDialog.vue";
 import PresetCards from "../components/PresetCards.vue";
 import CorpNetworks from "../components/CorpNetworks.vue";
+import ModalSheet from "../components/ModalSheet.vue";
 import NodeTargetSelect from "../components/NodeTargetSelect.vue";
 import SegmentedControl from "../components/SegmentedControl.vue";
 import ToggleSwitch from "../components/ToggleSwitch.vue";
-import type { RouteAction, Routes, Rule, RuleAction, RuleKind } from "../lib/api";
+import type { RouteAction, Routes, Rule, RuleAction, RuleKind, ServiceAction } from "../lib/api";
 import { appLabel, appsWithRules, withAppRules } from "../lib/apps";
+import { chosenServices, SERVICE_CATEGORIES, SERVICES, type ServiceCategory } from "../lib/services";
 import { DEFAULT_ROUTES, effectiveRoutes, presetOf, ROUTE_ACTIONS } from "../lib/routes";
 import { useAppStore } from "../stores/app";
 
@@ -40,7 +42,67 @@ const summary = computed(() =>
 // that is the profile again, otherwise it is "custom".
 function choose(category: keyof Routes, action: RouteAction) {
   const next: Routes = { ...routes.value, [category]: action };
-  return store.saveSettings({ routingPreset: presetOf(next), customRoutes: next });
+  // Services left over from the custom profile stay asleep under a template.
+  const services = chosen.value.length > 0 && store.settings?.routingPreset === "custom";
+  return store.saveSettings({ routingPreset: presetOf(next, services), customRoutes: next });
+}
+
+// The ready services: a choice of its own for a known service or game. They
+// belong to the custom profile, so the first choice switches to it, keeping
+// the three groups as they are.
+const serviceCategory = ref<ServiceCategory>("video");
+
+// The 18+ tab opens after the user says they are of age; asked once on this
+// device.
+const ADULT_KEY = "uniray.adult";
+function adultStored(): boolean {
+  try {
+    return localStorage.getItem(ADULT_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+const adultOk = ref(adultStored());
+const askAdult = ref(false);
+
+function openCategory(category: ServiceCategory) {
+  if (category === "adult" && !adultOk.value) {
+    askAdult.value = true;
+    return;
+  }
+  serviceCategory.value = category;
+}
+
+function confirmAdult() {
+  adultOk.value = true;
+  askAdult.value = false;
+  try {
+    localStorage.setItem(ADULT_KEY, "1");
+  } catch {
+    // Without storage the answer lasts until the app is closed.
+  }
+  serviceCategory.value = "adult";
+}
+const serviceRoutes = computed(() => store.settings?.serviceRoutes ?? {});
+const chosen = computed(() => chosenServices(serviceRoutes.value));
+const servicesShown = computed(() => SERVICES.filter((service) => service.category === serviceCategory.value));
+const chosenIn = (category: ServiceCategory) => SERVICES.filter((service) => service.category === category && chosen.value.includes(service.id)).length;
+/** A template is picked: the choices are kept but not applied. */
+const servicesIdle = computed(() => chosen.value.length > 0 && store.settings?.routingPreset !== "custom");
+const serviceOptions = computed(() => [
+  { value: "default" as ServiceAction, label: t("routing.serviceDefault"), tone: "ink" as const },
+  ...ROUTE_ACTIONS.map((value) => ({ value: value as ServiceAction, label: t(`routing.short.${value}`), tone: TONES[value] })),
+]);
+
+/** The catch-all of a category has no brand: its name is ours. */
+const serviceName = (service: { id: string; name: string }) => service.name || t("routing.serviceAdultAll");
+
+function chooseService(id: string, action: ServiceAction) {
+  const next = { ...serviceRoutes.value };
+  if (action === "default") delete next[id];
+  else next[id] = action;
+  const any = chosenServices(next).length > 0;
+  return store.saveSettings({ serviceRoutes: next, routingPreset: presetOf(routes.value, any), customRoutes: routes.value });
 }
 
 /** Advanced node settings: the server a `proxy` category goes through. */
@@ -106,7 +168,7 @@ function move(index: number, by: number) {
 
     <PresetCards class="mb-3" />
 
-    <section class="card cats" :aria-label="t('routing.categories')">
+    <section class="cats" :aria-label="t('routing.categories')">
       <div v-for="category in CATEGORIES" :key="category" class="cat">
         <div class="min-w-0 flex-1">
           <div class="cat-title">{{ t(`routing.category.${category}`) }}</div>
@@ -129,6 +191,61 @@ function move(index: number, by: number) {
         </div>
       </div>
     </section>
+
+    <!-- Ready services, by category; closed until asked for. -->
+    <details class="svc">
+      <summary>
+        <span class="min-w-0 flex-1">
+          <span class="cat-title">{{ t("routing.services") }}</span>
+          <span class="cat-note block">{{ chosen.length ? t("routing.servicesChosen", { n: chosen.length }) : t("routing.servicesNone") }}</span>
+        </span>
+        <AppIcon name="chevron" :size="18" class="chev shrink-0 text-muted" />
+      </summary>
+      <div class="svc-body">
+        <p v-if="servicesIdle" class="svc-idle">
+          {{ t("routing.servicesIdle") }}
+          <button type="button" class="font-semibold underline" @click="store.saveSettings({ routingPreset: 'custom', customRoutes: routes })">
+            {{ t("routing.servicesEnable") }}
+          </button>
+        </p>
+        <div class="svc-tabs" role="tablist" :aria-label="t('routing.services')">
+          <button
+            v-for="category in SERVICE_CATEGORIES"
+            :key="category"
+            type="button"
+            role="tab"
+            :aria-selected="serviceCategory === category"
+            @click="openCategory(category)"
+          >
+            {{ t(`routing.serviceCategories.${category}`) }}<span v-if="chosenIn(category)" class="svc-n">{{ chosenIn(category) }}</span>
+          </button>
+        </div>
+        <ul>
+          <li v-for="service in servicesShown" :key="service.id" class="svc-row" :class="{ block }">
+            <span class="min-w-0 flex-1 truncate text-sm font-medium">{{ serviceName(service) }}</span>
+            <SegmentedControl
+              :model-value="serviceRoutes[service.id] ?? 'default'"
+              :options="serviceOptions"
+              :label="serviceName(service)"
+              :block="block"
+              compact
+              @update:model-value="(action: ServiceAction) => chooseService(service.id, action)"
+            />
+          </li>
+        </ul>
+        <p class="svc-hint">{{ t("routing.servicesHint") }}</p>
+      </div>
+    </details>
+
+    <Transition name="sheet">
+      <ModalSheet v-if="askAdult" :title="t('routing.adultTitle')" @close="askAdult = false">
+        <p class="text-sm leading-relaxed">{{ t("routing.adultText") }}</p>
+        <div class="mt-4 flex flex-wrap justify-end gap-2">
+          <button type="button" class="btn btn-quiet" @click="askAdult = false">{{ t("routing.adultNo") }}</button>
+          <button type="button" class="btn btn-primary" @click="confirmAdult">{{ t("routing.adultYes") }}</button>
+        </div>
+      </ModalSheet>
+    </Transition>
 
     <section class="result" aria-live="polite">
       <h2>{{ t("routing.summaryTitle") }}</h2>
@@ -220,7 +337,102 @@ function move(index: number, by: number) {
 
 <style scoped>
 .cats {
-  padding: 0.375rem 1.125rem;
+  padding: 0 0.25rem;
+  border-bottom: 1px solid var(--color-line);
+}
+.svc {
+  border-bottom: 1px solid var(--color-line);
+}
+.svc summary {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  min-height: 3.75rem;
+  padding: 0.5rem 0.25rem;
+  cursor: pointer;
+  list-style: none;
+}
+.svc summary::-webkit-details-marker {
+  display: none;
+}
+.svc summary:hover {
+  background: var(--color-raised);
+}
+.svc .chev {
+  transform: rotate(90deg);
+  transition: transform 0.2s;
+}
+.svc[open] .chev {
+  transform: rotate(-90deg);
+}
+.svc-body {
+  padding: 0.25rem 0.25rem 0.875rem;
+}
+.svc-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+  margin-bottom: 0.375rem;
+}
+.svc-tabs button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  height: 2rem;
+  padding: 0 0.875rem;
+  border-radius: 999px;
+  color: var(--color-muted);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  transition:
+    color 0.2s,
+    background-color 0.2s;
+}
+.svc-tabs button:hover {
+  color: var(--color-ink);
+}
+.svc-tabs button[aria-selected="true"] {
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  font-weight: 600;
+}
+.svc-n {
+  min-width: 1.125rem;
+  padding: 0 0.3125rem;
+  border-radius: 999px;
+  background: var(--color-accent);
+  color: var(--color-accent-ink);
+  font-size: 0.6875rem;
+  line-height: 1.125rem;
+  text-align: center;
+}
+.svc-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem 1rem;
+  min-height: 3rem;
+  padding: 0.375rem 0;
+}
+.svc-row + .svc-row {
+  border-top: 1px solid var(--color-raised);
+}
+.svc-row.block {
+  flex-direction: column;
+  align-items: stretch;
+}
+.svc-hint,
+.svc-idle {
+  margin: 0.625rem 0 0;
+  color: var(--color-muted);
+  font-size: 0.75rem;
+  line-height: 1.45;
+}
+.svc-idle {
+  margin: 0 0 0.625rem;
+  padding: 0.5rem 0.75rem;
+  border-radius: var(--radius-lg);
+  background: var(--color-warn-soft);
+  color: var(--color-warn);
 }
 .cat {
   display: flex;
