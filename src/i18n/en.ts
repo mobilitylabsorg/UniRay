@@ -421,6 +421,8 @@ const en: typeof ru = {
     themeClassic: "Classic",
     themeGamer: "Gamer",
     themeAnime: "Anime",
+    themeZebra: "Zebra",
+    secretFound: "An Easter egg for friends: the Zebra theme and mascot are now in the settings",
     colorMode: "Day and night",
     colorModeSystem: "Same as the system",
     colorModeLight: "Day",
@@ -430,6 +432,7 @@ const en: typeof ru = {
     mascotNone: "None",
     mascotCyber: "Cyber girl",
     mascotChibi: "Chibi",
+    mascotZebra: "Zebra",
   },
   tools: {
     title: "Tools & Diagnostics",
