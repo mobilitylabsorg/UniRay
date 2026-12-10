@@ -110,8 +110,10 @@ fn no_candidates_is_said_once() {
     let mut f = Failover::new();
     assert_eq!(fail_three(&mut f, 0), Probe::FindReplacement);
     assert_eq!(f.switch_to(s(60), "a", None), Action::NoCandidates);
-    assert_eq!(f.on_probe(s(90), false), Probe::FindReplacement);
-    assert_eq!(f.switch_to(s(90), "a", None), Action::None);
+    // Backing off: 40 s before the next search.
+    assert_eq!(f.on_probe(s(90), false), Probe::Idle);
+    assert_eq!(f.on_probe(s(100), false), Probe::FindReplacement);
+    assert_eq!(f.switch_to(s(100), "a", None), Action::None);
     // A success ends the outage; the next one is told again.
     f.on_probe(s(120), true);
     fail_three(&mut f, 150);
@@ -152,7 +154,7 @@ fn candidates_prefer_the_group_and_skip_balancers() {
         server("other", Some("s2"), Some(20), false),
         server("g-dead", Some("s1"), Some(-1), false),
     ];
-    let (same, rest) = candidates(&servers, "cur");
+    let (same, rest) = candidates(&servers, "cur", &[]);
     assert_eq!(same, ["g-fast", "g-slow", "g-dead"]);
     assert_eq!(rest, ["other"]);
 }
@@ -162,4 +164,75 @@ fn best_takes_the_lowest_live_delay() {
     let measured = vec![("a".to_owned(), -1), ("b".to_owned(), 90), ("c".to_owned(), 40)];
     assert_eq!(best(&measured), Some("c".into()));
     assert_eq!(best(&[("a".to_owned(), -1)]), None);
+}
+
+#[test]
+fn search_backs_off_40s_2min_5min() {
+    let mut f = Failover::new();
+    assert_eq!(fail_three(&mut f, 0), Probe::FindReplacement);
+    f.switch_to(s(60), "a", None);
+    assert_eq!(f.on_probe(s(99), false), Probe::Idle);
+    assert_eq!(f.on_probe(s(100), false), Probe::FindReplacement);
+    f.switch_to(s(100), "a", None);
+    assert_eq!(f.on_probe(s(219), false), Probe::Idle);
+    assert_eq!(f.on_probe(s(220), false), Probe::FindReplacement);
+    f.switch_to(s(220), "a", None);
+    assert_eq!(f.on_probe(s(519), false), Probe::Idle);
+    assert_eq!(f.on_probe(s(520), false), Probe::FindReplacement);
+    f.switch_to(s(520), "a", None);
+    assert_eq!(f.on_probe(s(819), false), Probe::Idle); // stays at 5 min
+    assert_eq!(f.on_probe(s(820), false), Probe::FindReplacement);
+}
+
+#[test]
+fn blind_order_and_tried_set() {
+    let servers = vec![
+        server("cur", Some("s1"), None, false),
+        server("dead", Some("s1"), Some(-1), false),
+        server("unknown", Some("s1"), None, false),
+        server("good", Some("s1"), Some(80), false),
+        server("other", Some("s2"), Some(5), false),
+    ];
+    let mut f = Failover::new();
+    assert_eq!(f.next_blind(&servers, "cur").as_deref(), Some("good"));
+    fail_three(&mut f, 0);
+    assert_eq!(f.switch_to(s(60), "cur", Some("good".into())), Action::Switch("good".into()));
+    assert_eq!(f.active(), Some("good"));
+    // "good" fails too: neither it nor "cur" again.
+    assert_eq!(fail_three(&mut f, 130), Probe::FindReplacement);
+    assert_eq!(f.next_blind(&servers, "good").as_deref(), Some("unknown"));
+    f.switch_to(s(190), "good", Some("unknown".into()));
+    assert_eq!(f.tried(), ["cur", "good"]);
+    // Next: the known-dead one of the group, then other subscriptions.
+    assert_eq!(f.next_blind(&servers, "unknown").as_deref(), Some("dead"));
+    // The breaker still bounds it: a fourth switch within 10 minutes trips.
+    assert_eq!(fail_three(&mut f, 260), Probe::FindReplacement);
+    f.switch_to(s(320), "unknown", Some("dead".into()));
+    assert_eq!(fail_three(&mut f, 380), Probe::BreakerTripped);
+}
+
+#[test]
+fn tried_set_resets_on_success_and_on_user_action() {
+    let servers = vec![server("a", None, None, false), server("b", None, None, false)];
+    let mut f = Failover::new();
+    fail_three(&mut f, 0);
+    f.switch_to(s(60), "a", Some("b".into()));
+    assert_eq!(f.next_blind(&servers, "b"), None);
+    f.on_probe(s(100), true);
+    assert_eq!(f.next_blind(&servers, "b").as_deref(), Some("a"));
+    fail_three(&mut f, 200);
+    f.switch_to(s(260), "b", Some("a".into()));
+    f.on_user_select();
+    assert_eq!(f.active(), None);
+    assert!(f.tried().is_empty());
+}
+
+#[test]
+fn recovery_clears_the_active_override() {
+    let mut f = Failover::new();
+    fail_three(&mut f, 0);
+    f.switch_to(s(60), "a", Some("b".into()));
+    f.on_recover_test(s(120), true);
+    assert_eq!(f.on_recover_test(s(180), true), Action::Switch("a".into()));
+    assert_eq!(f.active(), None);
 }
