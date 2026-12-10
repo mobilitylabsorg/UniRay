@@ -4,9 +4,12 @@ import android.content.Context
 import android.net.Network
 import android.os.ParcelFileDescriptor
 import java.io.IOException
+import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.Socket
+import java.net.URL
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -23,8 +26,6 @@ import libXray.LibXray
  * desktop: one warm-up (not counted), then the median of a few ([warmMedian]).
  */
 object DelayProbe {
-  /** libXray's pingBatch takes at most this many configs. */
-  const val BATCH = 5
   /** Timed measurements after the warm-up, as the desktop's `PROBE_SAMPLES`. */
   const val SAMPLES = 3
   private const val PARALLEL = 8
@@ -160,16 +161,21 @@ object DelayProbe {
   }
 
   /**
-   * HTTP delays of the Xray [configs] through [XrayCore.pingBatch], in rounds
-   * of [BATCH]. While the VPN is up [connected], the core's sockets and its
-   * DNS go by the real network, not the tunnel. Not for two at once: the core's
-   * dialer is the process's.
+   * HTTP delays through a throwaway core: [config] has a SOCKS inbound on each
+   * of [ports] that leads to one server, and the answer is each server's
+   * delay, -1 where a test failed. As on the desktop, the core is started once
+   * and a warm-up request pays for its connection and handshakes; the delay is
+   * the median of timed requests reusing that connection ([warmMedian]). While
+   * the VPN is up [connected], the core's sockets and its DNS go by the real
+   * network, not the tunnel. Not for two at once: the core and its dialer are
+   * the process's.
    */
   @Synchronized
-  fun httpDelays(context: Context, configs: List<String>, url: String, timeoutSeconds: Int, connected: Boolean): List<Long> {
+  fun httpDelays(context: Context, config: String, ports: List<Int>, url: String, timeoutSeconds: Int, connected: Boolean): List<Long> {
+    val failed = ports.map { -1L }
     val network = if (connected) UnderlyingNetwork.network(context) else null
     // Probing through the tunnel would be a lie: no network, no test.
-    if (connected && network == null) return configs.map { -1L }
+    if (connected && network == null) return failed
     var dnsSet = false
     if (network != null) {
       if (!registered) {
@@ -185,23 +191,64 @@ object DelayProbe {
         } catch (_: Exception) {}
       }
     }
+    var started = false
+    val pool = Executors.newFixedThreadPool(maxOf(1, ports.size))
     try {
-      return warmMedian(configs.size) { indexes ->
-        val delays = LongArray(indexes.size) { -1L }
-        for (start in indexes.indices step BATCH) {
-          val chunk = indexes.subList(start, minOf(start + BATCH, indexes.size))
+      if (XrayCore.run(config) != null) return failed
+      started = true
+      val timeoutMs = timeoutSeconds * 1000
+      if (!ports.all { waitForPort(it, timeoutMs) }) return failed
+      return warmMedian(ports.size) { indexes ->
+        val jobs = indexes.map { index -> pool.submit(Callable { httpRequest(ports[index], url, timeoutMs) }) }
+        jobs.map { job ->
           try {
-            val got = XrayCore.pingBatch(chunk.map { configs[it] }, url, timeoutSeconds)
-            for ((offset, delay) in got.withIndex()) delays[start + offset] = delay
+            job.get(2L * timeoutMs + 1000L, TimeUnit.MILLISECONDS)
           } catch (e: Exception) {
-            // These stay failed.
+            job.cancel(true)
+            -1L
           }
         }
-        delays.toList()
       }
     } finally {
+      pool.shutdownNow()
+      if (started) XrayCore.stop()
       bound = null
       if (dnsSet) LibXray.resetDNS()
+    }
+  }
+
+  /** True once something listens on loopback [port], within [timeoutMs]. */
+  private fun waitForPort(port: Int, timeoutMs: Int): Boolean {
+    val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+    while (true) {
+      try {
+        Socket().use { it.connect(InetSocketAddress("127.0.0.1", port), 500) }
+        return true
+      } catch (_: IOException) {}
+      if (System.nanoTime() >= deadline) return false
+      Thread.sleep(50)
+    }
+  }
+
+  /**
+   * One GET of [url] through the SOCKS proxy on [port], whose name the proxy
+   * resolves; its milliseconds, -1 when it failed. The body is read to the
+   * end and the connection is not closed, so the next request to the same
+   * proxy reuses it.
+   */
+  private fun httpRequest(port: Int, url: String, timeoutMs: Int): Long {
+    val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress.createUnresolved("127.0.0.1", port))
+    return try {
+      val started = System.nanoTime()
+      val connection = URL(url).openConnection(proxy) as HttpURLConnection
+      connection.connectTimeout = timeoutMs
+      connection.readTimeout = timeoutMs
+      connection.instanceFollowRedirects = false
+      val code = connection.responseCode
+      (connection.errorStream ?: connection.inputStream).use { it.readBytes() }
+      if (code in 200..299) (System.nanoTime() - started) / 1_000_000L else -1L
+    } catch (e: Exception) {
+      -1L
     }
   }
 }

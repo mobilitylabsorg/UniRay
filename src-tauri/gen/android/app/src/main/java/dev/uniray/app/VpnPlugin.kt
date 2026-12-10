@@ -69,7 +69,8 @@ class NotificationArgs {
 
 @InvokeArg
 class DelayArgs {
-  var configs: Array<String> = arrayOf()
+  var config: String = ""
+  var ports: Array<Int> = arrayOf()
   var url: String = ""
   var timeout: Int = 6
 }
@@ -430,7 +431,8 @@ class VpnPlugin(private val activity: Activity) : Plugin(activity) {
   }
 
   /**
-   * HTTP delays of Xray configs, -1 where a test failed. The core's sockets
+   * HTTP delays of the servers of a probe config (a SOCKS inbound each), -1
+   * where a test failed. The core's sockets
    * are bound to the real network under the VPN while it is up, so the
    * numbers are the servers', not the tunnel's ([DelayProbe]).
    */
@@ -440,7 +442,7 @@ class VpnPlugin(private val activity: Activity) : Plugin(activity) {
     thread {
       try {
         val connected = VpnState.isRunning(activity)
-        val delays = DelayProbe.httpDelays(activity, args.configs.toList(), args.url, args.timeout, connected)
+        val delays = DelayProbe.httpDelays(activity, args.config, args.ports.toList(), args.url, args.timeout, connected)
         invoke.resolve(JSObject().put("delays", JSArray(delays)))
       } catch (e: Exception) {
         invoke.reject(e.message ?: e.toString())
