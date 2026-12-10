@@ -142,6 +142,13 @@ impl Service {
                 };
                 protocol::send(&mut peer, &response)
             }
+            Request::TcpRtt { interface, targets, timeout_ms } => {
+                let response = match self.tcp_rtt(&interface, &targets, timeout_ms) {
+                    Ok(delays) => Response::TcpRtt(delays),
+                    Err(err) => Response::Error(err.to_string()),
+                };
+                protocol::send(&mut peer, &response)
+            }
             Request::Probe { config } => match self.probe(config) {
                 Ok(child) => supervise_probe(child, &mut peer),
                 Err(err) => protocol::send(&mut peer, &Response::Error(err.to_string())),
@@ -167,6 +174,56 @@ impl Service {
                 }
             }
         }
+    }
+
+    /// The TCP delay test: a child of this service (`--tcp-rtt`) that runs as
+    /// the approved user in the Kill Switch's core group and connects, bound
+    /// to the physical interface, to the given addresses.
+    ///
+    /// A child process because a group is the whole process's: PF's rule for
+    /// `user root` lets root reach only the enumerated endpoints of the
+    /// selected server, while `group CORE_GID` passes to anywhere, so a delay
+    /// to every server of the list is honest only from that group. The service
+    /// itself must not change its own group, and a thread cannot.
+    fn tcp_rtt(&self, interface: &str, targets: &[(std::net::IpAddr, u16)], timeout_ms: u64) -> io::Result<Vec<Option<u32>>> {
+        let request = json!({ "interface": interface, "timeout_ms": timeout_ms, "targets": targets });
+        // The child's own validation is the one that counts; this refuses early.
+        let job = crate::tcp_rtt::parse(request.to_string().as_bytes())?;
+        let mut child = Command::new(&self.helper)
+            .arg("--tcp-rtt")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .gid(crate::kill_switch::CORE_GID)
+            .uid(self.uid)
+            .process_group(0)
+            .spawn()?;
+        let written = child.stdin.take().ok_or_else(|| io::Error::other("no stdin")).and_then(|mut stdin| stdin.write_all(request.to_string().as_bytes()));
+        // Every target is bounded by its timeout and they run in parallel: the
+        // child is done well within this.
+        let watchdog = job.timeout * (job.targets.len().div_ceil(16) as u32 + 1) + Duration::from_secs(3);
+        let pid = child.id() as libc::pid_t;
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard = finished.clone();
+        thread::spawn(move || {
+            thread::sleep(watchdog);
+            if !guard.load(std::sync::atomic::Ordering::SeqCst) {
+                // SAFETY: killpg to the group made for the child; ESRCH is fine.
+                unsafe { libc::killpg(pid, libc::SIGKILL) };
+            }
+        });
+        let output = child.wait_with_output();
+        finished.store(true, std::sync::atomic::Ordering::SeqCst);
+        written?;
+        let output = output?;
+        if !output.status.success() {
+            return Err(io::Error::other("the delay test process failed"));
+        }
+        let delays: Vec<Option<u32>> = serde_json::from_slice(&output.stdout).map_err(io::Error::other)?;
+        if delays.len() != targets.len() {
+            return Err(io::Error::other("the delay test process answered wrongly"));
+        }
+        Ok(delays)
     }
 
     /// The delay test's Xray: the installed binary, the approved user's own

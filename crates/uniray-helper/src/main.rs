@@ -48,6 +48,9 @@ mod macos_payload;
 #[cfg(target_os = "macos")]
 mod macos_protocol;
 
+#[cfg(any(target_os = "macos", windows))]
+mod tcp_rtt;
+
 #[cfg(unix)]
 fn main() -> std::process::ExitCode {
     unix::run()
@@ -163,6 +166,10 @@ mod unix {
                     Err(_) => ExitCode::from(2),
                 };
             }
+        }
+        #[cfg(target_os = "macos")]
+        if args.len() == 1 && args[0] == "--tcp-rtt" {
+            return crate::tcp_rtt::main();
         }
         #[cfg(target_os = "macos")]
         if args.len() == 1 && args[0] == "--release-kill-switch" {
@@ -792,6 +799,9 @@ mod windows {
 
     pub fn run() -> ExitCode {
         let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+        if args.len() == 1 && args[0] == "--tcp-rtt" {
+            return crate::tcp_rtt::main();
+        }
         if args.len() == 1 && args[0] == "--release-kill-switch" {
             return match crate::kill_switch_windows::release() {
                 Ok(()) => ExitCode::SUCCESS,

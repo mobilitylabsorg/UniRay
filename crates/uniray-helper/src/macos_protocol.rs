@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{self, BufRead, Read, Write};
+use std::net::IpAddr;
 use std::os::unix::net::UnixStream;
 
 pub const SUPPORT: &str = "/Library/Application Support/UniRay";
@@ -32,6 +33,12 @@ pub enum Request {
     /// test binds past the tunnel are let out), until this connection closes.
     /// It answers `Started`, or `Error`.
     Probe { config: Value },
+    /// The TCP handshake time to each of `targets` (addresses, never names),
+    /// bound to the physical `interface`, for the delay test while the Kill
+    /// Switch is armed. The service connects and closes, nothing is sent; it
+    /// refuses loopback, link-local and multicast addresses and more than a
+    /// few dozen targets. It answers `TcpRtt`, or `Error`.
+    TcpRtt { interface: String, targets: Vec<(IpAddr, u16)>, timeout_ms: u64 },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -45,6 +52,8 @@ pub enum Response {
     Started(u32),
     Busy,
     Error(String),
+    /// The answer to `TcpRtt`: milliseconds per target, `None` for a failure.
+    TcpRtt(Vec<Option<u32>>),
 }
 
 pub fn send<T: Serialize>(stream: &mut UnixStream, message: &T) -> io::Result<()> {
