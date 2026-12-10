@@ -32,8 +32,9 @@ const PING_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_UPDATE_HOURS: u32 = 12;
 /// The user's own rules: a router's page is not a place for thousands.
 const MAX_RULES: usize = 500;
-/// A change of the rules restarts the core; changes made within this time
-/// of each other (a row of clicks) share one restart.
+/// A change of the rules is applied (pushed to the core, or the core is
+/// restarted) once the changes stop coming: those made within this time of
+/// each other (a row of clicks) share one.
 const APPLY_DELAY: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
@@ -63,8 +64,20 @@ pub struct State {
     pub services: BTreeMap<String, ServiceAction>,
 }
 
+/// What it takes to build the core's config again with other rules, so that
+/// the new routing can be pushed to the running core (see `apply_rules`).
+struct Hot {
+    server: Server,
+    settings: Settings,
+    runtime: Runtime,
+    api_port: u16,
+    /// The config the core runs, API included.
+    config: Value,
+}
+
 struct Core {
     child: Child,
+    hot: Option<Hot>,
     /// For a server Xray cannot run itself.
     engine: Option<Engine>,
     metrics_port: u16,
@@ -121,6 +134,8 @@ pub struct App {
     pub auth: Auth,
     /// Counts the changes of the rules, to restart the core once after a row of them.
     apply_gen: AtomicU64,
+    /// One application of the rules at a time.
+    apply_lock: Mutex<()>,
     /// False from a change of the rules until the restart that applies it.
     applied: AtomicBool,
     /// The physical interface, for probes that must not take the tunnel.
@@ -157,6 +172,7 @@ impl App {
             geo,
             auth,
             apply_gen: AtomicU64::new(0),
+            apply_lock: Mutex::new(()),
             applied: AtomicBool::new(true),
             uplink,
             run_dir: std::env::temp_dir().join("uniray"),
@@ -417,15 +433,8 @@ impl App {
             IpAddr::V6(_) => None,
         }));
         let routes = net::tunnel_routes(&excluded);
-        // The user's rules first, then the services they chose (see catalog.rs).
-        let custom_rules = {
-            let state = self.state.lock().unwrap();
-            let mut rules = state.rules.clone();
-            rules.extend(catalog::rules(&state.services, self.geo));
-            rules
-        };
         let settings = Settings {
-            custom_rules,
+            custom_rules: self.custom_rules(),
             mode: Mode::Tun,
             mixed_port: self.options.mixed_port,
             allow_lan: true,
@@ -446,6 +455,10 @@ impl App {
         let mut built = config::build(&server, &settings, &runtime).map_err(|err| err.to_string())?;
         if !self.options.access_log {
             built.config["log"]["access"] = json!("none");
+        }
+        let api_port = if self.options.hot_rules { Some(free_port()?) } else { None };
+        if let Some(port) = api_port {
+            add_api(&mut built.config, port);
         }
 
         std::fs::create_dir_all(&self.run_dir).map_err(|err| err.to_string())?;
@@ -470,8 +483,9 @@ impl App {
             if let Ok(Some(status)) = child.try_wait() {
                 return Err(format!("xray exited during startup ({status}), see the log"));
             }
-            let ready = [metrics_port, self.options.mixed_port]
+            let ready = [Some(metrics_port), Some(self.options.mixed_port), api_port]
                 .iter()
+                .flatten()
                 .all(|port| TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, *port)), Duration::from_millis(200)).is_ok());
             if ready {
                 break;
@@ -498,7 +512,8 @@ impl App {
         };
 
         self.log(format!("uniray: connected to {}", server.name));
-        *self.core.lock().unwrap() = Some(Core { child, engine, metrics_port, proxy_tags: built.proxy_tags });
+        let hot = api_port.map(|api_port| Hot { server: server.clone(), settings, runtime, api_port, config: built.config });
+        *self.core.lock().unwrap() = Some(Core { child, hot, engine, metrics_port, proxy_tags: built.proxy_tags });
         let mut state = self.state.lock().unwrap();
         state.status = Status::Running;
         state.since = Some(now_secs());
@@ -650,8 +665,7 @@ impl App {
         Ok(())
     }
 
-    /// Saves the rules and restarts the core once the changes stop coming:
-    /// Xray reads its rules at start only, and a restart interrupts the LAN.
+    /// Saves the rules and applies them once the changes stop coming.
     fn changed(&'static self) {
         self.save();
         let generation = self.apply_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -659,10 +673,65 @@ impl App {
         thread::spawn(move || {
             thread::sleep(APPLY_DELAY);
             if self.apply_gen.load(Ordering::SeqCst) == generation {
-                self.restart_core();
+                self.apply_rules();
                 self.applied.store(true, Ordering::SeqCst);
             }
         });
+    }
+
+    /// The user's rules first, then the services they chose (see catalog.rs).
+    fn custom_rules(&self) -> Vec<Rule> {
+        let state = self.state.lock().unwrap();
+        let mut rules = state.rules.clone();
+        rules.extend(catalog::rules(&state.services, self.geo));
+        rules
+    }
+
+    /// Puts the current rules into effect. Xray reads its rules at start, but
+    /// its routing API replaces them in a running core: new connections follow
+    /// them at once, and the LAN is not interrupted. That is not possible when
+    /// the change reaches beyond the routing (a domain sent `direct` is also
+    /// resolved by the direct DNS server, which only a start sets up), or when
+    /// the API fails: then the core restarts, which interrupts the LAN for 2-3 s.
+    fn apply_rules(&'static self) {
+        let _one_at_a_time = self.apply_lock.lock().unwrap();
+        if self.options.hot_rules {
+            match self.push_rules() {
+                Ok(()) => {
+                    self.log("uniray: rules applied without a restart");
+                    return;
+                }
+                Err(why) => self.log(format!("uniray: restarting to apply the rules ({why})")),
+            }
+        }
+        self.restart_core();
+    }
+
+    fn push_rules(&self) -> Result<(), String> {
+        let (server, mut settings, runtime, port, running) = {
+            let core = self.core.lock().unwrap();
+            let hot = core.as_ref().and_then(|core| core.hot.as_ref()).ok_or("the core is not running")?;
+            (hot.server.clone(), hot.settings.clone(), hot.runtime.clone(), hot.api_port, hot.config.clone())
+        };
+        settings.custom_rules = self.custom_rules();
+        let mut built = config::build(&server, &settings, &runtime).map_err(|err| err.to_string())?;
+        add_api(&mut built.config, port);
+        if let Some(part) = beyond_routing(&running, &built.config) {
+            return Err(format!("{part} changes"));
+        }
+        std::fs::create_dir_all(&self.run_dir).map_err(|err| err.to_string())?;
+        let path = self.run_dir.join("routing.json");
+        let body = serde_json::to_vec(&json!({ "routing": built.config["routing"] })).map_err(|err| err.to_string())?;
+        engine::write_private(&path, &body)?;
+        let result = api_replace_rules(&self.options.xray, port, &path);
+        let _ = std::fs::remove_file(&path);
+        result?;
+        let mut core = self.core.lock().unwrap();
+        if let Some(hot) = core.as_mut().and_then(|core| core.hot.as_mut()).filter(|hot| hot.api_port == port) {
+            hot.settings = settings;
+            hot.config = built.config;
+        }
+        Ok(())
     }
 
     /// A restart for the latest change is still to come.
@@ -798,6 +867,7 @@ impl App {
             "tun": self.options.tun,
             "rules": state.rules.len(),
             "accessLog": self.options.access_log,
+            "hotRules": self.options.hot_rules,
             "auth": {
                 "mode": match self.auth.mode() {
                     auth::Mode::Env => "env",
@@ -841,6 +911,67 @@ struct FetchError {
     /// The request did not get an answer (as opposed to a bad answer).
     network: bool,
     message: String,
+}
+
+/// Adds Xray's gRPC API, the routing service only, on a loopback port, with
+/// the rule that sends its inbound there (first, so that no user rule can
+/// shadow it).
+fn add_api(config: &mut Value, port: u16) {
+    config["api"] = json!({ "tag": "api", "services": ["RoutingService"] });
+    if let Some(inbounds) = config["inbounds"].as_array_mut() {
+        inbounds.push(json!({
+            "tag": "api-in",
+            "listen": "127.0.0.1",
+            "port": port,
+            "protocol": "dokodemo-door",
+            "settings": { "address": "127.0.0.1" },
+        }));
+    }
+    if let Some(rules) = config["routing"]["rules"].as_array_mut() {
+        rules.insert(0, json!({ "inboundTag": ["api-in"], "outboundTag": "api" }));
+    }
+}
+
+/// The part of the config, other than the routing, that differs between the
+/// running core's and the new one; the routing API cannot change it.
+fn beyond_routing(running: &Value, new: &Value) -> Option<&'static str> {
+    ["dns", "inbounds", "outbounds"].into_iter().find(|part| running[*part] != new[*part])
+}
+
+/// `xray api adrules` without `-append`: the rules in the file replace all
+/// of the running core's, in one step. Xray is the only client of its API
+/// that ships; the helper is a short-lived process of the same binary.
+fn api_replace_rules(xray: &Path, port: u16, rules: &Path) -> Result<(), String> {
+    let mut child = Command::new(xray)
+        .args(["api", "adrules", "-t", "5", "-s", &format!("127.0.0.1:{port}")])
+        .arg(rules)
+        .env("GOMEMLIMIT", "24MiB")
+        .env("GOGC", "50")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("cannot start {}: {err}", xray.display()))?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("the routing API did not answer".into());
+            }
+        }
+    };
+    if status.success() {
+        return Ok(());
+    }
+    let mut message = String::new();
+    if let Some(stderr) = child.stderr.take() {
+        let _ = stderr.take(512).read_to_string(&mut message);
+    }
+    Err(format!("the routing API refused ({status}): {}", message.trim()))
 }
 
 fn saved_path(options: &Options) -> PathBuf {
@@ -969,6 +1100,27 @@ pub fn now_secs() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_api_comes_first_and_only_the_routing_is_pushed() {
+        let mut running = json!({
+            "dns": { "servers": ["1.1.1.1"] },
+            "inbounds": [{ "tag": "mixed" }],
+            "outbounds": [{ "tag": "proxy" }],
+            "routing": { "rules": [{ "outboundTag": "proxy" }] },
+        });
+        add_api(&mut running, 4321);
+        assert_eq!(running["routing"]["rules"][0], json!({ "inboundTag": ["api-in"], "outboundTag": "api" }));
+        assert_eq!(running["routing"]["rules"].as_array().unwrap().len(), 2);
+        assert_eq!(running["inbounds"][1]["port"], 4321);
+        assert_eq!(running["inbounds"][1]["listen"], "127.0.0.1");
+
+        let mut new = running.clone();
+        new["routing"]["rules"].as_array_mut().unwrap().push(json!({ "domain": ["domain:a.com"], "outboundTag": "block" }));
+        assert_eq!(beyond_routing(&running, &new), None);
+        new["dns"]["servers"] = json!([{ "address": "localhost", "domains": ["domain:a.com"] }, "1.1.1.1"]);
+        assert_eq!(beyond_routing(&running, &new), Some("dns"));
+    }
+
     use super::*;
 
     #[test]

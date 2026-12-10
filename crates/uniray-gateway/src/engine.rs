@@ -143,7 +143,7 @@ pub fn probe(binary: &Path, run: &EngineRun, dir: &Path, id: &str) -> Option<u64
 }
 
 /// The engine's config holds the server's keys: readable by us alone.
-fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let _ = std::fs::remove_file(path);
     OpenOptions::new()
         .write(true)

@@ -163,14 +163,16 @@ const T = ru ? {
   search: "Адрес или устройство", count: n => `адресов: ${n}`, times: n => `${n}×`, hasRule: "есть правило",
   connEmpty: "Подключений пока нет", connOffline: "Когда шлюз подключится, подключения появятся здесь",
   connOff: "Журнал подключений выключен (ACCESS_LOG=0)", noMatch: "Ничего не найдено",
-  connHint: "Список строится по журналу ядра: недавние подключения, а не только открытые. Он хранится в памяти роутера и пропадает при перезапуске. Выбор создаёт правило; ядро перезапускается на пару секунд, когда выборы закончатся.",
+  connHint: "Список строится по журналу ядра: недавние подключения, а не только открытые. Он хранится в памяти роутера и пропадает при перезапуске. Выбор создаёт правило.",
   route: { proxy: "VPN", direct: "напрямую", block: "блок", corp: "рабочая сеть", other: "другое" },
   act: { direct: "Напрямую", proxy: "VPN", block: "Блок", default: "Авто" },
   ruleSaved: (h, a) => `${h}: ${a}`, applying: "Применяется…",
   cats: { video: "Видео", social: "Соцсети", ai: "ИИ", tools: "Прочее", game: "Игры", adult: "18+" }, adultAll: "Вся категория 18+",
-  svcHint: "«Авто» — сервис идёт так же, как весь остальной трафик (через VPN). Свои правила со страницы «Подключения» важнее. Ядро перезапускается на пару секунд после выбора.",
+  svcHint: "«Авто» — сервис идёт так же, как весь остальной трафик (через VPN). Свои правила со страницы «Подключения» важнее.",
   noGeo: dir => `Базы geosite.dat и geoip.dat не установлены, поэтому работают только сервисы с обычными доменами, остальные недоступны. Чтобы включить все, поставьте сборку «-geo» (файлы uniray-gateway-<архитектура>-geo… вместо uniray-gateway-<архитектура>…: для роутеров с достаточной памятью и контейнеров; на слабых роутерах лучше сборка без баз) или положите обе базы в ${dir || "каталог рядом с xray"} и перезапустите шлюз. См. README.`,
   unavailable: "нужна сборка с базами (-geo)",
+  applyHot: "Выбор применяется сразу, без перерыва; новые подключения идут уже по нему. Исключение: выбор «Напрямую» для домена меняет DNS, и тогда ядро перезапускается, а сеть прервётся на 2–3 секунды.",
+  applyRestart: "После выбора ядро перезапускается: сеть прервётся на 2–3 секунды (серия нажатий подряд даёт один перезапуск).",
   authTitle: "Страница открыта всем в сети — задайте пароль",
   authText: "Пока пароля нет, любой, кто подключён к вашей сети, может менять сервер и правила. Мы придумаем стойкий пароль и покажем его один раз.",
   authSet: "Задать пароль", authDismiss: "Не напоминать", authConfirm: "Задать пароль страницы? Он будет показан один раз; после этого браузер будет спрашивать его при входе (имя пользователя любое).",
@@ -190,14 +192,16 @@ const T = ru ? {
   search: "Address or device", count: n => `addresses: ${n}`, times: n => `${n}×`, hasRule: "has a rule",
   connEmpty: "No connections yet", connOffline: "Once the gateway is connected, connections show up here",
   connOff: "The connection log is off (ACCESS_LOG=0)", noMatch: "Nothing found",
-  connHint: "The list comes from the core's log: recent connections, not only open ones. It lives in the router's memory and is gone after a restart. A choice makes a rule; the core restarts for a couple of seconds once the choices stop.",
+  connHint: "The list comes from the core's log: recent connections, not only open ones. It lives in the router's memory and is gone after a restart. A choice makes a rule.",
   route: { proxy: "VPN", direct: "direct", block: "blocked", corp: "work network", other: "other" },
   act: { direct: "Direct", proxy: "VPN", block: "Block", default: "Auto" },
   ruleSaved: (h, a) => `${h}: ${a}`, applying: "Applying…",
   cats: { video: "Video", social: "Social", ai: "AI", tools: "Tools", game: "Games", adult: "18+" }, adultAll: "The whole 18+ category",
-  svcHint: "\"Auto\" means the service goes like the rest of the traffic (through the VPN). Your own rules from the Connections page win. The core restarts for a couple of seconds after a choice.",
+  svcHint: "\"Auto\" means the service goes like the rest of the traffic (through the VPN). Your own rules from the Connections page win.",
   noGeo: dir => `geosite.dat and geoip.dat are not installed, so only services made of plain domains work and the others are unavailable. To enable all of them install the "-geo" build (uniray-gateway-<arch>-geo... instead of uniray-gateway-<arch>...: for routers with enough memory and for containers; on weak routers the build without the databases is the better choice) or put both files in ${dir || "the directory next to xray"} and restart the gateway. See the README.`,
   unavailable: "needs the -geo build",
+  applyHot: "A choice takes effect at once, without a break; new connections follow it. The exception: \"Direct\" for a domain changes DNS, so the core restarts and the network drops for 2-3 seconds.",
+  applyRestart: "After a choice the core restarts: the network drops for 2-3 seconds (a row of clicks makes one restart).",
   authTitle: "This page is open to everyone on the network: set a password",
   authText: "Without a password anyone connected to your network can change the server and the rules. We will make a strong password and show it once.",
   authSet: "Set a password", authDismiss: "Don't remind me", authConfirm: "Set the page password? It is shown once; after that the browser asks for it at sign-in (any user name).",
@@ -419,6 +423,9 @@ for (const id of TABS) {
   $(`tab-${id}`).addEventListener("click", () => showTab(id));
 }
 
+// Whether a change reaches the core without a restart (HOT_RULES, the default).
+const applyNote = () => (last && last.hotRules === false ? T.applyRestart : T.applyHot);
+
 // Direct / VPN / Block, one of them pressed.
 function segmented(current, choices, label, onPick) {
   const box = el("span", "seg");
@@ -446,7 +453,7 @@ function renderConnections() {
   const q = $("conn-search").value.trim().toLowerCase();
   const found = q ? data.connections.filter(c => c.host.includes(q) || c.sources.some(s => s.includes(q))) : data.connections;
   $("conn-count").textContent = T.count(found.length) + (data.applying ? `  ·  ${T.applying}` : "");
-  $("conn-hint").textContent = T.connHint;
+  $("conn-hint").textContent = `${T.connHint} ${applyNote()}`;
   if (!data.connections.length || !found.length) {
     list.append(el("p", "card sub muted", !data.enabled ? T.connOff : !data.connections.length ? (data.running ? T.connEmpty : T.connOffline) : T.noMatch));
     return;
@@ -493,7 +500,7 @@ function renderServices() {
   if (!data) return;
   $("svc-geo").hidden = data.geo.site && data.geo.ip;
   $("svc-geo").textContent = T.noGeo(data.geo.dir);
-  $("svc-hint").textContent = T.svcHint + (data.applying ? `  ${T.applying}` : "");
+  $("svc-hint").textContent = `${T.svcHint} ${applyNote()}` + (data.applying ? `  ${T.applying}` : "");
 
   const cats = $("svc-cats");
   cats.replaceChildren();

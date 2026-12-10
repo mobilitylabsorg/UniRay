@@ -45,6 +45,11 @@ pub struct Options {
     /// Where Xray finds `geosite.dat` and `geoip.dat` (`XRAY_LOCATION_ASSET`);
     /// next to the binary if not set.
     pub asset_dir: Option<PathBuf>,
+    /// Apply changes of the rules through Xray's routing API, without
+    /// restarting it (`HOT_RULES`); a change it cannot make that way still
+    /// restarts. Off: every change restarts, and needs no spare memory for
+    /// the helper process that talks to the API.
+    pub hot_rules: bool,
 }
 
 impl Options {
@@ -95,6 +100,7 @@ impl Options {
             access_log: flag("ACCESS_LOG", true),
             access_lines: var("ACCESS_LINES").and_then(|n| n.parse().ok()).map_or(1000, |n: usize| n.clamp(50, 10_000)),
             asset_dir: var("XRAY_LOCATION_ASSET").map(PathBuf::from),
+            hot_rules: flag("HOT_RULES", true),
             direct_dns: var("DIRECT_DNS").unwrap_or_else(|| "localhost".into()),
         }
     }
