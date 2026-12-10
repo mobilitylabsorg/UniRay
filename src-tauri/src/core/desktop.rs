@@ -386,6 +386,11 @@ async fn launch(
                 .arg(&staged.xray)
                 .arg(config_path)
                 .arg(&staged.assets)
+                // An AppImage points the loader at its own, older glib; the
+                // system's polkit does not load with it when pkexec is not
+                // setuid-cleaned (started as root).
+                .env_remove("LD_LIBRARY_PATH")
+                .env_remove("LD_PRELOAD")
                 .stdin(Stdio::piped());
             for (run, path) in engines.iter().zip(&engine_configs) {
                 command.arg("--engine").arg(&staged.engine).arg(run.mode).arg(path);
