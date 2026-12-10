@@ -99,7 +99,7 @@ make_lxc() {
 # bundle (the ca-bundle package has it). Unpacked at / it puts the files under
 # /opt/uniray; the init script and the settings file are installed from there.
 make_openwrt() {
-  local rootfs=$1 out=$2
+  local rootfs=$1 out=$2 hot=${3:-1}
   local stage="$rootfs-openwrt"
   rm -rf "$stage"
   mkdir -p "$stage/opt/uniray/usr/bin"
@@ -112,6 +112,12 @@ make_openwrt() {
   fi
   install -m 755 "$root/docker/gateway/openwrt/files/uniray-gateway.init" "$stage/opt/uniray/uniray-gateway.init"
   install -m 600 "$root/docker/gateway/openwrt/files/uniray-gateway.config" "$stage/opt/uniray/uniray-gateway.config"
+  # Small routers: rules are applied by restarting Xray, not through its API,
+  # whose helper process takes ~30 MB for a moment.
+  if [[ "$hot" == 0 ]]; then
+    sed -i "s/^\t#option hot_rules '1'$/\toption hot_rules '0'/" "$stage/opt/uniray/uniray-gateway.config"
+    grep -q "^.option hot_rules '0'" "$stage/opt/uniray/uniray-gateway.config"
+  fi
   tar -C "$stage" --owner=0 --group=0 --numeric-owner -czf "$out" .
   rm -rf "$stage"
   echo "build-gateway: $out ($(ls -lh "$out" | awk '{print $5}'))"
@@ -166,10 +172,10 @@ for platform in "${platforms[@]}"; do
   for variant in default lowmem; do
     if [[ "$variant" == lowmem ]]; then
       ENGINE_LOWMEM=1 "$root/scripts/build-engine.sh" "$target" "$rootfs/usr/bin/uniray-engine"
-      suffix=-lowmem tag=lowmem
+      suffix=-lowmem tag=lowmem hot=0
     else
       ENGINE_LOWMEM="" "$root/scripts/build-engine.sh" "$target" "$rootfs/usr/bin/uniray-engine"
-      suffix="" tag=latest
+      suffix="" tag=latest hot=1
     fi
     for geo in "${geos[@]}"; do
       rm -rf "$rootfs/usr/share/xray"
@@ -183,6 +189,7 @@ for platform in "${platforms[@]}"; do
       docker buildx build \
         --platform "$platform" \
         --build-context rootfs="$rootfs" \
+        --build-arg HOT_RULES="$hot" \
         -f "$root/docker/gateway/Dockerfile" \
         -t "uniray-gateway:$gtag" \
         -o "type=docker,dest=$out" \
@@ -195,7 +202,7 @@ for platform in "${platforms[@]}"; do
       fi
       # armv7 routers are the small ones: their archive takes the lowmem engine.
       if [[ ( "$variant" == default && "$arch" != armv7 ) || ( "$variant" == lowmem && "$arch" == armv7 ) ]]; then
-        make_openwrt "$rootfs" "$root/build/uniray-gateway-$name-openwrt.tar.gz"
+        make_openwrt "$rootfs" "$root/build/uniray-gateway-$name-openwrt.tar.gz" "$hot"
       fi
     done
   done
