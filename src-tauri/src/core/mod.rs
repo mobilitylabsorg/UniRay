@@ -247,9 +247,8 @@ pub(crate) async fn prepare_corps(app: &AppHandle, server: Option<&Server>, sett
         };
         #[cfg(not(any(target_os = "macos", windows)))]
         let cached_ip = None;
-        let run = tauri::async_runtime::spawn_blocking(move || uniray_core::corp::prepare_at(&corp, port, ipv6, &binary, way, cached_ip))
-            .await
-            .map_err(|err| CmdError::core(err.to_string()))?
+        let run = blocking_within(PREPARE_TIMEOUT, move || uniray_core::corp::prepare_at(&corp, port, ipv6, &binary, way, cached_ip))
+            .await?
             .map_err(|err| CmdError::new("corpVia", format!("{name}: {err}")))?;
         // Two networks on the same addresses cannot both be right: say so,
         // rather than leave "the second one does not work" to be guessed.
@@ -278,13 +277,32 @@ pub(crate) async fn prepare_engine(app: &AppHandle, server: &Server, settings: &
     let naive = app.state::<App>().paths.naive.clone();
     #[cfg(mobile)]
     let naive = std::path::PathBuf::new();
-    let run = tauri::async_runtime::spawn_blocking(move || engine::prepare(&server, port, ipv6, &naive))
-        .await
-        .map_err(|err| CmdError::core(err.to_string()))??;
+    let run = blocking_within(PREPARE_TIMEOUT, move || engine::prepare(&server, port, ipv6, &naive)).await??;
     for warning in run.iter().flat_map(|run| &run.warnings) {
         logs::push(app, warning);
     }
     Ok(run)
+}
+
+/// How long resolving a server's name for an engine or a corporate gateway may
+/// take. It runs with the connection lock held and, after a switch with the
+/// Kill Switch armed, with ordinary DNS blocked: the system resolver alone
+/// would take as long as it likes.
+const PREPARE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Runs a blocking `job` off the async runtime, giving up after `limit` with an
+/// error instead of waiting for it (its thread ends when the lookup does).
+async fn blocking_within<T: Send + 'static>(
+    limit: std::time::Duration,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> CmdResult<T> {
+    match tokio::time::timeout(limit, tauri::async_runtime::spawn_blocking(job)).await {
+        Ok(done) => done.map_err(|err| CmdError::core(err.to_string())),
+        Err(_) => Err(CmdError::core(format!(
+            "preparing the connection took more than {} s (a server name that does not resolve?)",
+            limit.as_secs()
+        ))),
+    }
 }
 
 fn set_connection(app: &AppHandle, update: impl FnOnce(&mut ConnectionInfo)) {
