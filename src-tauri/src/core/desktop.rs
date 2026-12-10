@@ -824,7 +824,7 @@ pub async fn measure_delays(
 ) -> CmdResult<()> {
     let settings = app.state::<App>().store.lock().unwrap().data.settings.clone();
     if settings.delay_test_mode == uniray_core::model::DelayTestMode::Tcp {
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(target_os = "macos")]
         if super::kill_switch::armed() {
             tcp_delays_past_kill_switch(app, &servers, &on_result).await;
             return Ok(());
@@ -858,7 +858,7 @@ pub async fn measure_delays(
 /// by a throwaway Xray the service runs in it (`freedom`, bound to the uplink),
 /// and each is timed as a SOCKS CONNECT through it, which answers once the
 /// server's handshake is done.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(target_os = "macos")]
 async fn tcp_delays_past_kill_switch(app: &AppHandle, servers: &[Server], on_result: &(impl Fn(&str, i64) + Sync)) {
     let started = match free_port() {
         Ok(port) => {
@@ -895,7 +895,7 @@ async fn tcp_delays_past_kill_switch(app: &AppHandle, servers: &[Server], on_res
 /// The time the SOCKS5 proxy at `127.0.0.1:proxy` takes to connect to
 /// `host:port`, in milliseconds, or -1: the name is resolved here (not timed),
 /// the proxy gets the address.
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", test))]
 async fn socks_tcp_rtt(proxy: u16, host: &str, port: u16, timeout: Duration) -> i64 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
