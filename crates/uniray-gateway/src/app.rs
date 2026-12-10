@@ -463,8 +463,8 @@ impl App {
 
         std::fs::create_dir_all(&self.run_dir).map_err(|err| err.to_string())?;
         let path = self.run_dir.join("config.json");
-        std::fs::write(&path, serde_json::to_vec(&built.config).map_err(|err| err.to_string())?)
-            .map_err(|err| format!("cannot write {}: {err}", path.display()))?;
+        // The config holds the server's keys: readable by us alone.
+        engine::write_private(&path, &serde_json::to_vec(&built.config).map_err(|err| err.to_string())?)?;
 
         let mut child = Command::new(&self.options.xray)
             .arg("run")
@@ -526,6 +526,8 @@ impl App {
         if let Some(engine) = core.engine.as_mut() {
             engine.stop();
         }
+        // Xray has read it; nothing else needs the server's keys on disk.
+        let _ = std::fs::remove_file(self.run_dir.join("config.json"));
         let mut state = self.state.lock().unwrap();
         state.status = Status::Stopped;
         state.since = None;
