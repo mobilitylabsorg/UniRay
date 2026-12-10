@@ -45,9 +45,9 @@ const presets: RoutingPreset[] = props.hideCustom ? [...TEMPLATES] : [...TEMPLAT
   }
 }
 .preset {
-  display: flex;
-  flex-direction: column;
-  gap: 0.375rem;
+  /* Block, not flex: WebKit sizes a flex button by its min-height alone and
+     lets a third line of the note run out of the card. */
+  display: block;
   min-height: 6.5rem;
   padding: 0.875rem;
   border: 2px solid var(--color-line);
@@ -66,7 +66,12 @@ const presets: RoutingPreset[] = props.hideCustom ? [...TEMPLATES] : [...TEMPLAT
   border-color: var(--color-accent);
   background: var(--color-accent-soft);
 }
+.title,
+.note {
+  display: block;
+}
 .title {
+  margin-bottom: 0.375rem;
   font-size: 0.875rem;
   font-weight: 600;
   line-height: 1.25;

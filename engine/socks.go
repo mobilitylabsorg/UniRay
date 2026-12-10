@@ -70,7 +70,10 @@ func (s *Server) handle(conn net.Conn) {
 	local := addrPort(conn.LocalAddr())
 	// Before reading a byte: anything but Xray gets a closed connection.
 	if !s.Verifier.AllowTCP(client, local) {
-		logf("Warning", "refused a connection from %v: not Xray", client)
+		// Expected at every start: the app's own readiness check (a plain
+		// connect to this port, see wait_ready) is such a connection. Still
+		// logged, but not as a warning.
+		logf("Info", "refused a connection from %v: not Xray", client)
 		return
 	}
 	_ = conn.SetDeadline(time.Now().Add(handshakeTimeout))
