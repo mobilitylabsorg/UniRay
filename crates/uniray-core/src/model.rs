@@ -346,18 +346,6 @@ pub enum RuleAction {
     Block,
 }
 
-/// What to do with a service from the catalog (`crate::services`).
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub enum ServiceAction {
-    /// Whatever the three choices of the routes decide for its addresses.
-    #[default]
-    Default,
-    Proxy,
-    Direct,
-    Block,
-}
-
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Rule {

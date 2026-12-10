@@ -90,7 +90,7 @@ pub fn rules(choices: &BTreeMap<String, ServiceAction>, geo: Geo) -> Vec<Rule> {
             ServiceAction::Block => RuleAction::Block,
             ServiceAction::Proxy | ServiceAction::Default => RuleAction::Proxy,
         };
-        let rule = |kind, value: &str| Rule { id: new_id(), kind, value: value.to_owned(), action, enabled: true };
+        let rule = |kind, value: &str| Rule { id: new_id(), kind, value: value.to_owned(), action, enabled: true, target: None };
         rules.extend(geo.domains(service).into_iter().map(|value| rule(RuleKind::Domain, value)));
         rules.extend(geo.ips(service).into_iter().map(|value| rule(RuleKind::Ip, value)));
     }

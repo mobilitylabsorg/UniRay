@@ -642,7 +642,7 @@ impl App {
                         return Err(format!("at most {MAX_RULES} rules"));
                     }
                     // First, where it wins over the others.
-                    state.rules.insert(0, Rule { id: new_id(), kind, value: host, action, enabled: true });
+                    state.rules.insert(0, Rule { id: new_id(), kind, value: host, action, enabled: true, target: None });
                 }
                 (None, None) => return Ok(()),
             }
