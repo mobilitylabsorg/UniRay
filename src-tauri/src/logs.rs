@@ -105,10 +105,31 @@ pub fn parse(raw: &str) -> (&'static str, &str) {
     }
     if text.starts_with("from ") && text.contains(" accepted ") {
         ("access", text)
-    } else if text.starts_with("Failed to start") || text.starts_with("uniray-helper:") || text.starts_with("Error ") {
+    } else if let Some(rest) = text.strip_prefix("uniray-helper:") {
+        (helper_level(rest.trim_start()), text)
+    } else if text.starts_with("Failed to start") || text.starts_with("Error ") {
         ("error", text)
     } else {
         ("info", text)
+    }
+}
+
+/// The level of a line the elevated helper writes to stderr: an error unless
+/// it is one of the lines that only report progress or a harmless fallback.
+fn helper_level(message: &str) -> &'static str {
+    const INFO: [&str; 3] = ["TUN DNS ready", "the system's DNS goes into", "the Kill Switch was armed before shutdown; idle block restored"];
+    const WARNING: [&str; 4] = [
+        "no systemd-resolved",
+        "the system's DNS is left as it is",
+        "its DNS is not restored",
+        "dropping the saved DNS servers",
+    ];
+    if INFO.iter().any(|known| message.starts_with(known)) {
+        "info"
+    } else if WARNING.iter().any(|known| message.contains(known)) {
+        "warning"
+    } else {
+        "error"
     }
 }
 
@@ -213,6 +234,15 @@ mod tests {
         assert_eq!(outbound("from 1.2.3.4:5 accepted tcp:104.16.124.97:443 [tun -> proxy]"), None);
         assert_eq!(outbound("from 1.2.3.4:5 accepted tcp:example.com:443 [mixed -> proxy]"), None);
         assert_eq!(outbound("[Warning] www.cloudflare.com:443 [x -> y]"), None);
+    }
+
+    #[test]
+    fn helper_progress_is_not_an_error() {
+        assert_eq!(parse("uniray-helper: TUN DNS ready").0, "info");
+        assert_eq!(parse("uniray-helper: the system's DNS goes into utun9 (Wi-Fi)").0, "info");
+        assert_eq!(parse("uniray-helper: utun9 did not appear; the system's DNS is left as it is").0, "warning");
+        assert_eq!(parse("uniray-helper: TUN DNS startup failed: no DNS answer through utun9").0, "error");
+        assert_eq!(parse("uniray-helper: cannot arm Kill Switch: x").0, "error");
     }
 
     #[test]
