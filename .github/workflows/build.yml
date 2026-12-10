@@ -515,7 +515,8 @@ jobs:
 
   release:
     name: Release
-    # Only when every package built, macOS included.
+    # Only when every package built, macOS included. A tag with a suffix
+    # (v0.5.0-rc.1) is published as a pre-release.
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [linux, windows, macos, android, gateway]
     runs-on: ubuntu-latest
@@ -530,6 +531,7 @@ jobs:
       - name: Release notes
         run: |
           version="${GITHUB_REF_NAME#v}"
+          version="${version%%-*}"
           awk -v v="$version" 'index($0, "## " v) == 1 { on = 1; next } on && /^## / { exit } on' \
             CHANGELOG.md > "$RUNNER_TEMP/notes.md"
           if [ ! -s "$RUNNER_TEMP/notes.md" ]; then
@@ -547,6 +549,7 @@ jobs:
       - name: Download buttons
         run: |
           version="${GITHUB_REF_NAME#v}"
+          version="${version%%-*}"
           base="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
           out="$RUNNER_TEMP/buttons.md"
           # row <title> {<badge text-color> <logo> <file>}...
@@ -561,7 +564,11 @@ jobs:
             done
             if [ -n "$line" ]; then printf '| **%s** | %s|\n' "$title" "$line" >> "$out"; fi
           }
-          printf '## Скачать\n\n| | |\n| --- | --- |\n' > "$out"
+          : > "$out"
+          case "$GITHUB_REF_NAME" in
+            *-*) printf 'Предварительная сборка %s для проверки перед релизом: ставится вручную, автообновление её не предлагает.\n\n' "$version" >> "$out" ;;
+          esac
+          printf '## Скачать\n\n| | |\n| --- | --- |\n' >> "$out"
           row "Windows" \
             "Windows%20%C2%B7%20%D1%83%D1%81%D1%82%D0%B0%D0%BD%D0%BE%D0%B2%D1%89%D0%B8%D0%BA-0078D4" "" "UniRay_${version}_x64-setup.exe" \
             "Windows%20%C2%B7%20portable-0078D4" "" "UniRay-windows-x64-portable.zip"
@@ -588,7 +595,10 @@ jobs:
           mv "$RUNNER_TEMP/body.md" "$RUNNER_TEMP/notes.md"
       # What the apps' updater reads: the version, its notes and a signed
       # package per platform, from the .sig files the builds left beside them.
+      # A pre-release (v0.5.0-rc.1) has none: it is installed by hand and is
+      # never offered as an update.
       - name: Update manifest
+        if: ${{ !contains(github.ref_name, '-') }}
         run: |
           version="${GITHUB_REF_NAME#v}"
           python3 - "$version" "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME" \
@@ -617,10 +627,15 @@ jobs:
               }
               pathlib.Path("dist/latest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2))
           PY
-          # The signatures are in latest.json; the release does not need them.
-          find dist -name '*.sig' -delete
+      # The signatures are in latest.json; the release does not need them.
+      - name: Drop the signatures
+        run: find dist -name '*.sig' -delete
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/**/*
           body_path: ${{ runner.temp }}/notes.md
           generate_release_notes: true
+          # v0.5.0-rc.1, v0.5.0-beta.2: a pre-release with the notes of 0.5.0.
+          # It does not become "latest", which is where the updater looks.
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ !contains(github.ref_name, '-') }}
