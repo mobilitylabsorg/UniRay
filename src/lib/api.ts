@@ -67,9 +67,9 @@ export interface Routes {
 export type RuleKind = "domain" | "ip";
 export type RuleAction = "proxy" | "direct" | "block";
 export type PerAppMode = "off" | "allow" | "disallow";
-export type Theme = "classic" | "gamer" | "anime";
+export type Theme = "classic" | "gamer" | "anime" | "zebra";
 /** The illustration on the connection screen; "auto" goes with the theme. */
-export type Mascot = "auto" | "none" | "cyber" | "chibi";
+export type Mascot = "auto" | "none" | "cyber" | "chibi" | "zebra";
 export type ColorMode = "system" | "light" | "dark";
 export type DelayTestMode = "http" | "tcp";
 
