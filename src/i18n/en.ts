@@ -276,7 +276,7 @@ const en: typeof ru = {
   },
   connections: {
     title: "Connections",
-    subtitle: "Where this computer and the devices behind it went lately. Pick a route and a rule of your own appears",
+    subtitle: "Recent connections through UniRay. Pick a route and a rule of your own appears",
     search: "Address or device",
     count: "addresses: {n}",
     empty: "No connections yet",
