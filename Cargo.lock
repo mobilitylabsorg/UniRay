@@ -5156,6 +5156,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "sha2",
  "tiny_http",
  "uniray-core",
  "ureq",

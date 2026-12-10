@@ -6,6 +6,10 @@
 #
 # Usage: scripts/fetch-xray.sh [target triple]    (default: the host triple)
 #
+# GEO_ONLY_DIR=<dir> installs just geoip.dat and geosite.dat there (the same
+# files for every target, from the Linux x86-64 archive unless a target is
+# given): build-gateway.sh's -geo variants.
+#
 # The Xray executable itself comes from UniRay's fork, see build-xray.sh
 # (prepare-sidecars.sh runs both); keep XRAY_VERSION the release that fork is
 # based on. Archives are verified against the SHA-256 digests published with
@@ -15,7 +19,11 @@ set -euo pipefail
 XRAY_VERSION="v26.11.9"
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-target="${1:-$(rustc -vV | sed -n 's/^host: //p')}"
+if [[ -n "${GEO_ONLY_DIR:-}" ]]; then
+  target="${1:-x86_64-unknown-linux-gnu}"
+else
+  target="${1:-$(rustc -vV | sed -n 's/^host: //p')}"
+fi
 
 case "$target" in
   x86_64-unknown-linux-gnu)   asset="linux-64";          sha256="b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82" ;;
@@ -47,6 +55,12 @@ if [[ "$actual" != "$sha256" ]]; then
 fi
 
 unzip -q "$work/xray.zip" -d "$work/xray"
+if [[ -n "${GEO_ONLY_DIR:-}" ]]; then
+  mkdir -p "$GEO_ONLY_DIR"
+  install -m 644 "$work/xray/geoip.dat" "$work/xray/geosite.dat" "$GEO_ONLY_DIR/"
+  echo "fetch-xray: installed the Xray $XRAY_VERSION geo databases in $GEO_ONLY_DIR"
+  exit 0
+fi
 mkdir -p "$root/src-tauri/resources"
 install -m 644 "$work/xray/geoip.dat" "$work/xray/geosite.dat" "$root/src-tauri/resources/"
 # Windows TUN: Xray loads wintun.dll from its own directory (the Windows
