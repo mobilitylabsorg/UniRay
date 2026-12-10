@@ -76,13 +76,22 @@ pub fn mark() -> u64 {
 /// The most recent problem the core reported since `mark`, to explain why it
 /// stopped.
 pub fn last_problem(logs: &VecDeque<LogLine>, mark: u64) -> Option<String> {
-    let recent = || logs.iter().rev().take_while(|line| line.id >= mark).take(30);
-    recent()
+    let since = || logs.iter().rev().take_while(|line| line.id >= mark);
+    // The engines of work networks say a lot while they go down: the error
+    // that explains the end may be far above the last lines.
+    let recent = || since().take(30);
+    since()
+        .take(400)
         .find(|line| line.level == "error")
         .or_else(|| recent().find(|line| line.level == "warning"))
         // A connection the core accepted explains nothing about its end, and
-        // neither does the engine turning the app's own readiness probe away.
-        .or_else(|| recent().find(|line| line.level != "access" && !line.text.ends_with(": not Xray")))
+        // neither does the engine turning the app's own readiness probe away
+        // or a work network reporting that it went down with the rest.
+        .or_else(|| {
+            recent().find(|line| {
+                line.level != "access" && !line.text.ends_with(": not Xray") && !line.text.starts_with("ovpn: event")
+            })
+        })
         .map(|line| line.text.clone())
 }
 
@@ -278,6 +287,11 @@ mod tests {
         let logs: VecDeque<LogLine> =
             [line(1, "info", "engine: refused a connection from 127.0.0.1:5: not Xray")].into();
         assert_eq!(last_problem(&logs, 1), None);
+        // Work networks going down do not bury the error above them.
+        let mut logs: VecDeque<LogLine> = [line(1, "error", "Failed to start: Unknown security")].into();
+        logs.extend((2..80).map(|id| line(id, "info", "ovpn: event DISCONNECTED")));
+        assert_eq!(last_problem(&logs, 1).as_deref(), Some("Failed to start: Unknown security"));
+        assert_eq!(last_problem(&logs, 2), None);
     }
 
     #[test]
