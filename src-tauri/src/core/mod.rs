@@ -433,6 +433,10 @@ pub async fn disconnect(app: &AppHandle) {
     crate::monitor::stop(app);
     let mut error = None;
     if let Some(running) = running.take() {
+        // The run is ended by the user: a late "the core exited" report of it
+        // (the helper dies as it is told to) must not turn this into a crash
+        // with an old reason.
+        state.generation.fetch_add(1, Ordering::SeqCst);
         set_connection(app, |info| info.status = Status::Disconnecting);
         error = running.stop(app).await;
     }
