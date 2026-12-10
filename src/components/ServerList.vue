@@ -198,8 +198,12 @@ function onHeaderKey(event: KeyboardEvent, group: Group) {
   }
 }
 
-/** The "now" row: to the selected server, opening its group. */
-const current = computed(() => store.selectedServer);
+/** The "now" row: to the server the connection really runs on (auto-failover
+ * may have moved it off the chosen one), else the selected one; opens its group. */
+const current = computed(() => {
+  const live = store.vpnOn ? store.connection?.serverId : null;
+  return store.servers.find((server) => server.id === live) ?? store.selectedServer;
+});
 async function showCurrent() {
   const server = current.value;
   if (!server) return;
