@@ -76,6 +76,12 @@ uci commit firewall
 - **Раздельной маршрутизации нет**, как и в контейнере. Нужны исключения (устройства мимо VPN) — policy routing (`pbr`, `ip rule`) и режим `option tun 'false'` с прокси.
 - Обновление: распаковать новый архив поверх, `service uniray-gateway restart`. Настройки в `/etc/config` сохраняются.
 - Удаление: `service uniray-gateway stop; service uniray-gateway disable; rm -rf /opt/uniray /etc/init.d/uniray-gateway /etc/config/uniray-gateway`.
+  Остаются выбор сервера, подписка и правила (`/etc/uniray-gateway`, `rm -rf /etc/uniray-gateway`, если они не нужны) и зона фаервола `uniray` с пересылкой `lan -> uniray`:
+  ```sh
+  uci -q delete firewall.@forwarding[-1]   # проверьте, что это именно lan -> uniray: uci show firewall | grep -B2 uniray
+  uci -q delete firewall.@zone[-1]         # то же: зона uniray
+  uci commit firewall; /etc/init.d/firewall restart
+  ```
 
 ## Подключения и сервисы
 
