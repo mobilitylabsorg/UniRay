@@ -57,7 +57,9 @@ export function parseAccess(text: string): AccessEntry | null {
   const match = /^from (?:(?:tcp|udp):)?(\S+) accepted (?:(?:\/\/)?(tcp|udp):)?(\S+) \[([^\]]*)\]/.exec(text.trim());
   if (!match) return null;
   const source = splitPort(match[1]);
-  const target = match[2] ? splitPort(match[3]) : splitUrl(match[3]);
+  // Through the HTTP proxy the target has no network: `//host:port` for
+  // CONNECT, a whole URL for plain HTTP.
+  const target = match[2] || match[3].startsWith("//") ? splitPort(match[3].replace(/^\/\//, "")) : splitUrl(match[3]);
   if (!target) return null;
   // `inbound -> outbound`, or `inbound >> outbound` when a balancer picked it.
   const outbound = match[4].split(/\s(?:->|>>)\s/).pop()?.trim() ?? "";

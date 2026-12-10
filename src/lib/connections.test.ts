@@ -35,6 +35,11 @@ describe("parseAccess", () => {
       outbound: "proxy",
     });
     expect(parseAccess("from 127.0.0.1:1 accepted http://a.example:8080/x?y=1 [mixed -> direct]")?.port).toBe(8080);
+    expect(parseAccess("from 127.0.0.1:1 accepted //Example.com:443 [mixed >> proxy]")).toMatchObject({
+      network: "tcp",
+      host: "example.com",
+      port: 443,
+    });
     expect(parseAccess("from 127.0.0.1:1 accepted garbage [mixed -> direct]")).toBeNull();
   });
 
