@@ -337,7 +337,7 @@ html.tv {
   }
 
   .btn {
-    @apply inline-flex h-10 items-center justify-center gap-2 rounded-xl px-4 text-sm font-medium transition-[color,background-color,filter,transform] duration-150 active:scale-[0.97] disabled:opacity-50 disabled:active:scale-100;
+    @apply inline-flex h-10 items-center justify-center gap-2 whitespace-nowrap rounded-xl px-4 text-sm font-medium transition-[color,background-color,filter,transform] duration-150 active:scale-[0.97] disabled:opacity-50 disabled:active:scale-100;
   }
 
   .btn-primary {
@@ -402,7 +402,7 @@ html.tv {
   }
 
   .btn-outline {
-    @apply inline-flex h-8 items-center justify-center gap-1.5 rounded-[var(--radius-xl)] border border-line bg-surface px-3 text-[0.8125rem] font-medium text-ink transition-colors hover:bg-raised disabled:opacity-50;
+    @apply inline-flex h-8 items-center justify-center gap-1.5 whitespace-nowrap rounded-[var(--radius-xl)] border border-line bg-surface px-3 text-[0.8125rem] font-medium text-ink transition-colors hover:bg-raised disabled:opacity-50;
   }
 
   .page-header {
