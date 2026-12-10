@@ -90,6 +90,8 @@ pub async fn select_server(app: AppHandle, id: String) -> CmdResult<()> {
         return Err(CmdError::new("notFound", "no such server"));
     }
     emit_state(&app);
+    // A choice of the user ends what auto-failover remembered.
+    crate::failover::reset();
     let active = state.connection.lock().unwrap().server_id.clone();
     if active.as_deref() != Some(id.as_str()) {
         core::reconnect_if_connected(&app).await?;

@@ -464,6 +464,13 @@ export const api = {
   updateInstall: () => invoke<void>("update_install"),
 };
 
+export interface FailoverNotice {
+  kind: "switched" | "recovered" | "breaker" | "noCandidates";
+  /** Server names: see the toasts in `failover.*` for which is which. */
+  from: string;
+  to: string;
+}
+
 export const events = {
   state: (handler: (snapshot: Snapshot) => void): Promise<UnlistenFn> =>
     listen<Snapshot>("state", (event) => handler(event.payload)),
@@ -474,6 +481,9 @@ export const events = {
   /** Something sent from a phone to the TV's import page was imported. */
   handoff: (handler: (report: ImportReport) => void): Promise<UnlistenFn> =>
     listen<ImportReport>("handoff", (event) => handler(event.payload)),
+  /** Auto-failover switched the server, went back, stopped or found nothing. */
+  failover: (handler: (notice: FailoverNotice) => void): Promise<UnlistenFn> =>
+    listen<FailoverNotice>("failover", (event) => handler(event.payload)),
   /** A uniray:// link arrived; take it with `api.takeDeepLinks`. */
   deepLink: (handler: () => void): Promise<UnlistenFn> => listen("deep-link", () => handler()),
   /** A background check found a new version. */
