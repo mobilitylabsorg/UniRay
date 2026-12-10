@@ -10,7 +10,7 @@ use tauri::AppHandle;
 #[cfg(desktop)]
 mod desktop {
     use std::sync::{LazyLock, Mutex};
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     use serde::Serialize;
@@ -42,6 +42,23 @@ mod desktop {
 
     pub fn reset() {
         STATE.lock().unwrap().reset();
+        SAID_NO_RECOVERY.store(false, Ordering::Relaxed);
+    }
+
+    /// The failover target the connection runs on in place of the saved choice.
+    pub fn active_override() -> Option<String> {
+        STATE.lock().unwrap().active().map(str::to_owned)
+    }
+
+    /// Said once per failover that going back needs a measurement.
+    static SAID_NO_RECOVERY: AtomicBool = AtomicBool::new(false);
+
+    /// Whether the candidates cannot be measured: a measurement is a separate
+    /// Xray beside the live one, and in TUN mode (and under the Kill Switch)
+    /// its traffic goes into the dead tunnel or is blocked. Then a replacement
+    /// is chosen by "switch and verify": the regular probes judge it.
+    fn blind(settings: &uniray_core::model::Settings) -> bool {
+        settings.mode == uniray_core::model::Mode::Tun || settings.kill_switch
     }
 
     pub fn start(app: &AppHandle) {
@@ -109,19 +126,26 @@ mod desktop {
             match probe {
                 Probe::Idle => {}
                 Probe::BreakerTripped => return notify(app, "breaker", &current, &current),
-                Probe::FindReplacement => return replace(app, &current).await,
+                Probe::FindReplacement => return replace(app, &current, blind(&settings)).await,
             }
         }
         if switches.recover && ok {
-            recover(app, &current).await;
+            recover(app, &current, blind(&settings)).await;
         }
     }
 
-    async fn replace(app: &AppHandle, current: &str) {
+    async fn replace(app: &AppHandle, current: &str, blind: bool) {
         let servers = app.state::<App>().store.lock().unwrap().data.servers.clone();
-        let (same, rest) = decide::candidates(&servers, current);
         let mut best = None;
-        for stage in [same, rest] {
+        let stages = if blind {
+            best = STATE.lock().unwrap().next_blind(&servers, current);
+            Vec::new()
+        } else {
+            let tried = STATE.lock().unwrap().tried().to_vec();
+            let (same, rest) = decide::candidates(&servers, current, &tried);
+            vec![same, rest]
+        };
+        for stage in stages {
             if stage.is_empty() {
                 continue;
             }
@@ -143,7 +167,14 @@ mod desktop {
         }
     }
 
-    async fn recover(app: &AppHandle, current: &str) {
+    async fn recover(app: &AppHandle, current: &str, blind: bool) {
+        if blind {
+            // Going back blindly could land on a dead server: only when it can be measured.
+            if STATE.lock().unwrap().original().is_some() && !SAID_NO_RECOVERY.swap(true, Ordering::Relaxed) {
+                logs::push(app, "[Info] failover: going back to the chosen server is not checked in TUN mode or under the Kill Switch (it cannot be measured there); choose it yourself");
+            }
+            return;
+        }
         let Some(original) = ({
             let state = STATE.lock().unwrap();
             state.recover_due(now()).then(|| state.original().map(str::to_owned)).flatten()
@@ -167,23 +198,10 @@ mod desktop {
     /// monitor, and with it this driver, which must not cut the switch in half.
     fn switch(app: &AppHandle, kind: &'static str, from: &str, to: &str) {
         notify(app, kind, from, to);
-        let target = if kind == "recovered" { from } else { to }.to_owned();
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
-            let state = app.state::<App>();
-            let found = state
-                .update(|store| {
-                    let found = store.data.servers.iter().any(|server| server.id == target);
-                    if found {
-                        store.data.settings.selected_server = Some(target.clone());
-                    }
-                    found
-                })
-                .unwrap_or(false);
-            if !found {
-                return;
-            }
-            emit_state(&app);
+            // The saved choice stays the user's: the connection takes the target
+            // from `active_override` (the machine set it), see `core::start`.
             if let Err(err) = core::reconnect_if_connected(&app).await {
                 logs::push(&app, &format!("[Error] failover: the switch failed: {}", err.message));
             }
@@ -226,6 +244,10 @@ pub fn start(app: &AppHandle) {
     desktop::start(app);
 }
 #[cfg(desktop)]
+pub fn active_override() -> Option<String> {
+    desktop::active_override()
+}
+#[cfg(desktop)]
 pub fn stop() {
     desktop::stop();
 }
@@ -238,6 +260,10 @@ pub fn reset() {
 
 #[cfg(mobile)]
 pub fn start(_app: &AppHandle) {}
+#[cfg(mobile)]
+pub fn active_override() -> Option<String> {
+    None
+}
 #[cfg(mobile)]
 pub fn stop() {}
 #[cfg(mobile)]
