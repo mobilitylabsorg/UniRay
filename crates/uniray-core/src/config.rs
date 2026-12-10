@@ -774,6 +774,14 @@ pub fn tunnel_routes<'a>(engines: impl IntoIterator<Item = &'a Engine>) -> Vec<S
     // ENETUNREACH.
     holes.push((IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8));
     holes.push((IpAddr::V6(Ipv6Addr::UNSPECIFIED), 8));
+    // Multicast (`224.0.0.0/4`, `ff00::/8`) and the broadcast address (the
+    // reserved `240.0.0.0/4`) are the local link's: macOS keeps its own routes
+    // for them on the physical interface (`224.0.0.0/4 link#N` on en0), and
+    // Xray's `route add` of the same prefix fails with "file exists", which
+    // stops the whole tunnel. Left out, mDNS and the like go where they went
+    // before the tunnel, and a table that takes the rest keeps nothing to clash.
+    holes.push((IpAddr::V4(Ipv4Addr::new(224, 0, 0, 0)), 3));
+    holes.push((IpAddr::V6(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0)), 8));
     let mut routes = routes::all_but(false, &holes);
     routes.extend(routes::all_but(true, &holes));
     // `all_but` gives the usual split, `1.0.0.0/8, 2.0.0.0/7, ...`, and
