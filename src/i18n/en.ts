@@ -553,6 +553,7 @@ const en: typeof ru = {
     noServer: "Select a server first",
     portBusy: "The local proxy port is used by another program. Change it in settings",
     core: "The Xray core failed to start",
+    coreChain: "The Xray core failed to start. A node in the chain {chains} may be unreachable",
     coreStopped: "The connection dropped",
     teardown: "Stealth mode could not undo its network setup",
     network: "Could not reach the subscription server",
