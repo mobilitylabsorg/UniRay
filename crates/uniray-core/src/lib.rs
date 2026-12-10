@@ -9,6 +9,7 @@ pub mod config;
 pub mod corp;
 pub mod engine;
 pub mod error;
+pub mod failover;
 pub mod hwid;
 pub mod links;
 pub mod model;

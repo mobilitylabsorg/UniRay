@@ -323,6 +323,7 @@ pub fn live_corps(app: &AppHandle) -> Vec<String> {
 /// The main switch: the selected server with the corporate networks set to
 /// come with the VPN and those up already, replacing any running connection.
 pub async fn connect(app: &AppHandle) -> CmdResult<()> {
+    crate::failover::reset();
     let mut corps = live_corps(app);
     {
         let state = app.state::<App>();
@@ -446,6 +447,7 @@ async fn start(app: &AppHandle, with_server: bool, corps: Vec<String>) -> CmdRes
 }
 
 pub async fn disconnect(app: &AppHandle) {
+    crate::failover::reset();
     let state = app.state::<App>();
     let mut running = state.running.lock().await;
     crate::monitor::stop(app);
@@ -520,6 +522,7 @@ pub(crate) async fn on_run_end(app: &AppHandle, generation: u64, end: RunEnd) {
         return;
     };
     let log_mark = stopped.log_mark;
+    crate::failover::reset();
     crate::monitor::stop(app);
     let teardown = stopped.stop(app).await;
     let error = match end {

@@ -114,6 +114,10 @@ export const useAppStore = defineStore("app", () => {
         up: [...up.slice(1 - HISTORY_SECONDS), next.upSpeed],
       };
     });
+    await events.failover((notice) => {
+      const { t } = i18n.global;
+      toast(t(`failover.${notice.kind}`, { from: notice.from, to: notice.to }), notice.kind === "switched" || notice.kind === "recovered" ? "info" : "error");
+    });
     await events.log((line) => {
       logs.value.push(line);
       if (logs.value.length > MAX_LOG_LINES) {

@@ -95,6 +95,15 @@ pub(crate) fn tunnel_client_builder(app: &AppHandle) -> CmdResult<reqwest::Clien
     Ok(builder)
 }
 
+/// One probe of the tunnel for auto-failover: [`Settings::probe_url`] fetched
+/// through the local proxy (never directly). Whether it answered.
+#[cfg(desktop)]
+pub(crate) async fn probe(app: &AppHandle) -> bool {
+    let url = app.state::<App>().store.lock().unwrap().data.settings.probe_url.clone();
+    let Ok(client) = tunnel_client(app) else { return false };
+    client.get(url).send().await.is_ok_and(|response| response.status().is_success())
+}
+
 async fn run_check(app: &AppHandle) -> CheckResult {
     let failed = |error: String| CheckResult {
         ok: false,
@@ -225,12 +234,14 @@ pub fn start(app: &AppHandle) {
     };
     let previous = app.state::<App>().monitor.lock().unwrap().replace((checker, presenter));
     abort(previous);
+    crate::failover::start(app);
 }
 
 /// Stops watching and puts the system UI back to its idle state.
 pub fn stop(app: &AppHandle) {
     let previous = app.state::<App>().monitor.lock().unwrap().take();
     abort(previous);
+    crate::failover::stop();
     *app.state::<App>().traffic.lock().unwrap() = Default::default();
     #[cfg(desktop)]
     crate::tray::set_summary(app, None);
