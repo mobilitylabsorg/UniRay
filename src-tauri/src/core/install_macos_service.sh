@@ -7,6 +7,8 @@ support=$4
 label=$5
 anchor=$6
 plist="/Library/LaunchDaemons/$label.plist"
+# Nice -20 and Interactive: early in the boot the machine is starved and even
+# a new process waits seconds to run; the Kill Switch restore must not.
 # The daemon's own diagnostics (the Kill Switch restore at boot, refused
 # clients): root-owned and readable, nothing secret in it.
 log=/var/log/uniray-helper.log
@@ -71,6 +73,8 @@ fi
 <key>Label</key><string>$label</string>
 <key>RunAtLoad</key><true/>
 <key>KeepAlive</key><true/>
+<key>Nice</key><integer>-20</integer>
+<key>ProcessType</key><string>Interactive</string>
 <key>StandardOutPath</key><string>$log</string>
 <key>StandardErrorPath</key><string>$log</string>
 <key>ProgramArguments</key><array>
