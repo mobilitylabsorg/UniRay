@@ -224,12 +224,14 @@ fn full_config_keeps_provider_routing() {
 
     assert_eq!(built.proxy_tags, ["main", "out-1"]);
     assert_eq!(tags(config, "inbounds"), ["mixed", "tun"]);
-    assert_eq!(tags(config, "outbounds"), ["main", "out-1", "direct", "dns-out"]);
+    assert_eq!(tags(config, "outbounds"), ["main", "out-1", "direct", "dns-out", "block"]);
     assert!(config.get("api").is_none());
     assert_eq!(
         config["routing"]["rules"],
         json!([
             { "inboundTag": ["tun"], "port": "53", "outboundTag": "dns-out" },
+            { "inboundTag": ["tun"], "ip": ["224.0.0.0/4", "255.255.255.255/32", "ff00::/8"], "outboundTag": "block" },
+            { "inboundTag": ["tun"], "network": "udp", "port": "137,138,1900,5353,5355", "outboundTag": "block" },
             // The core resolves the servers through the direct DNS (DoH), directly.
             { "inboundTag": ["dns"], "ip": ["8.8.8.8"], "outboundTag": "direct" },
             { "domain": ["geosite:google"], "outboundTag": "main" },
@@ -359,10 +361,11 @@ fn balancer_config_keeps_observatory_and_follows_our_inbounds() {
     assert!(config.get("api").is_none());
 
     let rules = config["routing"]["rules"].as_array().unwrap();
-    // [0] answers DNS from the tunnel, [1] resolves the servers directly.
-    assert_eq!(rules[1]["outboundTag"], "direct");
+    // [0] answers DNS from the tunnel, [1], [2] drop local discovery, [3]
+    // resolves the servers directly.
+    assert_eq!(rules[3]["outboundTag"], "direct");
     // The provider's inbounds are gone; the rule now takes traffic from ours.
-    assert_eq!(rules[2], json!({ "inboundTag": ["mixed", "tun"], "balancerTag": "auto" }));
+    assert_eq!(rules[4], json!({ "inboundTag": ["mixed", "tun"], "balancerTag": "auto" }));
     assert!(rules.iter().all(|rule| rule["outboundTag"] != "api"));
 }
 
@@ -604,7 +607,7 @@ fn engine_servers_go_through_a_socks_outbound() {
         rules[1],
         json!({ "ip": ["203.0.113.9/32"], "port": "51820", "network": "udp", "outboundTag": "direct" })
     );
-    assert!(!rules.iter().any(|rule| rule["outboundTag"] == "block" && rule["network"] == "udp"));
+    assert!(!rules.iter().any(|rule| rule["outboundTag"] == "block" && rule["network"] == "udp" && rule.get("inboundTag").is_none()));
     // Nothing to keep from sniffing.
     assert!(config["inbounds"].as_array().unwrap().iter().all(|inbound| inbound["sniffing"].get("domainsExcluded").is_none()));
 }
@@ -896,4 +899,31 @@ fn provider_tags_route_openvpn_and_its_private_dns() {
         assert_eq!(rules[2], json!({ "inboundTag": ["provider-dns"], "ip": ["10.8.0.1/32"], "outboundTag": "corp" }));
         assert_eq!(config["outbounds"][0]["protocol"], "trojan");
     }
+}
+
+#[test]
+fn the_tun_drops_local_discovery_for_every_profile() {
+    let discovery = |rules: &[Value]| -> Vec<Value> {
+        rules.iter().filter(|rule| rule["outboundTag"] == "block" && rule["inboundTag"] == json!(["tun"])).cloned().collect()
+    };
+
+    for preset in [RoutingPreset::Global, RoutingPreset::BypassLan, RoutingPreset::BypassRu] {
+        let settings = Settings { routing_preset: preset, ..Settings::default() };
+        let runtime = Runtime { tun: Some(Tun::Managed { name: "rmnet3".into(), ipv6: true }), ..proxy_runtime() };
+        let config = build(&parse_link(VLESS).unwrap(), &settings, &runtime).unwrap().config;
+        let rules = config["routing"]["rules"].as_array().unwrap();
+        let dropped = discovery(rules);
+        assert_eq!(dropped.len(), 2, "{preset:?}");
+        assert_eq!(dropped[0]["ip"], json!(["224.0.0.0/4", "255.255.255.255/32", "ff00::/8"]));
+        assert!(dropped[1]["port"].as_str().unwrap().split(',').all(|port| ["137", "138", "1900", "5353", "5355"].contains(&port)));
+        // Ahead of the user's, local-direct and catch-all rules.
+        let first = rules.iter().position(|rule| rule == &dropped[0]).unwrap();
+        assert_eq!(rules[0]["port"], "53");
+        // The first rule that matches by destination alone comes after them.
+        let by_destination = rules.iter().position(|rule| rule.get("inboundTag").is_none()).unwrap_or(rules.len());
+        assert!(first < by_destination, "{preset:?}");
+    }
+    // Without a TUN nothing is dropped: the proxy inbound carries no multicast.
+    let config = build(&parse_link(VLESS).unwrap(), &Settings::default(), &proxy_runtime()).unwrap().config;
+    assert!(discovery(config["routing"]["rules"].as_array().unwrap()).is_empty());
 }

@@ -367,6 +367,9 @@ fn from_outbound(outbound: &Value, settings: &Settings, runtime: &Runtime, engin
     if let Some(engine) = engine {
         rules.extend(engine.bypass.iter().map(|bypass| bypass_rule(bypass, TAG_DIRECT)));
     }
+    if runtime.tun.is_some() {
+        rules.extend(local_discovery_rules(TAG_BLOCK));
+    }
     rules.push(dns_server_rule(&settings.direct_dns, TAG_DIRECT, TAG_DNS));
     rules.push(dns_server_rule(&remote_dns, TAG_PROXY, TAG_DNS));
     rules.extend(routing::rules_to(settings, &plan.targets));
@@ -469,6 +472,16 @@ fn from_config(source: &Value, settings: &Settings, runtime: &Runtime) -> Result
     let mut leading_rules = Vec::new();
     if let Some(dns_out) = &dns_out {
         leading_rules.push(dns_hijack_rule(dns_out));
+        let block = outbounds
+            .iter()
+            .find(|outbound| outbound["protocol"] == "blackhole")
+            .and_then(|outbound| outbound["tag"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| {
+                let tag = free_outbound_tag(outbounds, TAG_BLOCK);
+                outbounds.push(json!({ "tag": tag, "protocol": "blackhole" }));
+                tag
+            });
+        leading_rules.extend(local_discovery_rules(&block));
     }
     if !server_domains.is_empty() {
         let dns = object_entry(&mut config, "dns");
@@ -751,6 +764,23 @@ fn object_entry_value<'a>(config: &'a mut Value, key: &str) -> &'a mut Value {
 /// Answers DNS queries arriving through the TUN with the built-in DNS.
 fn dns_hijack_rule(dns_outbound: &str) -> Value {
     json!({ "inboundTag": [TAG_TUN], "port": "53", "outboundTag": dns_outbound })
+}
+
+/// Name resolution and device discovery on the local link: multicast and
+/// broadcast (mDNS 224.0.0.251, LLMNR 224.0.0.252, SSDP 239.255.255.250,
+/// NetBIOS' directed broadcasts, IPv6 `ff00::/8`) and the well-known ports of
+/// those protocols. The system sends them out of every interface, the TUN
+/// included, and the engine would hand them to the proxy (the VPN server then
+/// learns the machine's hostnames and devices) or, with local traffic
+/// direct, copy them to the LAN a second time. They belong to the physical
+/// interface and the system's own routes, which keep doing it; what arrives
+/// from the TUN is dropped.
+fn local_discovery_rules(block: &str) -> [Value; 2] {
+    [
+        json!({ "inboundTag": [TAG_TUN], "ip": ["224.0.0.0/4", "255.255.255.255/32", "ff00::/8"], "outboundTag": block }),
+        // A subnet's directed broadcast (192.168.1.255) is no address to match.
+        json!({ "inboundTag": [TAG_TUN], "network": "udp", "port": "137,138,1900,5353,5355", "outboundTag": block }),
+    ]
 }
 
 /// What a TUN that takes all traffic routes into itself: both address
