@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uniray_core::config::{self, LogSink, Runtime, Tun};
+use uniray_core::sniffed::{Line as SniffedLine, Sniffed};
 use uniray_core::engine as core_engine;
 use uniray_core::hwid::{self, Device};
 use uniray_core::model::{new_id, Mode, RoutingPreset, Rule, RuleAction, RuleKind, Server, ServerSource, ServiceAction, Settings, Subscription};
@@ -455,6 +456,11 @@ impl App {
         let mut built = config::build(&server, &settings, &runtime).map_err(|err| err.to_string())?;
         if !self.options.access_log {
             built.config["log"]["access"] = json!("none");
+        } else if self.options.tun && !self.shows_info() {
+            // Through the TUN the access log names IPs; the domain Xray sniffed
+            // is only in its info lines, which `forward_output` reads and
+            // drops (see uniray_core::sniffed).
+            built.config["log"]["loglevel"] = json!("info");
         }
         let api_port = if self.options.hot_rules { Some(free_port()?) } else { None };
         if let Some(port) = api_port {
@@ -558,7 +564,19 @@ impl App {
     pub fn forward_output(&'static self, stream: Option<impl Read + Send + 'static>) {
         let Some(stream) = stream else { return };
         thread::spawn(move || {
+            let mut sniffed = Sniffed::default();
+            let shows_info = self.shows_info();
             for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                let line = match sniffed.feed(&line) {
+                    SniffedLine::Detail => {
+                        if shows_info {
+                            self.log(line);
+                        }
+                        continue;
+                    }
+                    SniffedLine::Access(rewritten) => rewritten,
+                    SniffedLine::Other(_) => line,
+                };
                 match access_line(&line) {
                     // Not the log: a router sees thousands of these.
                     Some(access) => self.record_access(access),
@@ -566,6 +584,11 @@ impl App {
                 }
             }
         });
+    }
+
+    /// Whether the user asked for Xray's info lines in the log.
+    fn shows_info(&self) -> bool {
+        matches!(self.options.log_level.as_str(), "info" | "debug")
     }
 
     fn record_access(&self, line: &str) {

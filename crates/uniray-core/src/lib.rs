@@ -17,6 +17,7 @@ pub mod otp;
 pub mod routes;
 pub mod routing;
 pub mod services;
+pub mod sniffed;
 pub mod subscription;
 pub mod wireguard;
 
