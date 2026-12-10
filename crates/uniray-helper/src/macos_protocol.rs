@@ -4,8 +4,8 @@ use serde_json::Value;
 use std::io::{self, BufRead, Read, Write};
 use std::os::unix::net::UnixStream;
 
-pub const SUPPORT: &str = "/Library/Application Support/UniRay";
-pub const SOCKET: &str = "/Library/Application Support/UniRay/helper.sock";
+pub const SUPPORT: &str = "/Library/Application Support/UniRay Alpha";
+pub const SOCKET: &str = "/Library/Application Support/UniRay Alpha/helper.sock";
 pub const MAX_MESSAGE: u64 = 16 * 1024 * 1024;
 
 #[derive(Deserialize, Serialize)]

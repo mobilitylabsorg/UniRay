@@ -21,8 +21,8 @@ pub fn armed() -> bool {
     // from the marker. Between boot and that restore the marker alone counts,
     // so that the release path stays open. Keep in sync with `MARKER` in
     // `crates/uniray-helper/src/kill_switch.rs`.
-    Path::new("/var/run/dev.uniray.app.pf-token").exists()
-        || Path::new("/Library/Application Support/UniRay/kill-switch.armed").exists()
+    Path::new("/var/run/dev.uniray.fork.pf-token").exists()
+        || Path::new("/Library/Application Support/UniRay Alpha/kill-switch.armed").exists()
 }
 
 /// The helper leaves this file while the Windows firewall rules are active.
@@ -32,7 +32,7 @@ fn state_path() -> PathBuf {
     let base = std::env::var_os("ProgramData")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    base.join("UniRay").join("kill-switch.json")
+    base.join("UniRay Alpha").join("kill-switch.json")
 }
 
 #[cfg(windows)]
@@ -75,7 +75,7 @@ pub async fn release(helper: PathBuf) -> CmdResult<()> {
         match process.exit_code() {
             Some(0) => Ok(()),
             _ => Err(LaunchError::Failed(
-                "the release failed; see %ProgramData%\\UniRay\\kill-switch.log".into(),
+                "the release failed; see %ProgramData%\\UniRay Alpha\\kill-switch.log".into(),
             )),
         }
     })

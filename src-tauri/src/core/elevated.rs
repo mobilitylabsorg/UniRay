@@ -285,7 +285,7 @@ mod macos {
         let anchor = anchor(app)?;
         // SAFETY: geteuid has no preconditions.
         let uid = unsafe { libc::geteuid() }.to_string();
-        let args = [app.as_os_str(), OsStr::new(&hash), OsStr::new(&uid), OsStr::new(protocol::SUPPORT), OsStr::new("dev.uniray.app.helper"), OsStr::new(&anchor)];
+        let args = [app.as_os_str(), OsStr::new(&hash), OsStr::new(&uid), OsStr::new(protocol::SUPPORT), OsStr::new("dev.uniray.fork.helper"), OsStr::new(&anchor)];
         let args = args.into_iter().map(sh_quote).collect::<Vec<_>>().join(" ");
         let shell = format!("/bin/sh -c {} uniray-install {args}",
             sh_quote(OsStr::new(include_str!("install_macos_service.sh"))));
@@ -305,7 +305,7 @@ mod macos {
             return Ok(link);
         }
         // launchd may still be restarting an already-installed service.
-        if Path::new("/Library/LaunchDaemons/dev.uniray.app.helper.plist").exists()
+        if Path::new("/Library/LaunchDaemons/dev.uniray.fork.helper.plist").exists()
             && !Path::new(protocol::SOCKET).exists()
         {
             let deadline = Instant::now() + Duration::from_secs(2);
