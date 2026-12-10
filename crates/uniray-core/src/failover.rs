@@ -28,6 +28,9 @@ pub const BREAKER_WINDOW: Duration = Duration::from_secs(10 * 60);
 pub const RECOVER_INTERVAL: Duration = Duration::from_secs(60);
 /// Good tests of the original server in a row that bring the connection back.
 pub const HEALTHY_TO_RECOVER: u32 = 2;
+/// Waits before looking for a replacement again after "nobody answers":
+/// the first, the second, every later one.
+pub const SEARCH_BACKOFF: [Duration; 3] = [Duration::from_secs(40), Duration::from_secs(120), Duration::from_secs(300)];
 /// Servers measured at once per stage when looking for a replacement.
 pub const MAX_CANDIDATES: usize = 24;
 
@@ -70,6 +73,14 @@ pub struct Failover {
     original: Option<String>,
     healthy: u32,
     last_recover_test: Option<Duration>,
+    /// Servers that failed in this outage: not tried again until a probe
+    /// succeeds or the user acts.
+    tried: Vec<String>,
+    /// The server the connection runs on in place of the user's choice.
+    active: Option<String>,
+    /// Consecutive searches that found nobody, and when to search again.
+    empty_searches: usize,
+    retry_after: Option<Duration>,
 }
 
 impl Failover {
@@ -79,6 +90,26 @@ impl Failover {
 
     pub fn original(&self) -> Option<&str> {
         self.original.as_deref()
+    }
+
+    /// The failover target the connection runs on instead of the user's
+    /// saved choice (which stays untouched), if any.
+    pub fn active(&self) -> Option<&str> {
+        self.active.as_deref()
+    }
+
+    pub fn tried(&self) -> &[String] {
+        &self.tried
+    }
+
+    /// Without a measurement (the tunnel carries the measuring too, or the
+    /// Kill Switch lets nothing else out): the next server to try, "switch
+    /// and verify". Known-good delays first, unknown next, known-dead last;
+    /// the same subscription before the rest; the failed ones of this outage
+    /// not at all.
+    pub fn next_blind(&self, servers: &[Server], current: &str) -> Option<String> {
+        let (same, rest) = candidates(servers, current, &self.tried);
+        same.into_iter().chain(rest).next()
     }
 
     pub fn tripped(&self) -> bool {
@@ -108,10 +139,13 @@ impl Failover {
         if ok {
             self.failures = 0;
             self.said_no_candidates = false;
+            self.tried.clear();
+            self.empty_searches = 0;
+            self.retry_after = None;
             return Probe::Idle;
         }
         self.failures += 1;
-        if self.failures < FAILURES_TO_SWITCH || self.in_cooldown(now) {
+        if self.failures < FAILURES_TO_SWITCH || self.in_cooldown(now) || self.retry_after.is_some_and(|at| now < at) {
             return Probe::Idle;
         }
         self.switches.retain(|at| now.saturating_sub(*at) < BREAKER_WINDOW);
@@ -128,6 +162,8 @@ impl Failover {
     /// unless an earlier failover already did.
     pub fn switch_to(&mut self, now: Duration, current: &str, best: Option<String>) -> Action {
         let Some(best) = best else {
+            self.retry_after = Some(now + SEARCH_BACKOFF[self.empty_searches.min(SEARCH_BACKOFF.len() - 1)]);
+            self.empty_searches += 1;
             if self.said_no_candidates {
                 return Action::None;
             }
@@ -135,6 +171,10 @@ impl Failover {
             return Action::NoCandidates;
         };
         self.after_switch(now);
+        self.empty_searches = 0;
+        self.retry_after = None;
+        self.tried.push(current.to_owned());
+        self.active = Some(best.clone());
         self.switches.push(now);
         if self.original.is_none() {
             self.original = Some(current.to_owned());
@@ -174,6 +214,8 @@ impl Failover {
         // Going back is not a failure of a server: it is no breaker's count.
         self.after_switch(now);
         self.original = None;
+        self.active = None;
+        self.tried.clear();
         self.healthy = 0;
         Action::Switch(original)
     }
@@ -189,14 +231,14 @@ pub fn is_balancer(server: &Server) -> bool {
 }
 
 /// The replacement candidates for `current`, in the order they are tried:
-/// the same subscription's servers, then the rest; the failed one and the
-/// balancers left out; each stage best known delay first (unknown last) and
+/// the same subscription's servers, then the rest; the failed one, the ones
+/// that failed earlier in this outage (`tried`) and the balancers left out; each stage best known delay first (unknown last) and
 /// at most [`MAX_CANDIDATES`] long.
-pub fn candidates(servers: &[Server], current: &str) -> (Vec<String>, Vec<String>) {
+pub fn candidates(servers: &[Server], current: &str, tried: &[String]) -> (Vec<String>, Vec<String>) {
     let group = servers.iter().find(|server| server.id == current).and_then(|server| server.subscription_id.clone());
     let (mut same, mut rest): (Vec<&Server>, Vec<&Server>) = servers
         .iter()
-        .filter(|server| server.id != current && !is_balancer(server))
+        .filter(|server| server.id != current && !tried.contains(&server.id) && !is_balancer(server))
         .partition(|server| group.is_some() && server.subscription_id == group);
     let key = |server: &&Server| match server.delay_ms {
         Some(delay) if delay >= 0 => (0, delay),
