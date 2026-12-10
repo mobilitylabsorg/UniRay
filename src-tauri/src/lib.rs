@@ -6,6 +6,7 @@ mod deeplink;
 mod edition;
 mod device;
 mod error;
+mod failover;
 mod handoff;
 mod logs;
 mod monitor;
