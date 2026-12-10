@@ -8,6 +8,7 @@ COPY --from=rootfs / /
 # soft; GC runs harder as it is approached instead of failing.
 ENV GOMEMLIMIT=40MiB \
     GOGC=50 \
+    XRAY_LOCATION_ASSET=/usr/share/xray \
     PATH=/usr/bin
 
 EXPOSE 9090 1080

@@ -46,7 +46,7 @@ start_service() {
 	config_get device_model main device_model OpenWrt
 	config_get access_log main access_log
 	config_get access_lines main access_lines
-	config_get asset_dir main asset_dir
+	config_get asset_dir main asset_dir "$root/usr/share/xray"
 
 	mkdir -p "$data_dir"
 	chmod 700 "$data_dir"
