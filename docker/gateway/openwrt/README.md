@@ -75,6 +75,10 @@ uci commit firewall
 - Обновление: распаковать новый архив поверх, `service uniray-gateway restart`. Настройки в `/etc/config` сохраняются.
 - Удаление: `service uniray-gateway stop; service uniray-gateway disable; rm -rf /opt/uniray /etc/init.d/uniray-gateway /etc/config/uniray-gateway`.
 
+## Подключения и сервисы
+
+Вкладки «Подключения» и «Сервисы» веб-интерфейса работают и здесь, подробности и базы geosite/geoip в [../README.md](../README.md#подключения-и-сервисы). Журнал подключений держится только в ОЗУ (`access_lines`, по умолчанию 1000 строк), на флеш пишутся лишь сами правила: небольшой `uniray.json` в `data_dir` при каждом изменении. Базы `geosite.dat`/`geoip.dat` кладите на внешний носитель и указывайте в `asset_dir`, на флеше роутера им не место.
+
 ## Не сделано
 
 Пакета `.ipk`/`.apk` для feed OpenWrt и страницы в LuCI нет: для этого нужен рецепт (`Makefile` с SDK) и сборка Xray и Rust-шлюза под каждую цель OpenWrt.

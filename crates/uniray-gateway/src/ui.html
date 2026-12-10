@@ -52,6 +52,29 @@
   .good { color: var(--accent); } .slow { color: var(--warn); } .bad { color: var(--danger); }
   pre { margin: 0; padding: 12px; max-height: 320px; overflow: auto; font-size: 11px; line-height: 1.5; white-space: pre-wrap; word-break: break-all; }
   details summary { cursor: pointer; padding: 12px 16px; color: var(--muted); }
+  .tabs { display: flex; gap: 4px; margin: 20px 0 4px; padding: 4px; background: var(--raised); border-radius: 12px; }
+  .tabs button { flex: 1; background: none; padding: 8px 6px; }
+  .tabs button[aria-selected="true"] { background: var(--surface); box-shadow: 0 1px 2px rgba(0,0,0,.12); font-weight: 600; }
+  .seg { display: inline-flex; flex: none; background: var(--raised); border-radius: 10px; padding: 2px; gap: 2px; }
+  .seg button { padding: 5px 10px; font-size: 13px; background: none; border-radius: 8px; }
+  .seg button[aria-pressed="true"] { background: var(--surface); box-shadow: 0 1px 2px rgba(0,0,0,.15); font-weight: 600; }
+  .seg button[aria-pressed="true"].t-proxy { color: var(--accent); }
+  .seg button[aria-pressed="true"].t-block { color: var(--danger); }
+  .row { display: flex; align-items: center; gap: 8px 12px; padding: 10px 16px; flex-wrap: wrap; }
+  .row-text { flex: 1; min-width: 0; }
+  .row-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row-meta { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--muted); }
+  .tag { font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: 999px; background: var(--raised); color: var(--muted); margin-left: 6px; vertical-align: 1px; }
+  .tag.proxy { background: var(--accent-soft); color: var(--accent); }
+  .tag.block { background: var(--danger-soft); color: var(--danger); }
+  .tag.rule { color: var(--ink); }
+  input[type="search"] { width: 100%; font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 9px 12px; margin-top: 12px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0 8px; }
+  .chips button { padding: 6px 12px; border-radius: 999px; font-size: 13px; }
+  .chips button[aria-selected="true"] { background: var(--accent); color: var(--accent-ink); }
+  .note { padding: 8px 4px; font-size: 12px; color: var(--muted); }
+  .warn-box { background: var(--raised); border-radius: 10px; padding: 8px 12px; font-size: 13px; margin: 8px 0; }
+  [hidden] { display: none !important; }
 </style>
 </head>
 <body>
@@ -70,13 +93,35 @@
     </div>
   </section>
 
-  <div id="groups"></div>
+  <div class="tabs" role="tablist">
+    <button role="tab" id="tab-servers" aria-selected="true"></button>
+    <button role="tab" id="tab-connections" aria-selected="false"></button>
+    <button role="tab" id="tab-services" aria-selected="false"></button>
+  </div>
 
-  <h2 id="logs-title"></h2>
-  <details class="card" id="logs">
-    <summary id="logs-summary"></summary>
-    <pre id="logs-text" class="mono"></pre>
-  </details>
+  <div id="page-servers">
+    <div id="groups"></div>
+
+    <h2 id="logs-title"></h2>
+    <details class="card" id="logs">
+      <summary id="logs-summary"></summary>
+      <pre id="logs-text" class="mono"></pre>
+    </details>
+  </div>
+
+  <div id="page-connections" hidden>
+    <input type="search" id="conn-search" spellcheck="false" autocapitalize="off">
+    <div class="note" id="conn-count"></div>
+    <div id="conn-list"></div>
+    <p class="note" id="conn-hint"></p>
+  </div>
+
+  <div id="page-services" hidden>
+    <div class="warn-box" id="svc-geo" hidden></div>
+    <div class="chips" id="svc-cats" role="tablist"></div>
+    <div id="svc-list"></div>
+    <p class="note" id="svc-hint"></p>
+  </div>
 
   <p class="muted mono" id="footer"></p>
 </main>
@@ -90,6 +135,19 @@ const T = ru ? {
   traffic: (d, u) => `↓ ${d}   ↑ ${u}`, used: (u, t) => t ? `${u} из ${t}` : `${u}, без лимита`,
   until: d => `до ${d}`, updated: d => `обновлено ${d}`, timeout: "нет ответа", logs: "Журнал", showLogs: "Показать журнал",
   uptime: "работает", proxy: p => `прокси :${p}`, gateway: "шлюз TUN",
+  tabServers: "Серверы", tabConnections: "Подключения", tabServices: "Сервисы",
+  search: "Адрес или устройство", count: n => `адресов: ${n}`, times: n => `${n}×`, hasRule: "есть правило",
+  connEmpty: "Подключений пока нет", connOffline: "Когда шлюз подключится, подключения появятся здесь",
+  connOff: "Журнал подключений выключен (ACCESS_LOG=0)", noMatch: "Ничего не найдено",
+  connHint: "Список строится по журналу ядра: недавние подключения, а не только открытые. Он хранится в памяти роутера и пропадает при перезапуске. Выбор создаёт правило; ядро перезапускается на пару секунд, когда выборы закончатся.",
+  route: { proxy: "VPN", direct: "напрямую", block: "блок", corp: "рабочая сеть", other: "другое" },
+  act: { direct: "Напрямую", proxy: "VPN", block: "Блок", default: "Авто" },
+  ruleSaved: (h, a) => `${h}: ${a}`, applying: "Применяется…",
+  cats: { video: "Видео", social: "Соцсети", ai: "ИИ", tools: "Прочее", game: "Игры", adult: "18+" }, adultAll: "Вся категория 18+",
+  svcHint: "«Авто» — сервис идёт так же, как весь остальной трафик (через VPN). Свои правила со страницы «Подключения» важнее. Ядро перезапускается на пару секунд после выбора.",
+  noGeo: "Базы geosite.dat и geoip.dat не установлены (в образе их нет, чтобы он помещался в роутер): работают только сервисы с обычными доменами, остальные недоступны. См. README.",
+  unavailable: "нужна geosite/geoip",
+  adultAsk: "В этом разделе — сайты с контентом для взрослых. Открывая его, вы подтверждаете, что вам исполнилось 18 лет и что просмотр таких материалов разрешён законами вашей страны. Продолжить?",
 } : {
   stopped: "Stopped", starting: "Starting…", running: "Connected", failed: "Error",
   update: "Update subscription", updating: "Updating…", ping: "Ping", pinging: "Pinging…", restart: "Restart",
@@ -97,6 +155,19 @@ const T = ru ? {
   traffic: (d, u) => `↓ ${d}   ↑ ${u}`, used: (u, t) => t ? `${u} of ${t}` : `${u}, unlimited`,
   until: d => `until ${d}`, updated: d => `updated ${d}`, timeout: "no reply", logs: "Log", showLogs: "Show log",
   uptime: "up", proxy: p => `proxy :${p}`, gateway: "TUN gateway",
+  tabServers: "Servers", tabConnections: "Connections", tabServices: "Services",
+  search: "Address or device", count: n => `addresses: ${n}`, times: n => `${n}×`, hasRule: "has a rule",
+  connEmpty: "No connections yet", connOffline: "Once the gateway is connected, connections show up here",
+  connOff: "The connection log is off (ACCESS_LOG=0)", noMatch: "Nothing found",
+  connHint: "The list comes from the core's log: recent connections, not only open ones. It lives in the router's memory and is gone after a restart. A choice makes a rule; the core restarts for a couple of seconds once the choices stop.",
+  route: { proxy: "VPN", direct: "direct", block: "blocked", corp: "work network", other: "other" },
+  act: { direct: "Direct", proxy: "VPN", block: "Block", default: "Auto" },
+  ruleSaved: (h, a) => `${h}: ${a}`, applying: "Applying…",
+  cats: { video: "Video", social: "Social", ai: "AI", tools: "Tools", game: "Games", adult: "18+" }, adultAll: "The whole 18+ category",
+  svcHint: "\"Auto\" means the service goes like the rest of the traffic (through the VPN). Your own rules from the Connections page win. The core restarts for a couple of seconds after a choice.",
+  noGeo: "geosite.dat and geoip.dat are not installed (the image leaves them out to fit a router): only services made of plain domains work, the others are unavailable. See the README.",
+  unavailable: "needs geosite/geoip",
+  adultAsk: "This section lists adult sites. By opening it you confirm that you are at least 18 and that viewing such material is legal where you live. Continue?",
 };
 document.documentElement.lang = ru ? "ru" : "en";
 
@@ -247,6 +318,153 @@ async function loadLogs() {
   } catch (err) { console.warn(err); }
 }
 
+// ---- tabs ----------------------------------------------------------------
+
+const TABS = ["servers", "connections", "services"];
+let tab = "servers";
+function showTab(name) {
+  tab = name;
+  for (const id of TABS) {
+    $(`page-${id}`).hidden = id !== name;
+    $(`tab-${id}`).setAttribute("aria-selected", String(id === name));
+  }
+  if (location.hash.slice(1) !== name) history.replaceState(null, "", `#${name}`);
+  if (name === "connections") loadConnections();
+  if (name === "services") loadServices();
+}
+for (const id of TABS) {
+  $(`tab-${id}`).textContent = T[`tab${id[0].toUpperCase()}${id.slice(1)}`];
+  $(`tab-${id}`).addEventListener("click", () => showTab(id));
+}
+
+// Direct / VPN / Block, one of them pressed.
+function segmented(current, choices, label, onPick) {
+  const box = el("span", "seg");
+  box.setAttribute("role", "group");
+  box.setAttribute("aria-label", label);
+  for (const value of choices) {
+    const b = el("button", `t-${value}`, T.act[value]);
+    b.setAttribute("aria-pressed", String(value === current));
+    b.addEventListener("click", () => onPick(value));
+    box.append(b);
+  }
+  return box;
+}
+
+// ---- connections -----------------------------------------------------------
+
+let connections = null;
+let busy = false; // a choice is on its way: do not redraw over it
+
+function renderConnections() {
+  const list = $("conn-list");
+  list.replaceChildren();
+  const data = connections;
+  if (!data) return;
+  const q = $("conn-search").value.trim().toLowerCase();
+  const found = q ? data.connections.filter(c => c.host.includes(q) || c.sources.some(s => s.includes(q))) : data.connections;
+  $("conn-count").textContent = T.count(found.length) + (data.applying ? `  ·  ${T.applying}` : "");
+  $("conn-hint").textContent = T.connHint;
+  if (!data.connections.length || !found.length) {
+    list.append(el("p", "card sub muted", !data.enabled ? T.connOff : !data.connections.length ? (data.running ? T.connEmpty : T.connOffline) : T.noMatch));
+    return;
+  }
+  const card = el("ul", "card");
+  for (const c of found) {
+    const item = el("li", "row");
+    const text = el("span", "row-text");
+    const name = el("span", "row-name mono", c.host);
+    name.append(el("span", `tag ${c.route}`, T.route[c.route] || c.route));
+    if (c.rule) name.append(el("span", "tag rule", T.hasRule));
+    const others = c.sources.filter(s => s !== "127.0.0.1" && s !== "::1");
+    const who = (others.length ? others : c.sources).slice(0, 2).join(", ") + (others.length > 2 ? "…" : "");
+    text.append(name, el("span", "row-meta mono", `${c.network}:${c.port} · ${T.times(c.count)} · ${who} · ${new Date(c.last).toLocaleTimeString()}`));
+    // The rule of its own decides what is pressed; without one nothing is.
+    item.append(text, segmented(c.rule, ["direct", "proxy", "block"], c.host, action => chooseRule(c, action)));
+    card.append(item);
+  }
+  list.append(card);
+}
+
+async function loadConnections() {
+  if (tab !== "connections" || busy) return;
+  try { connections = await api("/api/connections"); renderConnections(); } catch (err) { console.warn(err); }
+}
+
+async function chooseRule(c, action) {
+  if (c.rule === action) action = "default"; // pressing the chosen one takes the rule away
+  busy = true;
+  try { await api("/api/rule", { host: c.host, action }); } catch (err) { alert(err.message); }
+  busy = false;
+  await loadConnections();
+  refresh();
+}
+
+// ---- services --------------------------------------------------------------
+
+let services = null;
+let category = "video";
+const adultOk = () => { try { return localStorage.getItem("uniray.adult") === "1"; } catch { return false; } };
+
+function renderServices() {
+  const data = services;
+  if (!data) return;
+  $("svc-geo").hidden = data.geo.site && data.geo.ip;
+  $("svc-geo").textContent = T.noGeo;
+  $("svc-hint").textContent = T.svcHint + (data.applying ? `  ${T.applying}` : "");
+
+  const cats = $("svc-cats");
+  cats.replaceChildren();
+  for (const id of Object.keys(T.cats)) {
+    const chosen = data.services.filter(s => s.category === id && s.action !== "default").length;
+    const b = el("button", null, T.cats[id] + (chosen ? ` ${chosen}` : ""));
+    b.setAttribute("role", "tab");
+    b.setAttribute("aria-selected", String(id === category));
+    b.addEventListener("click", () => {
+      if (id === "adult" && !adultOk()) {
+        if (!confirm(T.adultAsk)) return;
+        try { localStorage.setItem("uniray.adult", "1"); } catch { /* the answer lasts until the page is closed */ }
+      }
+      category = id;
+      renderServices();
+    });
+    cats.append(b);
+  }
+
+  const list = $("svc-list");
+  list.replaceChildren();
+  const card = el("ul", "card");
+  for (const s of data.services.filter(s => s.category === category)) {
+    const item = el("li", "row");
+    const text = el("span", "row-text");
+    text.append(el("span", "row-name", s.name || T.adultAll));
+    if (!s.usable) text.append(el("span", "row-meta", T.unavailable));
+    const seg = segmented(s.action, ["default", "direct", "proxy", "block"], s.name || T.adultAll, action => chooseService(s, action));
+    if (!s.usable) seg.querySelectorAll("button").forEach(b => { b.disabled = true; });
+    item.append(text, seg);
+    card.append(item);
+  }
+  list.append(card);
+}
+
+async function loadServices() {
+  if (tab !== "services" || busy) return;
+  try { services = await api("/api/services"); renderServices(); } catch (err) { console.warn(err); }
+}
+
+async function chooseService(s, action) {
+  busy = true;
+  try { await api("/api/service", { id: s.id, action }); } catch (err) { alert(err.message); }
+  busy = false;
+  await loadServices();
+  refresh();
+}
+
+$("conn-search").placeholder = T.search;
+$("conn-search").addEventListener("input", renderConnections);
+setInterval(loadConnections, 3000);
+setInterval(loadServices, 5000);
+
 $("update").addEventListener("click", () => action("/api/update"));
 $("ping").addEventListener("click", () => action("/api/ping"));
 $("restart").addEventListener("click", () => action("/api/restart"));
@@ -254,6 +472,7 @@ $("logs").addEventListener("toggle", loadLogs);
 $("logs-title").textContent = T.logs;
 $("logs-summary").textContent = T.showLogs;
 
+if (TABS.includes(location.hash.slice(1))) showTab(location.hash.slice(1));
 refresh();
 setInterval(refresh, 2000);
 setInterval(loadLogs, 3000);

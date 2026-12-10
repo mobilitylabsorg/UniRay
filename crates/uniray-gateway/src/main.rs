@@ -8,6 +8,8 @@
 //! NaiveProxy `naive`, for the servers Xray cannot run).
 
 mod app;
+mod catalog;
+mod connections;
 mod engine;
 mod net;
 mod options;

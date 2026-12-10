@@ -37,6 +37,14 @@ pub struct Options {
     pub naive: PathBuf,
     pub remote_dns: String,
     pub direct_dns: String,
+    /// Keep Xray's access log for the Connections page. It stays in memory
+    /// (never written to flash); `false` also tells Xray not to produce it.
+    pub access_log: bool,
+    /// How many access lines are kept; the oldest fall off.
+    pub access_lines: usize,
+    /// Where Xray finds `geosite.dat` and `geoip.dat` (`XRAY_LOCATION_ASSET`);
+    /// next to the binary if not set.
+    pub asset_dir: Option<PathBuf>,
 }
 
 impl Options {
@@ -84,6 +92,9 @@ impl Options {
             // The container's own resolvers (`dns=` of the RouterOS container):
             // on a mobile uplink those are the operator's, the only ones that
             // may answer. They are kept out of the tunnel (see net.rs).
+            access_log: flag("ACCESS_LOG", true),
+            access_lines: var("ACCESS_LINES").and_then(|n| n.parse().ok()).map_or(1000, |n: usize| n.clamp(50, 10_000)),
+            asset_dir: var("XRAY_LOCATION_ASSET").map(PathBuf::from),
             direct_dns: var("DIRECT_DNS").unwrap_or_else(|| "localhost".into()),
         }
     }

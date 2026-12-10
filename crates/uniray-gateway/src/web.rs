@@ -8,12 +8,22 @@
 //! POST /api/ping      measure the servers
 //! POST /api/restart   restart the core
 //! GET  /api/logs      the last log lines
+//! GET  /api/connections   recent connections, one row per address
+//! POST /api/rule      {"host": "...", "action": "proxy"|"direct"|"block"|"default"}
+//! GET  /api/services  the services catalog with the choices made
+//! POST /api/service   {"id": "...", "action": "default"|"proxy"|"direct"|"block"}
 //! ```
+//!
+//! Everything, the page included, is behind `WEB_PASSWORD` when it is set.
+//! The POSTs also have to be JSON: a page on another site cannot send that
+//! to the gateway (the browser asks first, and the gateway never agrees), so
+//! it cannot change the routing with the browser's saved login either.
 
 use std::io::Read;
 use std::thread;
 
 use serde_json::{json, Value};
+use uniray_core::model::{RuleAction, ServiceAction};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::app::App;
@@ -39,6 +49,10 @@ fn handle(app: &'static App, mut request: Request) {
     }
     let method = request.method().clone();
     let path = request.url().split('?').next().unwrap_or("/").to_owned();
+    if method == Method::Post && !is_json(&request) {
+        let _ = request.respond(Response::from_string("expected application/json").with_status_code(415));
+        return;
+    }
     let response = match (method, path.as_str()) {
         (Method::Get, "/") => {
             let page = Response::from_string(PAGE).with_header(header("Content-Type", "text/html; charset=utf-8"));
@@ -71,6 +85,26 @@ fn handle(app: &'static App, mut request: Request) {
             thread::spawn(move || app.restart_core());
             Ok(json!({ "ok": true }))
         }
+        (Method::Get, "/api/connections") => Ok(app.connections()),
+        (Method::Post, "/api/rule") => match read_json(&mut request) {
+            Some(body) => match (body["host"].as_str(), body["action"].as_str()) {
+                (Some(host), Some("default")) => app.set_rule(host, None).map(|()| json!({ "ok": true })),
+                (Some(host), Some(action)) => match serde_json::from_value::<RuleAction>(json!(action)) {
+                    Ok(action) => app.set_rule(host, Some(action)).map(|()| json!({ "ok": true })),
+                    Err(_) => Err("unknown action".to_owned()),
+                },
+                _ => Err("missing host or action".to_owned()),
+            },
+            None => Err("bad request".to_owned()),
+        },
+        (Method::Get, "/api/services") => Ok(app.services()),
+        (Method::Post, "/api/service") => match read_json(&mut request) {
+            Some(body) => match (body["id"].as_str(), serde_json::from_value::<ServiceAction>(body["action"].clone())) {
+                (Some(id), Ok(action)) => app.set_service(id, action).map(|()| json!({ "ok": true })),
+                _ => Err("missing id or a known action".to_owned()),
+            },
+            None => Err("bad request".to_owned()),
+        },
         (Method::Get, "/api/logs") => Ok(json!({ "lines": app.logs.lock().unwrap().iter().collect::<Vec<_>>() })),
         _ => {
             let _ = request.respond(Response::from_string("not found").with_status_code(404));
@@ -91,6 +125,14 @@ fn handle(app: &'static App, mut request: Request) {
 
 fn header(name: &str, value: &str) -> Header {
     Header::from_bytes(name, value).expect("valid header")
+}
+
+fn is_json(request: &Request) -> bool {
+    request
+        .headers()
+        .iter()
+        .find(|header| header.field.equiv("Content-Type"))
+        .is_some_and(|header| header.value.as_str().trim().to_ascii_lowercase().starts_with("application/json"))
 }
 
 fn read_json(request: &mut Request) -> Option<Value> {
