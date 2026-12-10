@@ -16,6 +16,7 @@ import UpdateCard from "../components/UpdateCard.vue";
 import { LOCALES } from "../i18n";
 import { api, type ColorMode, type DelayTestMode, type Mode, type PerAppMode, type PrivilegeState, type Settings } from "../lib/api";
 import { MASCOT_CHOICES, resolveMascot } from "../lib/mascot";
+import { secretTap, unlocked } from "../lib/secret";
 import { COLOR_MODES, isDark, THEMES } from "../lib/theme";
 import type { Mascot, Theme } from "../lib/api";
 import { useAppStore } from "../stores/app";
@@ -303,9 +304,13 @@ onMounted(() => {
 onBeforeUnmount(() => observer?.disconnect());
 
 // The look: a theme and day, night or the system's.
-const THEME_OPTIONS: Theme[] = THEMES;
+// The hidden theme and mascot join the lists once found, or once chosen.
+const THEME_OPTIONS = computed<Theme[]>(() => (unlocked.value || store.settings?.theme === "zebra" ? [...THEMES, "zebra"] : THEMES));
+function secret() {
+  if (secretTap()) store.toast(t("settings.secretFound"));
+}
 const modeOptions = computed(() => COLOR_MODES.map((value) => ({ value, label: t(`settings.colorMode${value[0].toUpperCase()}${value.slice(1)}`) })));
-const mascotOptions = computed(() => MASCOT_CHOICES.map((value) => ({ value, label: t(`settings.mascot${value[0].toUpperCase()}${value.slice(1)}`) })));
+const mascotOptions = computed(() => (unlocked.value || store.settings?.mascot === "zebra" ? [...MASCOT_CHOICES, "zebra" as const] : MASCOT_CHOICES).map((value) => ({ value, label: t(`settings.mascot${value[0].toUpperCase()}${value.slice(1)}`) })));
 const mascotNow = computed(() => resolveMascot(store.settings?.mascot, store.settings?.theme));
 /** The swatches show each theme in the day or night in use now. */
 const swatchMode = computed(() => (isDark(store.settings?.colorMode) ? "dark" : "light"));
@@ -316,7 +321,7 @@ const proxyAddress = computed(() => `socks5://127.0.0.1:${store.settings?.mixedP
 <template>
   <div v-if="store.settings && store.snapshot" class="page lg:max-w-6xl 2xl:max-w-[96rem]">
     <header class="page-header">
-      <h1 class="page-title">{{ t("settings.title") }}</h1>
+      <h1 class="page-title" @click="secret">{{ t("settings.title") }}</h1>
     </header>
 
     <div class="lg:flex lg:items-start lg:gap-10">
@@ -977,7 +982,7 @@ const proxyAddress = computed(() => `socks5://127.0.0.1:${store.settings?.mixedP
 
 .themes {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(5.5rem, 1fr));
   gap: 0.625rem;
   margin-top: 0.75rem;
 }

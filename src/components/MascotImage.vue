@@ -11,10 +11,13 @@ import type { MascotKind, MascotState } from "../lib/mascot";
 const props = defineProps<{ kind: Exclude<MascotKind, "none">; state: MascotState; dark: boolean }>();
 
 const CYBER = import.meta.glob<string>("../assets/mascots/cyber-*.webp", { eager: true, query: "?url", import: "default" });
+const ZEBRA = import.meta.glob<string>("../assets/mascots/zebra-*.webp", { eager: true, query: "?url", import: "default" });
 const CHIBI = import.meta.glob<string>("../assets/mascots/chibi-*.svg", { eager: true, query: "?url", import: "default" });
 
 const src = computed(() =>
-  props.kind === "cyber"
+  props.kind === "zebra"
+    ? ZEBRA[`../assets/mascots/zebra-${props.state}.webp`]
+    : props.kind === "cyber"
     ? CYBER[`../assets/mascots/cyber-${props.state}${props.dark ? "-night" : ""}.webp`]
     : CHIBI[`../assets/mascots/chibi-${props.state}-${props.dark ? "night" : "day"}.svg`],
 );

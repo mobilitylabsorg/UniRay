@@ -4,6 +4,7 @@ import { useI18n } from "vue-i18n";
 
 // The app's own icon, the one the window and the launcher show.
 import logo from "../../src-tauri/icons/64x64.png";
+import { secretTap } from "../lib/secret";
 import { useAppStore } from "../stores/app";
 import AppIcon, { type IconName } from "./AppIcon.vue";
 
@@ -15,6 +16,10 @@ import AppIcon, { type IconName } from "./AppIcon.vue";
 const props = withDefaults(defineProps<{ variant?: "bar" | "sidebar" }>(), { variant: "bar" });
 const { t } = useI18n();
 const store = useAppStore();
+
+function secret() {
+  if (secretTap()) store.toast(t("settings.secretFound"));
+}
 
 const TABS: { to: string; icon: IconName; label: string; tvOnly?: boolean }[] = [
   { to: "/", icon: "power", label: "nav.connection" },
@@ -36,7 +41,7 @@ const killSwitch = computed(() => {
 
 <template>
   <nav :data-nav-rail="variant === 'sidebar' || undefined" :aria-label="t('nav.label')" class="nav" :class="variant">
-    <div v-if="variant === 'sidebar'" class="brand">
+    <div v-if="variant === 'sidebar'" class="brand" @click="secret">
       <img :src="logo" alt="" draggable="false" />
       <span>UniRay</span>
     </div>
