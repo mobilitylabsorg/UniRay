@@ -824,7 +824,7 @@ pub async fn measure_delays(
 ) -> CmdResult<()> {
     let settings = app.state::<App>().store.lock().unwrap().data.settings.clone();
     if settings.delay_test_mode == uniray_core::model::DelayTestMode::Tcp {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if super::kill_switch::armed() {
             tcp_delays_past_kill_switch(app, &servers, &on_result).await;
             return Ok(());
@@ -853,112 +853,129 @@ pub async fn measure_delays(
     Ok(())
 }
 
-/// TCP delays with the macOS Kill Switch armed: PF lets a socket bound to the
-/// physical interface out only from the core's group, so the connects are made
-/// by a throwaway Xray the service runs in it (`freedom`, bound to the uplink),
-/// and each is timed as a SOCKS CONNECT through it, which answers once the
-/// server's handshake is done.
-#[cfg(target_os = "macos")]
+/// TCP delays with the Kill Switch armed. A socket of the app, bound to the
+/// physical interface, is dropped by PF and by the firewall, and an unbound one
+/// is answered by the TUN's own stack in a few milliseconds. So the helper
+/// connects (`uniray-helper --tcp-rtt`: bound to the uplink, a handshake and
+/// nothing more) and times it: on macOS the service runs it in the core group,
+/// on Windows the app runs the helper's program, which the firewall lets out.
+/// Names are resolved here; the helper gets addresses. Without a helper that
+/// can do it (an older installed one) the delay is `-1`, not a number from
+/// somewhere else.
+#[cfg(any(target_os = "macos", windows))]
 async fn tcp_delays_past_kill_switch(app: &AppHandle, servers: &[Server], on_result: &(impl Fn(&str, i64) + Sync)) {
-    let started = match free_port() {
-        Ok(port) => {
-            let config = serde_json::json!({
-                "inbounds": [{ "listen": "127.0.0.1", "port": port, "protocol": "socks", "settings": { "udp": false } }],
-                "outbounds": [{ "protocol": "freedom" }],
-            });
-            ProbeCore::start(app, config, &format!("probe-tcp-{port}.json"), true).await.map(|(core, exited)| (core, exited, port))
-        }
-        Err(err) => Err(err),
+    let helper = app.state::<App>().paths.helper.clone();
+    let Some(uplink) = crate::uplink::detect() else {
+        logs::push(app, "[Warning] TCP delay under the Kill Switch: no physical network interface found");
+        servers.iter().for_each(|server| on_result(&server.id, -1));
+        return;
     };
-    let (core, mut exited, port) = match started {
-        Ok(started) => started,
-        Err(err) => {
-            logs::push(app, &format!("[Warning] delay test failed: {}", err.message));
-            servers.iter().for_each(|server| on_result(&server.id, -1));
-            return;
-        }
-    };
-    let ready = wait_ready(&[port], &mut exited, READY_TIMEOUT, None).await;
+    let mut warned = false;
     for batch in servers.chunks(PROBE_BATCH) {
-        join_all(batch.iter().map(|server| async {
-            let delay = match ready {
-                Ok(()) => socks_tcp_rtt(port, &server.address, server.port, PROBE_TIMEOUT).await,
-                Err(_) => -1,
+        // At most two addresses per server (the helper takes 64 per request).
+        let resolved = join_all(batch.iter().map(|server| async {
+            let found = tokio::time::timeout(PROBE_TIMEOUT, tokio::net::lookup_host((server.address.as_str(), server.port))).await;
+            let mut addrs: Vec<SocketAddr> = match found {
+                Ok(Ok(addrs)) => addrs.filter(helper_may_probe).collect(),
+                _ => Vec::new(),
             };
-            on_result(&server.id, delay);
+            #[cfg(windows)]
+            addrs.retain(SocketAddr::is_ipv4);
+            addrs.sort_by_key(|addr| addr.is_ipv6());
+            addrs.dedup();
+            addrs.truncate(2);
+            addrs
         }))
         .await;
+        let targets: Vec<(std::net::IpAddr, u16)> =
+            resolved.iter().flatten().map(|addr| (addr.ip(), addr.port())).collect();
+        let (helper, uplink) = (helper.clone(), uplink.clone());
+        let answer = if targets.is_empty() {
+            Ok(Vec::new())
+        } else {
+            let targets = targets.clone();
+            tokio::task::spawn_blocking(move || helper_tcp_rtt(&helper, &uplink, &targets, PROBE_TIMEOUT))
+                .await
+                .unwrap_or_else(|err| Err(err.to_string()))
+        };
+        let delays = match answer {
+            Ok(delays) => delays,
+            Err(err) => {
+                if !warned {
+                    logs::push(app, &format!("[Warning] TCP delay under the Kill Switch is unavailable ({err}); update the helper: reconnect once to install the current one"));
+                    warned = true;
+                }
+                vec![None; targets.len()]
+            }
+        };
+        let mut delays = delays.into_iter();
+        for (server, addrs) in batch.iter().zip(&resolved) {
+            let best = delays.by_ref().take(addrs.len()).flatten().min();
+            on_result(&server.id, best.map_or(-1, i64::from));
+        }
     }
-    core.stop().await;
 }
 
-/// The time the SOCKS5 proxy at `127.0.0.1:proxy` takes to connect to
-/// `host:port`, in milliseconds, or -1: the name is resolved here (not timed),
-/// the proxy gets the address.
-#[cfg(any(target_os = "macos", test))]
-async fn socks_tcp_rtt(proxy: u16, host: &str, port: u16, timeout: Duration) -> i64 {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let attempt = async {
-        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await.ok()?.collect();
-        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy)).await.ok()?;
-        stream.write_all(&[5, 1, 0]).await.ok()?;
-        let mut answer = [0u8; 2];
-        stream.read_exact(&mut answer).await.ok()?;
-        if answer != [5, 0] {
-            return None;
-        }
-        // The proxy takes one request per connection here, so a failed address
-        // costs a new connection to it.
-        for (index, addr) in addrs.iter().enumerate() {
-            if index > 0 {
-                stream = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy)).await.ok()?;
-                stream.write_all(&[5, 1, 0]).await.ok()?;
-                stream.read_exact(&mut answer).await.ok()?;
-            }
-            let mut request = vec![5, 1, 0];
-            match addr.ip() {
-                std::net::IpAddr::V4(ip) => request.extend([1].into_iter().chain(ip.octets())),
-                std::net::IpAddr::V6(ip) => request.extend([4].into_iter().chain(ip.octets())),
-            }
-            request.extend(addr.port().to_be_bytes());
-            let started = Instant::now();
-            stream.write_all(&request).await.ok()?;
-            let mut reply = [0u8; 4];
-            stream.read_exact(&mut reply).await.ok()?;
-            if reply[1] == 0 {
-                return Some(started.elapsed().as_millis() as i64);
-            }
-        }
-        None
+/// What the helper agrees to connect to: the same rule as its own
+/// (`tcp_rtt::allowed` there), so that one odd address does not fail a batch.
+#[cfg(any(target_os = "macos", windows))]
+fn helper_may_probe(addr: &SocketAddr) -> bool {
+    use std::net::IpAddr;
+    let ip = match addr.ip() {
+        IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4),
+        ip => ip,
     };
-    tokio::time::timeout(timeout, attempt).await.ok().flatten().unwrap_or(-1)
+    let link_local = match ip {
+        IpAddr::V4(ip) => ip.is_link_local() || ip.is_broadcast(),
+        IpAddr::V6(ip) => ip.is_unicast_link_local(),
+    };
+    addr.port() != 0 && !(ip.is_loopback() || ip.is_multicast() || ip.is_unspecified() || link_local)
 }
 
-#[cfg(test)]
-#[tokio::test]
-async fn socks_tcp_rtt_reads_the_proxys_connect_answer() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(target_os = "macos")]
+fn helper_tcp_rtt(
+    helper: &Path, uplink: &crate::uplink::Uplink, targets: &[(std::net::IpAddr, u16)], timeout: Duration,
+) -> Result<Vec<Option<u32>>, String> {
+    super::elevated::tcp_rtt(helper, &uplink.name, targets, timeout).map_err(|err| match err {
+        super::elevated::LaunchError::Cancelled => "cancelled".to_owned(),
+        super::elevated::LaunchError::Failed(message) => message,
+    })
+}
 
-    let proxy = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let proxy_port = proxy.local_addr().unwrap().port();
-    let serve = tokio::spawn(async move {
-        for answer in [0u8, 5] {
-            let (mut peer, _) = proxy.accept().await.unwrap();
-            let mut hello = [0u8; 3];
-            peer.read_exact(&mut hello).await.unwrap();
-            peer.write_all(&[5, 0]).await.unwrap();
-            let mut request = [0u8; 10];
-            peer.read_exact(&mut request).await.unwrap();
-            assert_eq!(&request[..4], &[5, 1, 0, 1]);
-            tokio::time::sleep(Duration::from_millis(30)).await;
-            peer.write_all(&[5, answer, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
-        }
+#[cfg(windows)]
+fn helper_tcp_rtt(
+    helper: &Path, uplink: &crate::uplink::Uplink, targets: &[(std::net::IpAddr, u16)], timeout: Duration,
+) -> Result<Vec<Option<u32>>, String> {
+    use std::io::Write;
+    use std::os::windows::process::CommandExt;
+
+    let source = uplink.address.ok_or("no IPv4 address on the physical interface")?;
+    let request = serde_json::json!({
+        "interface": uplink.name,
+        "source": source.to_string(),
+        "timeout_ms": u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+        "targets": targets,
     });
-    let delay = socks_tcp_rtt(proxy_port, "127.0.0.1", 443, Duration::from_secs(3)).await;
-    assert!((25..2000).contains(&delay), "{delay}");
-    assert_eq!(socks_tcp_rtt(proxy_port, "127.0.0.1", 443, Duration::from_secs(3)).await, -1);
-    serve.await.unwrap();
+    let mut child = std::process::Command::new(helper)
+        .arg("--tcp-rtt")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .map_err(|err| err.to_string())?;
+    child
+        .stdin
+        .take()
+        .ok_or("no stdin")?
+        .write_all(request.to_string().as_bytes())
+        .map_err(|err| err.to_string())?;
+    let output = child.wait_with_output().map_err(|err| err.to_string())?;
+    if !output.status.success() {
+        return Err("the helper refused the request".into());
+    }
+    let delays: Vec<Option<u32>> = serde_json::from_slice(&output.stdout).map_err(|err| err.to_string())?;
+    (delays.len() == targets.len()).then_some(delays).ok_or_else(|| "unexpected helper answer".into())
 }
 
 async fn probe_batch(

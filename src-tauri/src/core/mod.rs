@@ -76,12 +76,12 @@ pub(crate) const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_
 /// the TUN's userspace stack answers a handshake itself, which would read 1-7 ms
 /// to a server that is 650 ms away. Without an uplink (no TUN, nothing found) it
 /// is a plain connect. With the Kill Switch armed a bound socket of the app is
-/// dropped by PF (and the firewall); `desktop::measure_delays` then goes
-/// through a core-group process of the service instead.
+/// dropped by PF (and the firewall); `desktop::measure_delays` then has the
+/// helper make the connects instead (`uniray-helper --tcp-rtt`).
 pub async fn tcp_rtt(host: &str, port: u16, timeout: std::time::Duration) -> i64 {
     let target = format!("{host}:{port}");
     #[cfg(desktop)]
-    let uplink = if kill_switch_armed_on_windows() { None } else { crate::uplink::detect() };
+    let uplink = crate::uplink::detect();
     let started = std::time::Instant::now();
     let connect = async {
         let addrs = tokio::net::lookup_host(&target).await.ok()?;
@@ -104,19 +104,6 @@ pub async fn tcp_rtt(host: &str, port: u16, timeout: std::time::Duration) -> i64
         .ok()
         .flatten()
         .unwrap_or(-1)
-}
-
-/// The Windows firewall's Kill Switch rules let only Xray's program out (see
-/// `kill_switch_windows.rs`), so a bound socket of the app would never connect
-/// there: a plain connect, as before. (macOS goes through the service.)
-#[cfg(all(desktop, windows))]
-fn kill_switch_armed_on_windows() -> bool {
-    kill_switch::armed()
-}
-
-#[cfg(all(desktop, not(windows)))]
-fn kill_switch_armed_on_windows() -> bool {
-    false
 }
 
 /// Connects to `addr` from the physical interface (IP_BOUND_IF on macOS,

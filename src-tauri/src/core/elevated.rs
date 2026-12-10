@@ -150,7 +150,7 @@ pub fn applescript_string(script: &str) -> String {
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::{LaunchError, Probe, Process};
+pub use macos::{tcp_rtt, LaunchError, Probe, Process};
 
 #[cfg(target_os = "macos")]
 #[path = "../../../crates/uniray-helper/src/macos_protocol.rs"]
@@ -203,6 +203,31 @@ mod macos {
                 Response::Error(err) => Err(LaunchError::Failed(err)),
                 _ => Err(LaunchError::Failed("unexpected probe response".into())),
             }
+        }
+    }
+
+    /// The TCP handshake time to each of `targets` through the service's
+    /// core-group process (see [`Request::TcpRtt`]), bound to `interface`.
+    /// Never installs or approves anything. A service without the request
+    /// (an older installed copy) drops the connection: an error.
+    pub fn tcp_rtt(
+        helper: &Path, interface: &str, targets: &[(std::net::IpAddr, u16)], timeout: Duration,
+    ) -> Result<Vec<Option<u32>>, LaunchError> {
+        let Some(mut link) = ready(helper)? else {
+            return Err(LaunchError::Failed("the UniRay service is not ready".into()));
+        };
+        let request = Request::TcpRtt {
+            interface: interface.to_owned(),
+            targets: targets.to_vec(),
+            timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+        };
+        protocol::send(link.get_mut(), &request)?;
+        // The service answers when every target has finished or timed out.
+        link.get_ref().set_read_timeout(Some(timeout * 3 + Duration::from_secs(10)))?;
+        match protocol::receive(&mut link, protocol::MAX_MESSAGE)? {
+            Response::TcpRtt(delays) if delays.len() == targets.len() => Ok(delays),
+            Response::Error(err) => Err(LaunchError::Failed(err)),
+            _ => Err(LaunchError::Failed("unexpected delay test response".into())),
         }
     }
 
