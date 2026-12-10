@@ -172,7 +172,21 @@ impl Running {
                 None => None,
             };
             let reason = dns_failure.or_else(|| logs::last_problem(&state.logs.lock().unwrap(), log_mark));
-            return Err(CmdError::core(reason.unwrap_or(err)));
+            let reason = reason.unwrap_or(err);
+            // A chain whose hop does not answer fails the same way as a dead
+            // resolver: say which chain to look at.
+            let chains = match server {
+                Some(server) => {
+                    let store = state.store.lock().unwrap();
+                    uniray_core::nodes::chain_labels(server, &store.data.servers, settings)
+                }
+                None => Vec::new(),
+            };
+            return Err(if chains.is_empty() {
+                CmdError::core(reason)
+            } else {
+                CmdError::new("coreChain", format!("{}\n{reason}", chains.join(", ")))
+            });
         }
 
         let mut system_proxy = false;
