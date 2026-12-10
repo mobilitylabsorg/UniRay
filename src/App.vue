@@ -1,20 +1,44 @@
 <script setup lang="ts">
 import { nextTick, onMounted, watch } from "vue";
+import { useI18n } from "vue-i18n";
 
 import BottomNav from "./components/BottomNav.vue";
 import ToastStack from "./components/ToastStack.vue";
 import { events, toCmdError } from "./lib/api";
 import { installBack } from "./lib/backStack";
 import { installInputModality } from "./lib/inputModality";
+import { checkHosts } from "./lib/secret";
 import { focusFirst, installSpatialNav } from "./lib/spatialNav";
 import { followSystemColors } from "./lib/theme";
+import { installWindowFit } from "./lib/windowFit";
 import { router } from "./router";
 import { useAppStore } from "./stores/app";
 
 const store = useAppStore();
+const { t } = useI18n();
+/** This webview is the macOS menu bar panel: the page alone, and the things
+ * done once per app (links, auto-connect) are the main window's. */
+const panel = location.hash.startsWith("#/panel");
 
 installBack(router);
 installInputModality();
+// A computer's window is narrow on the connection screen and widens for the
+// other pages. Not before the state is read: the platform is not known yet.
+installWindowFit(router, () => store.snapshot !== null && store.isDesktop && !store.isTv);
+
+// The hidden theme (lib/secret.ts).
+watch(
+  () => {
+    const running = store.status === "disconnected" ? {} : (store.connection?.corps ?? {});
+    return (store.snapshot?.corps ?? [])
+      .filter((corp) => running[corp.id]?.state === "up")
+      .flatMap((corp) => [corp.info?.host ?? "", corp.gateway]);
+  },
+  async (hosts) => {
+    if ((await checkHosts(hosts)) && !panel) store.toast(t("settings.secretFound"));
+  },
+  { immediate: true },
+);
 
 // On a TV: the 10-foot layout (the `tv` class on <html>, see styles.css) and
 // D-pad navigation, with the focus on each page's main control.
@@ -50,6 +74,7 @@ onMounted(async () => {
   followSystemColors();
   try {
     await store.init();
+    if (panel) return;
     // uniray:// links: the one the app was started with, then each as it
     // arrives (src-tauri/src/deeplink.rs). A link that says what to do wins
     // over auto-connect.
@@ -65,9 +90,10 @@ onMounted(async () => {
 </script>
 
 <template>
+  <RouterView v-if="panel && store.snapshot" />
   <!-- A phone or a narrow window: the tabs at the bottom. A wide window or a
        TV: the sidebar on the left, the page in the rest. -->
-  <div class="flex h-full" :class="store.isTv ? '' : 'flex-col nav:flex-row'">
+  <div v-else-if="!panel" class="flex h-full" :class="store.isTv ? '' : 'flex-col nav:flex-row'">
     <BottomNav v-if="store.isTv" variant="sidebar" />
     <div v-else class="flex shrink-0 max-nav:hidden"><BottomNav variant="sidebar" /></div>
     <main class="min-h-0 flex-1 overflow-y-auto pt-[env(safe-area-inset-top)] [container-type:size]">

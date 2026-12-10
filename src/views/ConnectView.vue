@@ -2,6 +2,7 @@
 import { computed } from "vue";
 import { useI18n } from "vue-i18n";
 
+import ClassicConnect from "../components/ClassicConnect.vue";
 import ConnectionExtras from "../components/ConnectionExtras.vue";
 import CorpList from "../components/CorpList.vue";
 import PowerCard from "../components/PowerCard.vue";
@@ -13,7 +14,8 @@ import { resolveMascot } from "../lib/mascot";
 import { useAppStore } from "../stores/app";
 
 /**
- * The connection screen. A wide window: the power card and where the traffic
+ * The connection screen. A computer has the classic one (ClassicConnect).
+ * Elsewhere, a wide window: the power card and where the traffic
  * goes on the left, the servers and the work networks on the right. A phone
  * or a narrow window: one column with a short list of servers. A TV: the
  * power card beside a short list, the profiles under them.
@@ -23,11 +25,14 @@ const { t } = useI18n();
 
 const hasMascot = computed(() => resolveMascot(store.settings?.mascot, store.settings?.theme) !== "none");
 const phone = computed(() => !store.wide && !store.isTv);
+/** A computer keeps the screen it has always had: the dial over the list. */
+const classic = computed(() => store.isDesktop && !store.isTv);
 const killSwitch = computed(() => (store.tunSupported && store.settings ? store.settings.killSwitch : null));
 </script>
 
 <template>
-  <div class="page connect" :class="{ wide: store.wide, phone, tv: store.isTv }">
+  <ClassicConnect v-if="classic" />
+  <div v-else class="page connect" :class="{ wide: store.wide, phone, tv: store.isTv }">
     <header class="head">
       <div class="min-w-0">
         <h1 class="page-title">{{ t("nav.connection") }}</h1>

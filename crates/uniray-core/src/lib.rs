@@ -18,6 +18,7 @@ pub mod nodes;
 pub mod otp;
 pub mod routes;
 pub mod routing;
+pub mod services;
 pub mod subscription;
 pub mod wireguard;
 

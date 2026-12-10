@@ -1,12 +1,12 @@
-// A hidden theme and mascot: seven quick taps on the logo (or on the
-// version in the settings) add a theme and a mascot to the lists. Nothing
-// else depends on it; what was chosen stays chosen either way.
+// A hidden theme and mascot: they join the lists once a check passes,
+// and stay there. Only a SHA-256 digest is kept here.
+// Nothing else depends on it; what was chosen stays chosen either way.
 
 import { ref } from "vue";
 
+const DIGEST = "ca6d525753c4b89e95b26b57ab230f9b39ab7bc51c14db4ae2dd666fcd08c9a7";
+
 const KEY = "uniray.zebra";
-const TAPS = 7;
-const WINDOW_MS = 3000;
 
 function stored(): boolean {
   try {
@@ -19,22 +19,31 @@ function stored(): boolean {
 /** Whether the hidden theme and mascot are in the lists. */
 export const unlocked = ref(stored());
 
-/** Counts taps: `TAPS` of them within `WINDOW_MS` are the key. */
-export function tapCounter(taps = TAPS, windowMs = WINDOW_MS) {
-  let times: number[] = [];
-  return (now: number): boolean => {
-    times = [...times.filter((time) => now - time < windowMs), now];
-    if (times.length < taps) return false;
-    times = [];
-    return true;
-  };
+/** The host and the domains above it, down to two labels: `a.b.c` gives `a.b.c` and `b.c`. */
+export function suffixes(host: string): string[] {
+  const labels = host.trim().toLowerCase().replace(/\.$/, "").split(".").filter(Boolean);
+  // An address, not a name.
+  if (labels.length < 2 || labels.every((label) => /^\d+$/.test(label)) || host.includes(":")) return [];
+  return labels.slice(0, -1).map((_, index) => labels.slice(index).join("."));
 }
 
-const counter = tapCounter();
+async function sha256(text: string): Promise<string> {
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(bytes)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
 
-/** A tap on a secret spot; true when this one opened the lists. */
-export function secretTap(now = Date.now()): boolean {
-  if (unlocked.value || !counter(now)) return false;
+/** Whether one of the hosts is in the domain with this digest. */
+export async function opens(hosts: string[], digest = DIGEST): Promise<boolean> {
+  for (const name of new Set(hosts.flatMap(suffixes))) {
+    if ((await sha256(name)) === digest) return true;
+  }
+  return false;
+}
+
+/** The hosts of the work networks that are connected now; true when this
+ * call opened the lists (once: they stay open from then on). */
+export async function checkHosts(hosts: string[]): Promise<boolean> {
+  if (unlocked.value || !(await opens(hosts).catch(() => false)) || unlocked.value) return false;
   unlocked.value = true;
   try {
     localStorage.setItem(KEY, "1");

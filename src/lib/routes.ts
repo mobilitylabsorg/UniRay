@@ -19,8 +19,10 @@ export function effectiveRoutes(preset: RoutingPreset, custom: Routes): Routes {
   return preset === "custom" ? custom : (TEMPLATE_ROUTES[preset] ?? custom);
 }
 
-/** The template these choices are, "custom" if none. */
-export function presetOf(routes: Routes): RoutingPreset {
+/** The template these choices are, "custom" if none or if a service has a
+ * choice of its own (only the custom profile has services). */
+export function presetOf(routes: Routes, services = false): RoutingPreset {
+  if (services) return "custom";
   return (
     TEMPLATES.find((id) => {
       const template = TEMPLATE_ROUTES[id];
