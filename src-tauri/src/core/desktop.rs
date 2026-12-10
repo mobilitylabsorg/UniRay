@@ -824,7 +824,7 @@ pub async fn measure_delays(
 ) -> CmdResult<()> {
     let settings = app.state::<App>().store.lock().unwrap().data.settings.clone();
     if settings.delay_test_mode == uniray_core::model::DelayTestMode::Tcp {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if super::kill_switch::armed() {
             tcp_delays_past_kill_switch(app, &servers, &on_result).await;
             return Ok(());
@@ -858,7 +858,7 @@ pub async fn measure_delays(
 /// by a throwaway Xray the service runs in it (`freedom`, bound to the uplink),
 /// and each is timed as a SOCKS CONNECT through it, which answers once the
 /// server's handshake is done.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 async fn tcp_delays_past_kill_switch(app: &AppHandle, servers: &[Server], on_result: &(impl Fn(&str, i64) + Sync)) {
     let started = match free_port() {
         Ok(port) => {
@@ -895,7 +895,7 @@ async fn tcp_delays_past_kill_switch(app: &AppHandle, servers: &[Server], on_res
 /// The time the SOCKS5 proxy at `127.0.0.1:proxy` takes to connect to
 /// `host:port`, in milliseconds, or -1: the name is resolved here (not timed),
 /// the proxy gets the address.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 async fn socks_tcp_rtt(proxy: u16, host: &str, port: u16, timeout: Duration) -> i64 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1005,9 +1005,12 @@ impl ProbeCore {
         app: &AppHandle, mut config: serde_json::Value, file: &str, bind: bool,
     ) -> CmdResult<(Self, watch::Receiver<bool>)> {
         let state = app.state::<App>();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if bind {
             bind_outbounds_to_uplink(&mut config);
+        }
+        #[cfg(target_os = "macos")]
+        if bind {
             if super::kill_switch::armed() {
                 let helper = state.paths.helper.clone();
                 let started = tokio::task::spawn_blocking(move || super::elevated::Probe::start(&helper, &config))
@@ -1021,7 +1024,7 @@ impl ProbeCore {
                 return Ok((Self::Service { _process: process, _alive: alive }, exited));
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         let _ = bind;
         let path = state.paths.run_dir.join(file);
         let bytes = serde_json::to_vec(&config).map_err(|err| CmdError::core(err.to_string()))?;
@@ -1050,14 +1053,14 @@ impl ProbeCore {
 /// own, past a TUN that would otherwise carry it through the live connection:
 /// the delay is that of the server, not of the server behind the one in use.
 /// Without an uplink nothing changes.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn bind_outbounds_to_uplink(config: &mut serde_json::Value) {
     if let Some(uplink) = crate::uplink::detect() {
         bind_outbounds(config, &uplink.name);
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 fn bind_outbounds(config: &mut serde_json::Value, interface: &str) {
     for outbound in config["outbounds"].as_array_mut().into_iter().flatten() {
         outbound["streamSettings"]["sockopt"]["interface"] = interface.into();
