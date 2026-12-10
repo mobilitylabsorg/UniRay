@@ -596,8 +596,8 @@ async function confirm() {
   flex-wrap: wrap;
 }
 .list-head .panel-title {
-  flex: 1;
-  min-width: 0;
+  /* Keeps its own width: the buttons wrap under it, not over it. */
+  flex: 1 0 auto;
 }
 .add {
   color: var(--color-accent);
