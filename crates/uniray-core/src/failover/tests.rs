@@ -247,3 +247,16 @@ fn servers_tried_earlier_are_candidates_again_when_nobody_is_left() {
     assert_eq!(f.switch_to(s(120), "b", None), Action::NoCandidates);
     assert_eq!(f.next_blind(&servers, "b").as_deref(), Some("a"));
 }
+
+#[test]
+fn landing_on_the_chosen_server_forgets_the_original() {
+    let mut f = Failover::new();
+    fail_three(&mut f, 0);
+    f.switch_to(s(60), "a", Some("b".into()));
+    assert_eq!(f.original(), Some("a"));
+    fail_three(&mut f, 130);
+    assert_eq!(f.switch_to(s(190), "b", Some("a".into())), Action::Switch("a".into()));
+    assert_eq!(f.original(), None);
+    assert_eq!(f.active(), None);
+    assert!(!f.recover_due(s(400)));
+}

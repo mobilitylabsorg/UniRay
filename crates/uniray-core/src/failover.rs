@@ -185,6 +185,12 @@ impl Failover {
         }
         self.healthy = 0;
         self.last_recover_test = Some(now);
+        // Landed on the chosen server itself: nothing is left to go back to.
+        if self.original.as_deref() == Some(best.as_str()) {
+            self.original = None;
+            self.active = None;
+            self.tried.clear();
+        }
         Action::Switch(best)
     }
 
