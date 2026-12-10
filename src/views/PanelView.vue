@@ -216,21 +216,13 @@ watch([() => corps.value.length, error, () => store.snapshot !== null], fit);
   background: var(--color-raised);
   color: var(--color-ink);
 }
-/* Continuous ("squircle") corners where the webview draws them; elsewhere
-   the plain radii above stay. */
-@supports (corner-shape: squircle) {
-  .panel-view {
-    corner-shape: squircle;
-    border-radius: 1.5rem;
-  }
-  .power {
-    corner-shape: squircle;
-    border-radius: 1.25rem;
-  }
-  .error,
-  .open {
-    corner-shape: squircle;
-    border-radius: 0.875rem;
-  }
+/* Corners on the scale of the latest design (UniRay — экран маршрутов):
+   cards 18px, rows and small boxes 12px; the power button stays round. */
+.panel-view {
+  border-radius: 1.125rem;
+}
+.error,
+.open {
+  border-radius: 0.75rem;
 }
 </style>
