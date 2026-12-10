@@ -29,6 +29,11 @@ pub struct Sniffed {
     /// `source target` -> the domain sniffed for that connection.
     names: HashMap<String, String>,
     names_order: VecDeque<String>,
+    /// `source target` of access lines that went by with an IP: the core's
+    /// access and general logs are written by separate threads, so the
+    /// sniffed line may come after the access line.
+    accessed: HashMap<String, ()>,
+    accessed_order: VecDeque<String>,
 }
 
 /// What a line of the core's output is for [`Sniffed::feed`].
@@ -39,6 +44,9 @@ pub enum Line<'a> {
     Detail,
     /// An access line, with the target's IP replaced by the sniffed domain if known.
     Access(String),
+    /// The domain of an access line that came first: `(source, target, domain)`;
+    /// see [`rename`].
+    Late(String, String, String),
     /// Anything else: a warning, an error, plain text.
     Other(&'a str),
 }
@@ -50,11 +58,18 @@ impl Sniffed {
             let Some((id, message)) = rest.strip_prefix('[').and_then(|rest| rest.split_once("] ")) else { return Line::Detail };
             if let Some(tail) = message.split_once("proxy/tun: processing from ").map(|(_, tail)| tail) {
                 if let Some((source, target)) = tail.split_once(" to ") {
+                    // A new connection from a source port seen before.
+                    self.accessed.remove(&format!("{} {}", source.trim(), target.trim()));
                     self.remember_session(id, source.trim(), target.trim());
                 }
             } else if let Some(domain) = message.strip_prefix("app/dispatcher: sniffed domain: ") {
                 if let Some((source, target)) = self.sessions.remove(id) {
-                    self.remember_name(format!("{source} {target}"), domain.trim().to_owned());
+                    let key = format!("{source} {target}");
+                    let domain = domain.trim().to_owned();
+                    if self.accessed.remove(&key).is_some() {
+                        return Line::Late(source, target, domain);
+                    }
+                    self.remember_name(key, domain);
                 }
             }
             return Line::Detail;
@@ -70,11 +85,19 @@ impl Sniffed {
     fn rewrite(&mut self, line: &str) -> Option<String> {
         let (head, rest) = line.split_once(" accepted ")?;
         let source = head.rsplit_once("from ")?.1.trim();
-        let (target, tail) = rest.split_once(' ').unwrap_or((rest, ""));
-        let domain = self.names.remove(&format!("{source} {target}"))?;
-        let (network, address) = target.split_once(':')?;
-        let (_, port) = address.rsplit_once(':')?;
-        Some(format!("{head} accepted {network}:{domain}:{port} {tail}").trim_end().to_owned())
+        let target = rest.split_once(' ').map_or(rest, |(target, _)| target);
+        let key = format!("{source} {target}");
+        let Some(domain) = self.names.remove(&key) else {
+            if self.accessed_order.len() >= PENDING {
+                if let Some(old) = self.accessed_order.pop_front() {
+                    self.accessed.remove(&old);
+                }
+            }
+            self.accessed_order.push_back(key.clone());
+            self.accessed.insert(key, ());
+            return None;
+        };
+        rename(line, source, target, &domain)
     }
 
     fn remember_session(&mut self, id: &str, source: &str, target: &str) {
@@ -96,6 +119,22 @@ impl Sniffed {
         self.names_order.push_back(key.clone());
         self.names.insert(key, domain);
     }
+}
+
+/// The access line `line` of `source` to `target` with `domain` in the
+/// target's place; `None` if it is not that line.
+pub fn rename(line: &str, source: &str, target: &str, domain: &str) -> Option<String> {
+    let (head, rest) = line.split_once(" accepted ")?;
+    if head.rsplit_once("from ")?.1.trim() != source {
+        return None;
+    }
+    let (found, tail) = rest.split_once(' ').unwrap_or((rest, ""));
+    if found != target {
+        return None;
+    }
+    let (network, address) = target.split_once(':')?;
+    let (_, port) = address.rsplit_once(':')?;
+    Some(format!("{head} accepted {network}:{domain}:{port} {tail}").trim_end().to_owned())
 }
 
 fn after<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
@@ -140,6 +179,20 @@ mod tests {
         let other = "from tcp:10.0.0.3:1 accepted tcp:1.1.1.1:443 [tun -> direct]";
         assert_eq!(sniffed.feed(other), Line::Access("from tcp:10.0.0.3:1 accepted tcp:one.one:443 [tun -> direct]".into()));
         assert!(matches!(sniffed.feed(ACCESS), Line::Access(line) if line.contains("tcp:yandex.ru:443")));
+    }
+
+    #[test]
+    fn the_domain_may_come_after_the_access_line() {
+        let mut sniffed = Sniffed::default();
+        sniffed.feed(PROCESSING);
+        assert_eq!(sniffed.feed(ACCESS), Line::Other(ACCESS));
+        let Line::Late(source, target, domain) = sniffed.feed(SNIFFED) else { panic!("late") };
+        assert_eq!((source.as_str(), target.as_str(), domain.as_str()), ("tcp:10.0.0.2:51514", "tcp:77.88.44.55:443", "yandex.ru"));
+        assert_eq!(
+            rename(ACCESS, &source, &target, &domain).unwrap(),
+            "2026/12/11 10:00:00.001000 from tcp:10.0.0.2:51514 accepted tcp:yandex.ru:443 [tun -> proxy]"
+        );
+        assert_eq!(rename(ACCESS, "tcp:10.0.0.9:1", &target, &domain), None);
     }
 
     #[test]

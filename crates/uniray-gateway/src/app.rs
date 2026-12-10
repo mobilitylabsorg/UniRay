@@ -575,6 +575,10 @@ impl App {
                         continue;
                     }
                     SniffedLine::Access(rewritten) => rewritten,
+                    SniffedLine::Late(source, target, domain) => {
+                        self.rename_access(&source, &target, &domain);
+                        continue;
+                    }
                     SniffedLine::Other(_) => line,
                 };
                 match access_line(&line) {
@@ -589,6 +593,18 @@ impl App {
     /// Whether the user asked for Xray's info lines in the log.
     fn shows_info(&self) -> bool {
         matches!(self.options.log_level.as_str(), "info" | "debug")
+    }
+
+    /// The domain of a connection came after its access line (the two logs
+    /// are written by separate threads): put it into the line already kept.
+    fn rename_access(&self, source: &str, target: &str, domain: &str) {
+        let mut access = self.access.lock().unwrap();
+        for (_, line) in access.iter_mut().rev().take(256) {
+            if let Some(renamed) = uniray_core::sniffed::rename(line, source, target, domain) {
+                *line = renamed;
+                return;
+            }
+        }
     }
 
     fn record_access(&self, line: &str) {
