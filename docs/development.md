@@ -62,7 +62,7 @@ pnpm tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --bundles n
 
 **macOS.** Без секретов приложение подписывается ad-hoc. Для подписи и нотаризации добавьте `APPLE_CERTIFICATE` (Developer ID Application в .p12, base64), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD` (пароль приложения с appleid.apple.com) и `APPLE_TEAM_ID`. Нужен платный Apple Developer Program.
 
-**Пароль helper.** TUN на macOS запускает `uniray-helper` из root-owned копии в `/Library/Application Support/UniRay`, поставленной один раз. Дальше daemon проверяет клиента:
+**Пароль helper.** TUN на macOS запускает `uniray-helper` из root-owned копии в `/Library/Application Support/UniRay Alpha`, поставленной один раз. Дальше daemon проверяет клиента:
 
 - сборка в `/Applications` — по хешу кода, поэтому после каждой пересборки нужен новый пароль (так у обычных пользователей: обновление приложения = одно подтверждение);
 - сборка в другом каталоге (например, `target/release/bundle/macos`) — по пути бандла приложения, чтобы пересборка GUI не спрашивала пароль. Перенос приложения в другой каталог — одно подтверждение.
