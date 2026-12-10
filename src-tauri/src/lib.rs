@@ -141,6 +141,7 @@ pub fn run() {
                 if let Err(err) = tray::create(&handle) {
                     eprintln!("uniray: no tray icon: {err}");
                 }
+                sysproxy::init(&data_dir);
                 tauri::async_runtime::spawn(sysproxy::reset_if_stale(mixed_port));
             }
             #[cfg(desktop)]
