@@ -37,6 +37,12 @@ pub fn run(uid: libc::uid_t, anchor: &str) -> io::Result<()> {
     // A Kill Switch that was armed when the machine went down comes back
     // now, before any user is logged in; first thing, since every
     // millisecond until then the network is open.
+    // Early in the boot the machine is starved: a new process waits seconds
+    // for its turn (measured: `/usr/bin/true` took up to 7 s), and the Kill
+    // Switch restore runs pfctl. The plist asks for this too; the children
+    // (pfctl) inherit it.
+    // SAFETY: setpriority has no memory effects; failure only means no boost.
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -20) };
     crate::kill_switch::restore_after_boot();
     thread::spawn(sweep_orphans);
     let helper = std::env::current_exe()?;
