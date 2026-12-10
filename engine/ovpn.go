@@ -63,6 +63,8 @@ type OVPNSettings struct {
 const (
 	// How long a connection waits for the tunnel to come up (again).
 	ovpnDialWait = 20 * time.Second
+	// How long the child gets to end after each step of stopping it.
+	ovpnStopGrace = 1500 * time.Millisecond
 	// Between restarts of a uniray-ovpn that ended without saying why.
 	ovpnRetryMin = 2 * time.Second
 	ovpnRetryMax = time.Minute
@@ -248,11 +250,21 @@ func (u *ovpnUpstream) session(cookie string) error {
 		case <-stopped:
 		}
 		stdin.Close()
+		// Bounded, whatever the child is doing: it asked to stop by closing
+		// its stdin, then SIGTERM, then SIGKILL. A client that lingers would
+		// hold the server's session against the next one.
 		select {
 		case <-stopped:
-		case <-time.After(5 * time.Second):
-			cmd.Process.Kill()
+			return
+		case <-time.After(ovpnStopGrace):
 		}
+		terminate(cmd.Process)
+		select {
+		case <-stopped:
+			return
+		case <-time.After(ovpnStopGrace):
+		}
+		cmd.Process.Kill()
 	}()
 	if input != "" {
 		io.WriteString(stdin, input)

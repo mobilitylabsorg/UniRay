@@ -248,7 +248,7 @@ mod unix {
             Ok(child) => child,
             Err(err) => {
                 eprintln!("uniray-helper: cannot start {}: {err}", xray.to_string_lossy());
-                engines.iter_mut().for_each(stop_engine);
+                stop_engines(&mut engines);
                 return ExitCode::FAILURE;
             }
         };
@@ -280,7 +280,7 @@ mod unix {
                         eprintln!("uniray-helper: the Kill Switch stays armed and blocks the network: turn it off in Settings");
                     }
                     stop(&mut child);
-                    engines.iter_mut().for_each(stop_engine);
+                    stop_engines(&mut engines);
                     system_dns::restore(state);
                     let _ = std::fs::remove_file(&detached.stop_file);
                     return ExitCode::FAILURE;
@@ -308,7 +308,7 @@ mod unix {
             }
             thread::sleep(POLL);
         };
-        engines.iter_mut().for_each(stop_engine);
+        stop_engines(&mut engines);
         #[cfg(target_os = "macos")]
         if let Some((state, _)) = &dns_state {
             system_dns::restore(state);
@@ -384,7 +384,7 @@ mod unix {
     /// when the run ends. The address is a public resolver too, so should the
     /// putting back never happen, the network still resolves.
     #[cfg(target_os = "macos")]
-    mod system_dns {
+    pub(crate) mod system_dns {
         use std::{io, net::{IpAddr, UdpSocket}, path::Path, thread};
         use std::process::{Command, Stdio};
         use std::time::{Duration, Instant};
@@ -720,18 +720,20 @@ mod unix {
         command.spawn()
     }
 
-    /// Closes the engine's stdin, which makes it exit, and waits for that.
-    fn stop_engine(engine: &mut Child) {
-        drop(engine.stdin.take());
-        let deadline = Instant::now() + GRACE;
-        while Instant::now() < deadline {
-            if !matches!(engine.try_wait(), Ok(None)) {
-                return;
-            }
-            thread::sleep(POLL);
+    /// Closes every engine's stdin, which makes it exit, and waits for them
+    /// together: one that hangs costs the others nothing.
+    fn stop_engines(engines: &mut [Child]) {
+        for engine in engines.iter_mut() {
+            drop(engine.stdin.take());
         }
-        let _ = engine.kill();
-        let _ = engine.wait();
+        let deadline = Instant::now() + GRACE;
+        for engine in engines.iter_mut() {
+            while Instant::now() < deadline && matches!(engine.try_wait(), Ok(None)) {
+                thread::sleep(POLL);
+            }
+            let _ = engine.kill();
+            let _ = engine.wait();
+        }
     }
 
     fn stop(child: &mut Child) {

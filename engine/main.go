@@ -34,9 +34,11 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -133,6 +135,15 @@ func main() {
 		fatalf("cannot start the tunnel: %v", err)
 	}
 	defer upstream.Close()
+	// Asked to stop by a signal (the helper's sweep, a user's kill): end the
+	// child tunnel too, which would otherwise outlive us until its stdin closes.
+	go func() {
+		stop := make(chan os.Signal, 1)
+		signal.Notify(stop, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+		<-stop
+		upstream.Close()
+		os.Exit(0)
+	}()
 
 	if *probeURL != "" {
 		printDelay(probe(upstream, *probeURL, *probeTimeout))
