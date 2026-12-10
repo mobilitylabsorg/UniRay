@@ -117,6 +117,28 @@ fn saved_hosts(dir: &Path) -> BTreeMap<String, BTreeSet<IpAddr>> {
         .unwrap_or_default()
 }
 
+/// The servers' IPv4 endpoints the Windows helper's delay test may reach
+/// (`kill-switch-probe.json`, read by the privileged helper beside the policy
+/// when it arms the firewall). The helper's program is allowed out under the
+/// Kill Switch for those addresses only, so another process running it cannot
+/// use it to reach anything else. Names come from the saved resolutions.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn write_probe_scope(servers: &[Server], dir: &Path) -> std::io::Result<()> {
+    let saved = saved_hosts(dir);
+    let probes: BTreeSet<SocketAddr> = servers
+        .iter()
+        .flat_map(|server| {
+            let ips: Vec<IpAddr> = match server.address.parse::<IpAddr>() {
+                Ok(ip) => vec![ip],
+                Err(_) => saved.get(&server.address).into_iter().flatten().copied().collect(),
+            };
+            ips.into_iter().map(|ip| SocketAddr::new(ip, server.port))
+        })
+        .filter(|addr| addr.is_ipv4() && !addr.ip().is_loopback() && !addr.ip().is_unspecified() && addr.port() != 0)
+        .collect();
+    write_private(&dir.join("kill-switch-probe.json"), &serde_json::to_vec(&probes).map_err(std::io::Error::other)?)
+}
+
 pub(super) fn cached_ip(dir: &Path, host: &str, ipv6: bool) -> Option<IpAddr> {
     saved_hosts(dir)
         .get(host)?
@@ -392,6 +414,24 @@ mod tests {
             assert!(peers.contains(&peer.parse().unwrap()), "{peer}");
         }
         assert!(peers.iter().all(|peer| !peer.ip().is_loopback()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_probe_scope_is_the_servers_ipv4_endpoints() {
+        let dir = std::env::temp_dir().join(uniray_core::model::new_id());
+        std::fs::create_dir(&dir).unwrap();
+        let saved: BTreeMap<String, BTreeSet<IpAddr>> =
+            [("vpn.example.com".to_owned(), BTreeSet::from(["198.51.100.1".parse().unwrap(), "2001:db8::1".parse().unwrap()]))].into();
+        std::fs::write(dir.join("kill-switch-hosts.json"), serde_json::to_vec(&saved).unwrap()).unwrap();
+        let server = |address: &str, port: u16| {
+            let link = format!("vless://5783a3e7-e373-51cd-8642-c83782b807c5@{address}:{port}?security=tls#S");
+            uniray_core::links::parse_link(&link).unwrap()
+        };
+        let servers = [server("vpn.example.com", 443), server("203.0.113.7", 8443), server("127.0.0.1", 1080), server("unknown.test", 443)];
+        write_probe_scope(&servers, &dir).unwrap();
+        let probes: BTreeSet<SocketAddr> = serde_json::from_slice(&std::fs::read(dir.join("kill-switch-probe.json")).unwrap()).unwrap();
+        assert_eq!(probes, ["198.51.100.1:443", "203.0.113.7:8443"].map(|probe| probe.parse().unwrap()).into());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

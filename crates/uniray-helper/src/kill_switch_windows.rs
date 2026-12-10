@@ -176,6 +176,24 @@ const BLOCK_BUILT_IN_ALLOWS: &str = r#"  $apps = @{}
   }
 "#;
 
+/// The helper's program may be run by any local process (`--tcp-rtt` needs no
+/// rights), so its Allow rule is as narrow as the delay test itself: TCP to the
+/// addresses and ports of the user's servers, nothing else. The firewall
+/// enforces it, whatever the process does with the program. No servers known
+/// at arm time, no rule: the program stays blocked like any other.
+fn probe_rule(helper: &str, probes: &BTreeSet<SocketAddr>) -> String {
+    if probes.is_empty() {
+        return String::new();
+    }
+    let ips: BTreeSet<String> = probes.iter().map(|probe| probe.ip().to_string()).collect();
+    let ports: BTreeSet<u16> = probes.iter().map(SocketAddr::port).collect();
+    format!(
+        "  New-NetFirewallRule -Group $group -DisplayName 'UniRay: helper delay test' -Direction Outbound -Action Allow -Profile Any -Program {helper} -Protocol TCP -RemoteAddress {ips} -RemotePort {ports} | Out-Null\n",
+        ips = ps_list(&ips.into_iter().collect::<Vec<_>>()),
+        ports = ports.iter().map(u16::to_string).collect::<Vec<_>>().join(","),
+    )
+}
+
 /// The arm script. It saves the current profile actions once, replaces our
 /// rule group, and only then blocks outbound traffic: a failure after that
 /// point rolls the profiles back only when this run saved them.
@@ -183,6 +201,7 @@ fn arm_script(
     interface: &str,
     sources: &BTreeSet<String>,
     peers: &BTreeSet<SocketAddr>,
+    probes: &BTreeSet<SocketAddr>,
     xray: &Path,
     helper: &Path,
     state: &Path,
@@ -232,9 +251,10 @@ try {{
     // per-application Block rules (see `BLOCK_BUILT_IN_ALLOWS`), and the profile
     // default (Block) stops everything else.
     script.push_str(&format!(
-        "  New-NetFirewallRule -Group $group -DisplayName 'UniRay: Xray direct' -Direction Outbound -Action Allow -Profile Any -Program {xray} | Out-Null\n  New-NetFirewallRule -Group $group -DisplayName 'UniRay: helper delay test' -Direction Outbound -Action Allow -Profile Any -Program {helper} | Out-Null\n  $local = @({local})\n  $remote = @({remote})\n  $xray = {xray}\n  $helper = {helper}\n",
+        "  New-NetFirewallRule -Group $group -DisplayName 'UniRay: Xray direct' -Direction Outbound -Action Allow -Profile Any -Program {xray} | Out-Null\n{probe}  $local = @({local})\n  $remote = @({remote})\n  $xray = {xray}\n  $helper = {helper}\n",
         xray = xray,
         helper = helper,
+        probe = probe_rule(&helper, probes),
         local = ps_list(&local),
         remote = ps_list(&remote),
     ));
@@ -300,6 +320,7 @@ mod run {
         interface: String,
         sources: BTreeSet<String>,
         peers: BTreeSet<SocketAddr>,
+        probes: BTreeSet<SocketAddr>,
         xray: PathBuf,
         /// The helper's own program: the app runs `--tcp-rtt` from it for the
         /// delay test, and that connect has to leave past the tunnel.
@@ -311,6 +332,12 @@ mod run {
         /// `xray` is the executable the helper starts: the only program allowed
         /// to send direct traffic outside the tunnel.
         pub fn load(path: &Path, xray: &Path) -> io::Result<Self> {
+            // The servers the delay test may reach, written beside the policy.
+            // Missing or unreadable: none, and the helper gets no rule.
+            let probes = std::fs::File::open(path.with_file_name("kill-switch-probe.json"))
+                .ok()
+                .and_then(|file| serde_json::from_reader(file).ok())
+                .unwrap_or_default();
             let (interface, sources, peers): (String, BTreeSet<String>, BTreeSet<SocketAddr>) =
                 serde_json::from_reader(std::fs::File::open(path)?)?;
             let bad = || io::Error::other("invalid Kill Switch tunnel interface or source");
@@ -323,7 +350,7 @@ mod run {
             }
             let xray = std::path::absolute(xray)?;
             let helper = std::env::current_exe()?;
-            Ok(Self { interface, sources, peers, xray, helper, armed: false })
+            Ok(Self { interface, sources, peers, probes, xray, helper, armed: false })
         }
 
         pub fn is_armed(&self) -> bool {
@@ -339,7 +366,7 @@ mod run {
                 return Ok(false);
             }
             let state = super::state_path();
-            run(&super::arm_script(&self.interface, &self.sources, &self.peers, &self.xray, &self.helper, &state))?;
+            run(&super::arm_script(&self.interface, &self.sources, &self.peers, &self.probes, &self.xray, &self.helper, &state))?;
             self.armed = true;
             Ok(true)
         }
@@ -412,11 +439,12 @@ mod tests {
             ["192.0.2.5:443".parse().unwrap(), "[2001:db8::3]:8443".parse().unwrap()].into();
         let sources = BTreeSet::from(["172.19.0.1/30".to_owned()]);
         let xray = Path::new(r"C:\Apps\uniray-xray.exe");
-        let script = arm_script("rmnet3", &sources, &peers, xray, Path::new(r"C:\Apps\uniray-helper.exe"), Path::new(r"C:\ProgramData\UniRay\kill-switch.json"));
+        let probes: BTreeSet<SocketAddr> = ["198.51.100.8:443".parse().unwrap(), "198.51.100.9:8443".parse().unwrap(), "198.51.100.8:8443".parse().unwrap()].into();
+        let script = arm_script("rmnet3", &sources, &peers, &probes, xray, Path::new(r"C:\Apps\uniray-helper.exe"), Path::new(r"C:\ProgramData\UniRay\kill-switch.json"));
         assert!(script.contains("-InterfaceAlias 'rmnet3'"));
         assert_eq!(script.matches("-RemoteAddress '192.0.2.5' -RemotePort 443").count(), 2);
         assert!(script.contains("-RemoteAddress '2001:db8::3' -RemotePort 8443"));
-        assert_eq!(script.matches("-Protocol TCP").count(), 2);
+        assert_eq!(script.matches("-Protocol TCP").count(), 3, "two peers and the helper");
         assert_eq!(script.matches("-Protocol UDP").count(), 3);
         let block = script.find("-DefaultOutboundAction Block").unwrap();
         let endpoint = script.find("-RemoteAddress '192.0.2.5'").unwrap();
@@ -429,6 +457,9 @@ mod tests {
         assert!(script.contains("-ieq $xray"), "Xray must be skipped by the per-application Block rules");
         let helper_allow = script.find("-Program 'C:\\Apps\\uniray-helper.exe'").unwrap();
         assert!(helper_allow < block, "the helper's allow rule must exist before the default block");
+        // Only TCP to the servers' addresses and ports, not "any remote".
+        assert!(script.contains("-Program 'C:\\Apps\\uniray-helper.exe' -Protocol TCP -RemoteAddress '198.51.100.8','198.51.100.9' -RemotePort 443,8443"));
+        assert!(!script.contains("-Program 'C:\\Apps\\uniray-helper.exe' | Out-Null"));
         assert!(script.contains("-ieq $helper"));
         assert!(script.contains("$fresh = -not (Test-Path -LiteralPath $state)"));
     }
@@ -436,8 +467,16 @@ mod tests {
     #[test]
     fn interface_names_are_escaped_for_powershell() {
         let sources = BTreeSet::from(["172.19.0.1/30".to_owned()]);
-        let script = arm_script("O'Brien", &sources, &BTreeSet::new(), Path::new(r"C:\x.exe"), Path::new(r"C:\h.exe"), Path::new(r"C:\state.json"));
+        let script = arm_script("O'Brien", &sources, &BTreeSet::new(), &BTreeSet::new(), Path::new(r"C:\x.exe"), Path::new(r"C:\h.exe"), Path::new(r"C:\state.json"));
         assert!(script.contains("-InterfaceAlias 'O''Brien'"));
+    }
+
+    #[test]
+    fn without_known_servers_the_helper_gets_no_allow_rule() {
+        let sources = BTreeSet::from(["172.19.0.1/30".to_owned()]);
+        let script = arm_script("rmnet3", &sources, &BTreeSet::new(), &BTreeSet::new(), Path::new(r"C:\x.exe"), Path::new(r"C:\h.exe"), Path::new(r"C:\state.json"));
+        assert!(!script.contains("helper delay test"));
+        assert!(script.contains("-ieq $helper"));
     }
 
     #[test]
