@@ -139,11 +139,54 @@ fn ps_list(items: &[String]) -> String {
     items.iter().map(|item| ps_literal(item)).collect::<Vec<_>>().join(",")
 }
 
+/// Windows ships dozens of enabled outbound Allow rules tied to an application,
+/// a service or a Store package (svchost, System, Microsoft account, Shell
+/// Experience, ...), and they allow any remote address. The profile default
+/// does not stop them, so each distinct application of such a rule gets a Block
+/// rule of its own, with the same scope as the exceptions above. Xray is the
+/// one application skipped: its Allow rule has to win. Rules without an
+/// application (DHCP, DNS on port 53, ICMP) cannot be blocked without blocking
+/// Xray, they stay as they are.
+const BLOCK_BUILT_IN_ALLOWS: &str = r#"  $apps = @{}
+  foreach ($filter in Get-NetFirewallApplicationFilter -PolicyStore ActiveStore) {
+    $apps[$filter.InstanceID] = @{ Program = [string]$filter.Program; Package = [string]$filter.Package; Service = '' }
+  }
+  foreach ($filter in Get-NetFirewallServiceFilter -PolicyStore ActiveStore) {
+    if ($apps.ContainsKey($filter.InstanceID)) { $apps[$filter.InstanceID].Service = [string]$filter.Service }
+  }
+  $seen = @{}
+  foreach ($rule in Get-NetFirewallRule -Direction Outbound -Enabled True -Action Allow -PolicyStore ActiveStore) {
+    if ($rule.Group -eq $group -or -not $apps.ContainsKey($rule.InstanceID)) { continue }
+    $app = $apps[$rule.InstanceID]
+    $program = if ($app.Program -and $app.Program -ne 'Any') { $app.Program } else { $null }
+    $package = if ($app.Package -and $app.Package -ne 'Any') { $app.Package } else { $null }
+    $service = if ($app.Service -and $app.Service -ne 'Any') { $app.Service } else { $null }
+    if (-not ($program -or $package -or $service)) { continue }
+    if ($program -and ([Environment]::ExpandEnvironmentVariables($program) -ieq $xray)) { continue }
+    # `|` separates fields in the firewall's own rule strings: not for names.
+    $key = "$program;$package;$service"
+    if ($seen.ContainsKey($key)) { continue }
+    $seen[$key] = $true
+    $block = @{ Group = $group; DisplayName = 'UniRay: block ' + (($program, $package, $service | Where-Object { $_ }) -join ' '); Direction = 'Outbound'; Action = 'Block'; Profile = 'Any'; LocalAddress = $local; RemoteAddress = $remote }
+    if ($program) { $block.Program = $program }
+    if ($package) { $block.Package = $package }
+    if ($service) { $block.Service = $service }
+    New-NetFirewallRule @block | Out-Null
+  }
+"#;
+
 /// The arm script. It saves the current profile actions once, replaces our
 /// rule group, and only then blocks outbound traffic: a failure after that
 /// point rolls the profiles back only when this run saved them.
-fn arm_script(interface: &str, sources: &BTreeSet<String>, peers: &BTreeSet<SocketAddr>, state: &Path) -> String {
+fn arm_script(
+    interface: &str,
+    sources: &BTreeSet<String>,
+    peers: &BTreeSet<SocketAddr>,
+    xray: &Path,
+    state: &Path,
+) -> String {
     let state = ps_literal(&state.to_string_lossy());
+    let xray = ps_literal(&xray.to_string_lossy());
     let interface = ps_literal(interface);
     let (local, remote) = block_scope(sources, peers);
     let mut script = format!(
@@ -180,11 +223,18 @@ try {{
             ));
         }
     }
+    // Xray's own traffic leaves outside the tunnel when the routing says
+    // `direct` (RU domains, geoip, direct DNS). A Block rule beats every Allow
+    // rule, so Xray must not match any Block rule: the broad one is replaced by
+    // per-application Block rules (see `BLOCK_BUILT_IN_ALLOWS`), and the profile
+    // default (Block) stops everything else.
     script.push_str(&format!(
-        "  New-NetFirewallRule -Group $group -DisplayName 'UniRay: block outside the tunnel' -Direction Outbound -Action Block -Profile Any -LocalAddress {local} -RemoteAddress {remote} | Out-Null\n",
+        "  New-NetFirewallRule -Group $group -DisplayName 'UniRay: Xray direct' -Direction Outbound -Action Allow -Profile Any -Program {xray} | Out-Null\n  $local = @({local})\n  $remote = @({remote})\n  $xray = {xray}\n",
+        xray = xray,
         local = ps_list(&local),
         remote = ps_list(&remote),
     ));
+    script.push_str(BLOCK_BUILT_IN_ALLOWS);
     script.push_str(&format!(
         r#"  Set-NetFirewallProfile -Profile Domain,Private,Public -DefaultOutboundAction Block
 }} catch {{
@@ -236,7 +286,7 @@ mod run {
     use std::io;
     use std::net::SocketAddr;
     use std::os::windows::process::CommandExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -246,11 +296,14 @@ mod run {
         interface: String,
         sources: BTreeSet<String>,
         peers: BTreeSet<SocketAddr>,
+        xray: PathBuf,
         armed: bool,
     }
 
     impl Pending {
-        pub fn load(path: &Path) -> io::Result<Self> {
+        /// `xray` is the executable the helper starts: the only program allowed
+        /// to send direct traffic outside the tunnel.
+        pub fn load(path: &Path, xray: &Path) -> io::Result<Self> {
             let (interface, sources, peers): (String, BTreeSet<String>, BTreeSet<SocketAddr>) =
                 serde_json::from_reader(std::fs::File::open(path)?)?;
             let bad = || io::Error::other("invalid Kill Switch tunnel interface or source");
@@ -261,7 +314,8 @@ mod run {
             {
                 return Err(bad());
             }
-            Ok(Self { interface, sources, peers, armed: false })
+            let xray = std::path::absolute(xray)?;
+            Ok(Self { interface, sources, peers, xray, armed: false })
         }
 
         pub fn is_armed(&self) -> bool {
@@ -277,7 +331,7 @@ mod run {
                 return Ok(false);
             }
             let state = super::state_path();
-            run(&super::arm_script(&self.interface, &self.sources, &self.peers, &state))?;
+            run(&super::arm_script(&self.interface, &self.sources, &self.peers, &self.xray, &state))?;
             self.armed = true;
             Ok(true)
         }
@@ -349,7 +403,8 @@ mod tests {
         let peers: BTreeSet<SocketAddr> =
             ["192.0.2.5:443".parse().unwrap(), "[2001:db8::3]:8443".parse().unwrap()].into();
         let sources = BTreeSet::from(["172.19.0.1/30".to_owned()]);
-        let script = arm_script("rmnet3", &sources, &peers, Path::new(r"C:\ProgramData\UniRay\kill-switch.json"));
+        let xray = Path::new(r"C:\Apps\uniray-xray.exe");
+        let script = arm_script("rmnet3", &sources, &peers, xray, Path::new(r"C:\ProgramData\UniRay\kill-switch.json"));
         assert!(script.contains("-InterfaceAlias 'rmnet3'"));
         assert_eq!(script.matches("-RemoteAddress '192.0.2.5' -RemotePort 443").count(), 2);
         assert!(script.contains("-RemoteAddress '2001:db8::3' -RemotePort 8443"));
@@ -358,15 +413,19 @@ mod tests {
         let block = script.find("-DefaultOutboundAction Block").unwrap();
         let endpoint = script.find("-RemoteAddress '192.0.2.5'").unwrap();
         assert!(endpoint < block, "rules must exist before the default block");
-        let rule = script.find("-Action Block").unwrap();
-        assert!(rule < block, "the block rule must exist before the default block");
+        let rule = script.find("Action = 'Block'").unwrap();
+        assert!(rule < block, "the block rules must exist before the default block");
+        let allow = script.find("-Program 'C:\\Apps\\uniray-xray.exe'").unwrap();
+        assert!(allow < block, "Xray's allow rule must exist before the default block");
+        assert!(!script.contains("block outside the tunnel"), "a broad Block rule would beat Xray's Allow rule");
+        assert!(script.contains("-ieq $xray"), "Xray must be skipped by the per-application Block rules");
         assert!(script.contains("$fresh = -not (Test-Path -LiteralPath $state)"));
     }
 
     #[test]
     fn interface_names_are_escaped_for_powershell() {
         let sources = BTreeSet::from(["172.19.0.1/30".to_owned()]);
-        let script = arm_script("O'Brien", &sources, &BTreeSet::new(), Path::new(r"C:\state.json"));
+        let script = arm_script("O'Brien", &sources, &BTreeSet::new(), Path::new(r"C:\x.exe"), Path::new(r"C:\state.json"));
         assert!(script.contains("-InterfaceAlias 'O''Brien'"));
     }
 

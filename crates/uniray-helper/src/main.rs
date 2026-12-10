@@ -828,7 +828,7 @@ mod windows {
         // Parsed before Xray starts so a malformed policy fails fast; the
         // rules themselves wait for the Wintun adapter Xray creates.
         let mut kill_switch = match policy {
-            Some(path) => match crate::kill_switch_windows::Pending::load(&path) {
+            Some(path) => match crate::kill_switch_windows::Pending::load(&path, Path::new(xray)) {
                 Ok(pending) => Some(pending),
                 Err(err) => {
                     let _ = writeln!(&output, "uniray-helper: cannot arm Kill Switch: {err}");
