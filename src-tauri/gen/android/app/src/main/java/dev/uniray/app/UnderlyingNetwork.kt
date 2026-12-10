@@ -2,6 +2,7 @@ package dev.uniray.app
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import java.net.Inet4Address
 
@@ -16,8 +17,8 @@ object UnderlyingNetwork {
   /** [address]: this device's IPv4 address in it, for the TV import page. */
   class Info(val type: String, val dns: List<String>, val address: String? = null)
 
-  fun current(context: Context): Info {
-    val manager = context.getSystemService(ConnectivityManager::class.java) ?: return Info("none", emptyList())
+  /** The best real network (not a VPN) and its capabilities, or null when there is none. */
+  private fun pick(manager: ConnectivityManager): Pair<Network, NetworkCapabilities>? {
     @Suppress("DEPRECATION")
     val candidates =
       try {
@@ -35,13 +36,28 @@ object UnderlyingNetwork {
         emptyList()
       }
     // Android itself prefers a working Wi-Fi or Ethernet over mobile data.
-    val best =
+    val found =
       candidates.minWithOrNull(
         compareBy(
           { !it.second.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) },
           { it.third },
         )
-      ) ?: return Info("none", emptyList())
+      ) ?: return null
+    return found.first to found.second
+  }
+
+  /**
+   * The real network under the VPN. A socket bound to it ([Network.bindSocket],
+   * [Network.getSocketFactory]) leaves by it, not through the tunnel.
+   */
+  fun network(context: Context): Network? {
+    val manager = context.getSystemService(ConnectivityManager::class.java) ?: return null
+    return pick(manager)?.first
+  }
+
+  fun current(context: Context): Info {
+    val manager = context.getSystemService(ConnectivityManager::class.java) ?: return Info("none", emptyList())
+    val best = pick(manager) ?: return Info("none", emptyList())
 
     val type =
       when {

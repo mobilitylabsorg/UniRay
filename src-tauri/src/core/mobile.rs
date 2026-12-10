@@ -681,6 +681,11 @@ pub async fn list_apps(app: &AppHandle) -> CmdResult<Vec<InstalledApp>> {
     Ok(call::<AppList>(app, "listApps", json!({})).await?.apps)
 }
 
+#[derive(Deserialize)]
+struct DelayResponse {
+    delays: Vec<i64>,
+}
+
 pub async fn measure_delays(
     app: &AppHandle,
     servers: Vec<Server>,
@@ -689,14 +694,36 @@ pub async fn measure_delays(
     let settings = app.state::<App>().store.lock().unwrap().data.settings.clone();
     let is_disconnected = app.state::<App>().connection.lock().unwrap().status == Status::Disconnected;
 
+    // Over the real network under the VPN, not through the tunnel (see
+    // DelayProbe.kt): honest connected as well as not.
     if settings.delay_test_mode == uniray_core::model::DelayTestMode::Tcp {
-        const BATCH_SIZE: usize = 8;
+        const BATCH_SIZE: usize = 40;
         for batch in servers.chunks(BATCH_SIZE) {
-            futures_util::future::join_all(batch.iter().map(|server| async {
-                let delay = super::tcp_rtt(&server.address, server.port, super::PROBE_TIMEOUT).await;
-                on_result(&server.id, delay);
-            }))
+            let answer = call::<DelayResponse>(
+                app,
+                "measureTcp",
+                json!({ "targets": super::tcp_targets(batch.iter().map(|s| (s.address.as_str(), s.port))), "timeout": super::PROBE_TIMEOUT.as_secs() }),
+            )
             .await;
+            match answer {
+                Ok(resp) => {
+                    for (id, delay) in super::paired_delays(batch.iter().map(|s| s.id.as_str()), &resp.delays) {
+                        on_result(id, delay);
+                    }
+                }
+                // A plain probe from here would go through the tunnel when it is up.
+                Err(_) if !is_disconnected => {
+                    for server in batch {
+                        on_result(&server.id, -1);
+                    }
+                }
+                Err(_) => {
+                    for server in batch {
+                        let delay = super::tcp_rtt(&server.address, server.port, super::PROBE_TIMEOUT).await;
+                        on_result(&server.id, delay);
+                    }
+                }
+            }
         }
         return Ok(());
     }
@@ -706,53 +733,58 @@ pub async fn measure_delays(
 
     if is_disconnected {
         super::probe_engines(app, &engine_servers, &on_result).await;
-
-        let mut configs = Vec::new();
-        let mut valid_servers = Vec::new();
-        for server in &servers {
-            let runtime = Runtime::default();
-            if let Ok(built) = config::build(server, &settings, &runtime) {
-                configs.push(built.config.to_string());
-                valid_servers.push(server);
-            }
-        }
-
-        #[derive(Deserialize)]
-        struct DelayResponse {
-            delays: Vec<i64>,
-        }
-
-        let batch_result = call::<DelayResponse>(
-            app,
-            "measureDelays",
-            json!({
-                "configs": configs,
-                "url": settings.probe_url,
-                "timeout": super::PROBE_TIMEOUT.as_secs(),
-            }),
-        )
-        .await;
-
-        match batch_result {
-            Ok(resp) => {
-                for (server, delay) in valid_servers.iter().zip(resp.delays) {
-                    on_result(&server.id, delay);
-                }
-            }
-            Err(_) => {
-                for server in &servers {
-                    let delay = super::tcp_rtt(&server.address, server.port, super::PROBE_TIMEOUT).await;
-                    on_result(&server.id, delay);
-                }
-            }
-        }
     } else {
         for server in &engine_servers {
             on_result(&server.id, -1);
         }
-        for server in &servers {
-            let delay = super::tcp_rtt(&server.address, server.port, super::PROBE_TIMEOUT).await;
-            on_result(&server.id, delay);
+    }
+
+    let mut configs = Vec::new();
+    let mut valid_servers = Vec::new();
+    for server in &servers {
+        let runtime = Runtime::default();
+        match config::build(server, &settings, &runtime) {
+            Ok(built) => {
+                configs.push(built.config.to_string());
+                valid_servers.push(server);
+            }
+            Err(_) => on_result(&server.id, -1),
+        }
+    }
+    if configs.is_empty() {
+        return Ok(());
+    }
+
+    // Connected too: the plugin binds the core's sockets to the real network
+    // under the VPN, so these are the servers' delays, not the tunnel's.
+    let batch_result = call::<DelayResponse>(
+        app,
+        "measureDelays",
+        json!({
+            "configs": configs,
+            "url": settings.probe_url,
+            "timeout": super::PROBE_TIMEOUT.as_secs(),
+        }),
+    )
+    .await;
+
+    match batch_result {
+        Ok(resp) => {
+            for (id, delay) in super::paired_delays(valid_servers.iter().map(|s| s.id.as_str()), &resp.delays) {
+                on_result(id, delay);
+            }
+        }
+        // A plain probe from here would go through the tunnel when it is up.
+        Err(_) if !is_disconnected => {
+            for server in &valid_servers {
+                on_result(&server.id, -1);
+            }
+        }
+        Err(_) => {
+            for server in &valid_servers {
+                let delay = super::tcp_rtt(&server.address, server.port, super::PROBE_TIMEOUT).await;
+                on_result(&server.id, delay);
+            }
         }
     }
     Ok(())

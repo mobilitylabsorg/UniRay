@@ -202,6 +202,20 @@ where
     median(&mut samples).unwrap_or(warm_up)
 }
 
+/// The `measureTcp` argument of the Android plugin: the servers' `host:port`
+/// targets, in order.
+#[cfg_attr(not(mobile), allow(dead_code))]
+pub(crate) fn tcp_targets<'a>(servers: impl IntoIterator<Item = (&'a str, u16)>) -> serde_json::Value {
+    serde_json::json!(servers.into_iter().map(|(host, port)| serde_json::json!({ "host": host, "port": port })).collect::<Vec<_>>())
+}
+
+/// Each server's id with its delay from a plugin's answer; -1 for those the
+/// answer does not cover (a shorter list than asked for must not shift them).
+#[cfg_attr(not(mobile), allow(dead_code))]
+pub(crate) fn paired_delays<'a>(ids: impl IntoIterator<Item = &'a str>, delays: &[i64]) -> Vec<(&'a str, i64)> {
+    ids.into_iter().enumerate().map(|(index, id)| (id, delays.get(index).copied().unwrap_or(-1))).collect()
+}
+
 /// A loopback port that is free right now.
 pub(crate) fn free_port() -> CmdResult<u16> {
     TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
@@ -681,6 +695,14 @@ mod probe_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_targets_and_delays_line_up() {
+        let targets = tcp_targets([("a.example", 443)]);
+        assert_eq!(targets[0]["host"], "a.example");
+        assert_eq!(targets[0]["port"], 443);
+        assert_eq!(paired_delays(["x", "y", "z"], &[10, -1]), vec![("x", 10), ("y", -1), ("z", -1)]);
+    }
 
     #[test]
     fn median_of_samples() {

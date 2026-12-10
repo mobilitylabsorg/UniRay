@@ -75,6 +75,18 @@ class DelayArgs {
 }
 
 @InvokeArg
+class TcpTarget {
+  var host: String = ""
+  var port: Int = 0
+}
+
+@InvokeArg
+class TcpArgs {
+  var targets: Array<TcpTarget> = arrayOf()
+  var timeout: Int = 8
+}
+
+@InvokeArg
 class ProbeArgs {
   var mode: String = ""
   var config: String = ""
@@ -417,17 +429,33 @@ class VpnPlugin(private val activity: Activity) : Plugin(activity) {
     }
   }
 
+  /**
+   * HTTP delays of Xray configs, -1 where a test failed. The core's sockets
+   * are bound to the real network under the VPN while it is up, so the
+   * numbers are the servers', not the tunnel's ([DelayProbe]).
+   */
   @Command
   fun measureDelays(invoke: Invoke) {
     val args = invoke.parseArgs(DelayArgs::class.java)
-    // Probes from this process would go through the tunnel.
-    if (VpnState.isRunning(activity)) {
-      invoke.reject("delays cannot be tested while connected", "busy")
-      return
-    }
     thread {
       try {
-        val delays = XrayCore.pingBatch(args.configs.toList(), args.url, args.timeout)
+        val connected = VpnState.isRunning(activity)
+        val delays = DelayProbe.httpDelays(activity, args.configs.toList(), args.url, args.timeout, connected)
+        invoke.resolve(JSObject().put("delays", JSArray(delays)))
+      } catch (e: Exception) {
+        invoke.reject(e.message ?: e.toString())
+      }
+    }
+  }
+
+  /** TCP handshake times to `host:port` targets over the real network, -1 where one failed. */
+  @Command
+  fun measureTcp(invoke: Invoke) {
+    val args = invoke.parseArgs(TcpArgs::class.java)
+    thread {
+      try {
+        val targets = args.targets.map { it.host to it.port }
+        val delays = DelayProbe.tcpDelays(activity, targets, args.timeout * 1000)
         invoke.resolve(JSObject().put("delays", JSArray(delays)))
       } catch (e: Exception) {
         invoke.reject(e.message ?: e.toString())
