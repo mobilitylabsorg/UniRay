@@ -7,6 +7,11 @@ support=$4
 label=$5
 anchor=$6
 plist="/Library/LaunchDaemons/$label.plist"
+# Nice -20 and Interactive: early in the boot the machine is starved and even
+# a new process waits seconds to run; the Kill Switch restore must not.
+# The daemon's own diagnostics (the Kill Switch restore at boot, refused
+# clients): root-owned and readable, nothing secret in it.
+log=/var/log/uniray-helper.log
 job="system/$label"
 
 case "$hash" in *[!0-9a-f]*|'') exit 2 ;; esac
@@ -51,6 +56,16 @@ else
     test "$(staged_hash "$installed")" = "$hash"
 fi
 
+# Not a link, not someone else's file; a run-away log starts over.
+test ! -L "$log"
+if test ! -e "$log"; then
+    /usr/bin/install -o root -g wheel -m 644 /dev/null "$log"
+elif test "$(/usr/bin/stat -f '%z' "$log")" -gt 4194304; then
+    : > "$log"
+fi
+/usr/sbin/chown root:wheel "$log"
+/bin/chmod 644 "$log"
+
 /bin/cat > "$stage/service.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -58,6 +73,10 @@ fi
 <key>Label</key><string>$label</string>
 <key>RunAtLoad</key><true/>
 <key>KeepAlive</key><true/>
+<key>Nice</key><integer>-20</integer>
+<key>ProcessType</key><string>Interactive</string>
+<key>StandardOutPath</key><string>$log</string>
+<key>StandardErrorPath</key><string>$log</string>
 <key>ProgramArguments</key><array>
 <string>$installed/Contents/MacOS/uniray-helper</string>
 <string>--service</string><string>$uid</string><string>$(xml "$anchor")</string>

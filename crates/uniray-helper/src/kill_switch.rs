@@ -370,7 +370,7 @@ fn restore_locked(state: &Path, marker: &Path, pf: &Pf<'_>) -> io::Result<bool> 
     Ok(true)
 }
 
-fn stamp() -> u128 {
+pub fn stamp() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis())

@@ -171,7 +171,16 @@ impl Running {
                 }),
                 None => None,
             };
-            let reason = dns_failure.or_else(|| logs::last_problem(&state.logs.lock().unwrap(), log_mark));
+            // The tailer may be stopped before it reads the core's last words
+            // ("Failed to start: ... failed to add system route"): the file has
+            // them.
+            let log_failure = match ready_log.as_deref() {
+                Some(path) => tokio::fs::read(path).await.ok().and_then(|bytes| logs::last_error_line(&String::from_utf8_lossy(&bytes))),
+                None => None,
+            };
+            let reason = dns_failure
+                .or(log_failure)
+                .or_else(|| logs::last_problem(&state.logs.lock().unwrap(), log_mark));
             let reason = reason.unwrap_or(err);
             // A chain whose hop does not answer fails the same way as a dead
             // resolver: say which chain to look at.
