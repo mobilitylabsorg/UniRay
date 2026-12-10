@@ -30,7 +30,7 @@ test "$(/usr/bin/stat -f '%u:%p' "$support")" = '0:40755'
 
 stage=$(/usr/bin/mktemp -d "$support/.install.XXXXXXXX")
 trap '/bin/rm -rf -- "$stage"' EXIT
-candidate="$stage/UniRay.app"
+candidate="$stage/UniRay Alpha.app"
 installed="$support/app-$hash"
 staged_hash() {
     /usr/bin/codesign -d --verbose=4 "$1" 2>&1 | /usr/bin/sed -n 's/^CDHash=//p'
