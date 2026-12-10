@@ -10,6 +10,8 @@ mod failover;
 mod handoff;
 mod logs;
 mod monitor;
+#[cfg(target_os = "macos")]
+mod panel;
 mod network;
 mod nodes;
 mod state;
@@ -55,6 +57,23 @@ fn fit_to_screen(window: &tauri::WebviewWindow) {
     if (x, y) != (position.x, position.y) {
         let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
     }
+}
+
+/// The window's content gets this size, in logical pixels, and the window is
+/// kept on the screen: the UI widens it for the pages that want the room and
+/// narrows it back for the connection screen (src/lib/windowFit.ts).
+#[tauri::command]
+fn resize_window(window: tauri::WebviewWindow, width: f64, height: f64) {
+    #[cfg(desktop)]
+    {
+        if window.is_maximized().unwrap_or(false) || window.is_fullscreen().unwrap_or(false) {
+            return;
+        }
+        let _ = window.set_size(tauri::LogicalSize::new(width.clamp(360.0, 4096.0), height.clamp(560.0, 4096.0)));
+        fit_to_screen(&window);
+    }
+    #[cfg(not(desktop))]
+    let _ = (window, width, height);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -134,6 +153,15 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            // The menu bar panel (macOS) is a window too: it goes away when
+            // something else is clicked, and it is not "the window is shown".
+            #[cfg(target_os = "macos")]
+            if window.label() == panel::LABEL {
+                if let tauri::WindowEvent::Focused(false) = event {
+                    panel::on_blur(window);
+                }
+                return;
+            }
             if let tauri::WindowEvent::Focused(focused) = event {
                 window.app_handle().state::<App>().visible.store(*focused, std::sync::atomic::Ordering::Relaxed);
             }
@@ -146,6 +174,11 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            resize_window,
+            #[cfg(target_os = "macos")]
+            panel::panel_height,
+            #[cfg(target_os = "macos")]
+            panel::panel_open_main,
             commands::get_state,
             deeplink::take_deep_links,
             commands::import,

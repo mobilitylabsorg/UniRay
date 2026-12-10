@@ -4,9 +4,10 @@ import { useI18n } from "vue-i18n";
 import type { RoutingPreset } from "../lib/api";
 import { TEMPLATES } from "../lib/routes";
 import { useAppStore } from "../stores/app";
+import AppIcon from "./AppIcon.vue";
 
-/** The routing profiles as cards: four across, two by two on a phone, the
- * three ready ones on the TV's connection screen. */
+/** The routing profiles: a list to pick one from; on a TV's connection screen
+ * the three ready ones as cards, which a remote reaches more easily. */
 const props = defineProps<{ hideCustom?: boolean }>();
 const store = useAppStore();
 const { t } = useI18n();
@@ -15,7 +16,26 @@ const presets: RoutingPreset[] = props.hideCustom ? [...TEMPLATES] : [...TEMPLAT
 </script>
 
 <template>
-  <div class="presets" :class="{ three: hideCustom }">
+  <div v-if="!store.isTv" class="rows" role="radiogroup" :aria-label="t('routing.preset')">
+    <button
+      v-for="preset in presets"
+      :key="preset"
+      type="button"
+      role="radio"
+      class="prow"
+      :aria-checked="store.settings?.routingPreset === preset"
+      @click="store.saveSettings({ routingPreset: preset })"
+    >
+      <span class="radio-mark" :class="{ 'is-on': store.settings?.routingPreset === preset }">
+        <AppIcon v-if="store.settings?.routingPreset === preset" name="check" :size="13" />
+      </span>
+      <span class="min-w-0 flex-1">
+        <span class="ptitle">{{ t(`routing.${preset}`) }}</span>
+        <span class="pnote">{{ t(`routing.${preset}Hint`) }}</span>
+      </span>
+    </button>
+  </div>
+  <div v-else class="presets" :class="{ three: hideCustom }">
     <button
       v-for="preset in presets"
       :key="preset"
@@ -31,6 +51,38 @@ const presets: RoutingPreset[] = props.hideCustom ? [...TEMPLATES] : [...TEMPLAT
 </template>
 
 <style scoped>
+.rows {
+  border-top: 1px solid var(--color-line);
+}
+.prow {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  width: 100%;
+  min-height: 3.25rem;
+  padding: 0.5rem 0.25rem;
+  border-bottom: 1px solid var(--color-line);
+  color: var(--color-ink);
+  text-align: left;
+  transition: background-color 0.15s;
+}
+.prow:hover {
+  background: var(--color-raised);
+}
+.ptitle {
+  display: block;
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+.prow[aria-checked="true"] .ptitle {
+  color: var(--color-accent);
+}
+.pnote {
+  display: block;
+  color: var(--color-muted);
+  font-size: 0.75rem;
+  line-height: 1.4;
+}
 .presets {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

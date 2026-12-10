@@ -4,7 +4,6 @@ import { useI18n } from "vue-i18n";
 
 // The app's own icon, the one the window and the launcher show.
 import logo from "../../src-tauri/icons/64x64.png";
-import { secretTap } from "../lib/secret";
 import { useAppStore } from "../stores/app";
 import AppIcon, { type IconName } from "./AppIcon.vue";
 
@@ -17,19 +16,19 @@ const props = withDefaults(defineProps<{ variant?: "bar" | "sidebar" }>(), { var
 const { t } = useI18n();
 const store = useAppStore();
 
-function secret() {
-  if (secretTap()) store.toast(t("settings.secretFound"));
-}
-
-const TABS: { to: string; icon: IconName; label: string; tvOnly?: boolean }[] = [
-  { to: "/", icon: "power", label: "nav.connection" },
+const TABS: { to: string; icon: IconName; label: string; tvOnly?: boolean; desktopOnly?: boolean }[] = [
+  { to: "/", icon: "power", label: "nav.home" },
   { to: "/routing", icon: "route", label: "nav.routing" },
+  // A computer (its own traffic and that of the devices it is a gateway for).
+  { to: "/connections", icon: "activity", label: "nav.connections", desktopOnly: true },
   // Elsewhere the list is on the connection screen.
   { to: "/servers", icon: "server", label: "nav.servers", tvOnly: true },
   { to: "/logs", icon: "logs", label: "nav.logs" },
   { to: "/settings", icon: "settings", label: "nav.settings" },
 ];
-const tabs = computed(() => TABS.filter((tab) => !tab.tvOnly || (props.variant === "sidebar" && store.isTv)));
+const tabs = computed(() =>
+  TABS.filter((tab) => (!tab.tvOnly || (props.variant === "sidebar" && store.isTv)) && (!tab.desktopOnly || (store.isDesktop && !store.isTv))),
+);
 // Only where there is one: macOS and Windows. Armed counts as on: after a
 // reboot the block is up before the setting is read.
 const killSwitch = computed(() => {
@@ -41,7 +40,7 @@ const killSwitch = computed(() => {
 
 <template>
   <nav :data-nav-rail="variant === 'sidebar' || undefined" :aria-label="t('nav.label')" class="nav" :class="variant">
-    <div v-if="variant === 'sidebar'" class="brand" @click="secret">
+    <div v-if="variant === 'sidebar'" class="brand">
       <img :src="logo" alt="" draggable="false" />
       <span>UniRay</span>
     </div>

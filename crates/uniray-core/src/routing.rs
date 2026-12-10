@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use serde_json::{json, Value};
 
 use crate::config::{TAG_BLOCK, TAG_DIRECT, TAG_PROXY};
-use crate::model::{RouteAction, Rule, RuleAction, RuleKind, Settings};
+use crate::model::{RouteAction, Rule, RuleAction, RuleKind, ServiceAction, Settings};
 
 const RU_DOMAINS: [&str; 4] = ["geosite:category-ru", "domain:ru", "domain:su", "domain:xn--p1ai"];
 
@@ -17,7 +17,8 @@ fn outbound(action: RouteAction) -> &'static str {
     }
 }
 
-/// User rules first (they win), then the three categories of the routes:
+/// User rules first (they win), then the ready services of the custom
+/// profile, then the three categories of the routes:
 /// local, RU, and everything else as the last, catch-all rule. A category
 /// that goes where the rest of the internet goes needs no rule of its own.
 pub fn rules(settings: &Settings) -> Vec<Value> {
@@ -46,6 +47,23 @@ pub fn rules_to(settings: &Settings, nodes: &HashMap<String, String>) -> Vec<Val
 
     if settings.block_ads {
         rules.push(json!({ "domain": ["geosite:category-ads-all"], "outboundTag": TAG_BLOCK }));
+    }
+    // A service sent to the VPN goes through the server the rest of the
+    // internet's VPN goes through (the main one, unless a target is set).
+    let service_proxy = proxy_tag(&settings.route_targets.global);
+    for (service, action) in settings.services() {
+        let tag = match action {
+            ServiceAction::Direct => TAG_DIRECT,
+            ServiceAction::Block => TAG_BLOCK,
+            // `Default` never gets here (`services::chosen` skips it).
+            ServiceAction::Proxy | ServiceAction::Default => service_proxy.as_str(),
+        };
+        if !service.domains.is_empty() {
+            rules.push(json!({ "domain": service.domains, "outboundTag": tag }));
+        }
+        if !service.ips.is_empty() {
+            rules.push(json!({ "ip": service.ips, "outboundTag": tag }));
+        }
     }
     let routes = settings.routes();
     let targets = &settings.route_targets;
@@ -91,6 +109,14 @@ pub fn dns_split(settings: &Settings) -> DnsSplit {
         rules.clone().filter(|rule| rule.action == action).map(|rule| domain_matcher(&rule.value)).collect()
     };
     let mut split = DnsSplit { direct: by(RuleAction::Direct), proxy: by(RuleAction::Proxy), ..Default::default() };
+    for (service, action) in settings.services() {
+        let domains = service.domains.iter().map(|domain| domain.to_string());
+        match action {
+            ServiceAction::Direct => split.direct.extend(domains),
+            ServiceAction::Proxy => split.proxy.extend(domains),
+            ServiceAction::Block | ServiceAction::Default => {}
+        }
+    }
     let routes = settings.routes();
     split.direct_by_default = routes.global == RouteAction::Direct;
     let ru = || RU_DOMAINS.iter().map(|domain| domain.to_string());
@@ -169,6 +195,65 @@ mod tests {
         blocked.enabled = false;
         settings.custom_rules[0] = blocked;
         assert_eq!(rules(&settings).len(), 5);
+    }
+
+    fn with_services(routes: &[(&str, ServiceAction)]) -> Settings {
+        Settings {
+            routing_preset: RoutingPreset::Custom,
+            custom_routes: Routes { local: RouteAction::Direct, ru: RouteAction::Direct, global: RouteAction::Proxy },
+            service_routes: routes.iter().map(|(id, action)| (id.to_string(), *action)).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn services_without_a_choice_add_nothing() {
+        let custom = rules(&with_services(&[("steam", ServiceAction::Default)]));
+        let plain = rules(&Settings { routing_preset: RoutingPreset::BypassRu, ..Default::default() });
+        assert_eq!(custom, plain);
+    }
+
+    #[test]
+    fn chosen_services_go_after_user_rules_and_before_the_categories() {
+        let mut settings = with_services(&[("telegram", ServiceAction::Proxy), ("steam", ServiceAction::Direct)]);
+        settings.custom_rules = vec![rule(RuleKind::Domain, "ads.example.com", RuleAction::Block)];
+        settings.block_ads = true;
+        let built = rules(&settings);
+        assert_eq!(built[0], json!({ "domain": ["domain:ads.example.com"], "outboundTag": "block" }));
+        assert_eq!(built[1], json!({ "domain": ["geosite:category-ads-all"], "outboundTag": "block" }));
+        // Catalog order: telegram before steam; telegram has domains and ips.
+        assert_eq!(built[2], json!({ "domain": ["geosite:telegram"], "outboundTag": "proxy" }));
+        assert_eq!(built[3], json!({ "ip": ["geoip:telegram"], "outboundTag": "proxy" }));
+        assert_eq!(built[4], json!({ "domain": ["geosite:steam"], "outboundTag": "direct" }));
+        assert_eq!(built[5], json!({ "domain": ["geosite:private"], "outboundTag": "direct" }));
+        assert_eq!(built.last().unwrap(), &json!({ "ip": ["geoip:ru"], "outboundTag": "direct" }));
+    }
+
+    #[test]
+    fn google_blocked_keeps_youtube_and_gemini_on_the_proxy() {
+        let built = rules(&with_services(&[("google", ServiceAction::Block)]));
+        let youtube = built.iter().position(|rule| rule["domain"] == json!(["geosite:youtube"])).unwrap();
+        let google = built.iter().position(|rule| rule["domain"] == json!(["geosite:google"])).unwrap();
+        assert_eq!(built[youtube]["outboundTag"], "proxy");
+        assert!(youtube < google, "the narrow rule must come first");
+        assert_eq!(built[google]["outboundTag"], "block");
+    }
+
+    #[test]
+    fn a_template_ignores_the_services() {
+        let mut settings = with_services(&[("steam", ServiceAction::Direct)]);
+        settings.routing_preset = RoutingPreset::BypassRu;
+        assert_eq!(rules(&settings), rules(&Settings { routing_preset: RoutingPreset::BypassRu, ..Default::default() }));
+        assert!(!dns_split(&settings).direct.contains(&"geosite:steam".to_owned()));
+    }
+
+    #[test]
+    fn services_are_resolved_the_way_they_are_routed() {
+        let split = dns_split(&with_services(&[("steam", ServiceAction::Direct), ("discord", ServiceAction::Proxy)]));
+        assert!(split.direct.contains(&"geosite:steam".to_owned()));
+        assert!(!split.direct.contains(&"geosite:discord".to_owned()));
+        assert!(split.proxy.contains(&"geosite:discord".to_owned()));
+        assert!(split.direct.contains(&"geosite:category-ru".to_owned()));
     }
 
     #[test]

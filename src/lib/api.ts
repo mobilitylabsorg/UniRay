@@ -64,6 +64,7 @@ export interface Routes {
   ru: RouteAction;
   global: RouteAction;
 }
+export type ServiceAction = "default" | "proxy" | "direct" | "block";
 export type RuleKind = "domain" | "ip";
 export type RuleAction = "proxy" | "direct" | "block";
 export type PerAppMode = "off" | "allow" | "disallow";
@@ -104,6 +105,8 @@ export interface Settings {
   advancedNodes: boolean;
   routeTargets: RouteTargets;
   customRules: Rule[];
+  /** Service id (`src/lib/services.ts`) -> action, for the custom profile. A missing id is `default`. */
+  serviceRoutes: Record<string, ServiceAction>;
   remoteDns: string;
   directDns: string;
   /** Use the network's own (the provider's) DNS as the direct DNS. */
@@ -443,6 +446,11 @@ export const api = {
   setKeepAwake: (enabled: boolean) => invoke<{ batteryExempt: boolean }>("set_keep_awake", { enabled }),
   getLogs: () => invoke<LogLine[]>("get_logs"),
   clearLogs: () => invoke<void>("clear_logs"),
+  /** macOS menu bar panel: its window gets this height; the main window instead of it. */
+  panelHeight: (height: number) => invoke<void>("panel_height", { height }),
+  panelOpenMain: () => invoke<void>("panel_open_main"),
+  /** Desktop: the window's content gets this size (logical pixels) and stays on the screen. */
+  resizeWindow: (width: number, height: number) => invoke<void>("resize_window", { width, height }),
   exportBackup: () => invoke<string>("export_backup"),
   importBackup: (json: string, mode: "merge" | "replace") => invoke<void>("import_backup", { json, mode }),
   probeService: (url: string) => invoke<ServiceProbeResult>("probe_service", { url }),
