@@ -504,6 +504,8 @@ jobs:
         env:
           # fetch-naive.sh, should the pinned naive change.
           GITHUB_TOKEN: ${{ github.token }}
+          # Every image also with the geo databases: uniray-gateway-<arch>-geo*.
+          GEO: both
 
       - uses: actions/upload-artifact@v4
         with:

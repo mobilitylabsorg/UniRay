@@ -20,7 +20,7 @@ add_item() {
 
 start_service() {
 	local enabled root web_port web_password mixed_port tun server update_interval
-	local log_level data_dir remote_dns direct_dns send_hwid hwid device_model access_log access_lines asset_dir
+	local log_level data_dir remote_dns direct_dns send_hwid hwid device_model access_log access_lines asset_dir hot_rules
 
 	config_load "$NAME"
 	config_get_bool enabled main enabled 0
@@ -46,6 +46,7 @@ start_service() {
 	config_get device_model main device_model OpenWrt
 	config_get access_log main access_log
 	config_get access_lines main access_lines
+	config_get hot_rules main hot_rules
 	config_get asset_dir main asset_dir "$root/usr/share/xray"
 
 	mkdir -p "$data_dir"
@@ -81,6 +82,7 @@ start_service() {
 	env_opt HWID "$hwid"
 	env_opt ACCESS_LOG "$access_log"
 	env_opt ACCESS_LINES "$access_lines"
+	env_opt HOT_RULES "$hot_rules"
 	env_opt XRAY_LOCATION_ASSET "$asset_dir"
 	procd_close_instance
 }
