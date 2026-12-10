@@ -144,7 +144,7 @@ lxc.environment.runtime: WEB_PASSWORD=...
 
 - `GOMEMLIMIT` и `GOGC` в образе рассчитаны на роутер с 64 МБ (40 МиБ и 50): на сервере их стоит поднять, иначе сборщик мусора зря тратит процессор.
 - Значения пишутся без кавычек: LXC оставляет их в строке.
-- `lxc.environment.runtime` есть в LXC от Proxmox; в обычном LXC (Debian, Ubuntu, Incus не через Proxmox) тот же смысл у `lxc.environment`. Там же нужны `lxc.include = /usr/share/lxc/config/common.conf` (или хотя бы `lxc.mount.auto = proc:rw sys:rw` и `lxc.autodev = 1`): шаблон держит пустые `/proc`, `/sys`, `/dev`. Проверено на обычном LXC 6.0 (Debian) для amd64 и arm64.
+- `lxc.environment.runtime` есть в LXC от Proxmox; в обычном LXC (без Proxmox) тот же смысл у `lxc.environment`. Там же нужен `lxc.include = /usr/share/lxc/config/common.conf` (монтирует `/proc`, `/sys`, `/dev`: в шаблоне они пустые), без него шлюз не стартует. Проверено на обычном LXC 6.0 (Debian) для amd64 и arm64.
 - DNS: если `/etc/resolv.conf` в контейнере пуст, шлюз берёт DNS-сервером шлюз по умолчанию (`192.168.88.1`). Свой сервер — файлом `/etc/resolv.conf` в контейнере (`pct mount 113`).
 - `firewall=0`: firewall Proxmox не должен мешать пересылке чужого трафика через контейнер.
 - Proxmox 9.1+ при создании из шаблона может сам прописать `entrypoint: /usr/bin/uniray-gateway` и `lxc.environment.runtime` — это то же самое.
