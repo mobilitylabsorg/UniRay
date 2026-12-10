@@ -5,6 +5,7 @@ import { useI18n } from "vue-i18n";
 import AppIcon from "../components/AppIcon.vue";
 import PresetCards from "../components/PresetCards.vue";
 import CorpNetworks from "../components/CorpNetworks.vue";
+import ModalSheet from "../components/ModalSheet.vue";
 import NodeTargetSelect from "../components/NodeTargetSelect.vue";
 import SegmentedControl from "../components/SegmentedControl.vue";
 import ToggleSwitch from "../components/ToggleSwitch.vue";
@@ -48,6 +49,38 @@ function choose(category: keyof Routes, action: RouteAction) {
 // belong to the custom profile, so the first choice switches to it, keeping
 // the three groups as they are.
 const serviceCategory = ref<ServiceCategory>("video");
+
+// The 18+ tab opens after the user says they are of age; asked once on this
+// device.
+const ADULT_KEY = "uniray.adult";
+function adultStored(): boolean {
+  try {
+    return localStorage.getItem(ADULT_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+const adultOk = ref(adultStored());
+const askAdult = ref(false);
+
+function openCategory(category: ServiceCategory) {
+  if (category === "adult" && !adultOk.value) {
+    askAdult.value = true;
+    return;
+  }
+  serviceCategory.value = category;
+}
+
+function confirmAdult() {
+  adultOk.value = true;
+  askAdult.value = false;
+  try {
+    localStorage.setItem(ADULT_KEY, "1");
+  } catch {
+    // Without storage the answer lasts until the app is closed.
+  }
+  serviceCategory.value = "adult";
+}
 const serviceRoutes = computed(() => store.settings?.serviceRoutes ?? {});
 const chosen = computed(() => chosenServices(serviceRoutes.value));
 const servicesShown = computed(() => SERVICES.filter((service) => service.category === serviceCategory.value));
@@ -172,7 +205,7 @@ function move(index: number, by: number) {
             type="button"
             role="tab"
             :aria-selected="serviceCategory === category"
-            @click="serviceCategory = category"
+            @click="openCategory(category)"
           >
             {{ t(`routing.serviceCategories.${category}`) }}<span v-if="chosenIn(category)" class="svc-n">{{ chosenIn(category) }}</span>
           </button>
@@ -193,6 +226,16 @@ function move(index: number, by: number) {
         <p class="svc-hint">{{ t("routing.servicesHint") }}</p>
       </div>
     </details>
+
+    <Transition name="sheet">
+      <ModalSheet v-if="askAdult" :title="t('routing.adultTitle')" @close="askAdult = false">
+        <p class="text-sm leading-relaxed">{{ t("routing.adultText") }}</p>
+        <div class="mt-4 flex flex-wrap justify-end gap-2">
+          <button type="button" class="btn btn-quiet" @click="askAdult = false">{{ t("routing.adultNo") }}</button>
+          <button type="button" class="btn btn-primary" @click="confirmAdult">{{ t("routing.adultYes") }}</button>
+        </div>
+      </ModalSheet>
+    </Transition>
 
     <section class="result" aria-live="polite">
       <h2>{{ t("routing.summaryTitle") }}</h2>

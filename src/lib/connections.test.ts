@@ -26,6 +26,18 @@ describe("parseAccess", () => {
     });
   });
 
+  it("reads a plain-HTTP proxy request, logged as a URL", () => {
+    expect(parseAccess("from 127.0.0.1:33524 accepted http://Example.com/ [mixed >> proxy]")).toEqual({
+      source: "127.0.0.1",
+      network: "tcp",
+      host: "example.com",
+      port: 80,
+      outbound: "proxy",
+    });
+    expect(parseAccess("from 127.0.0.1:1 accepted http://a.example:8080/x?y=1 [mixed -> direct]")?.port).toBe(8080);
+    expect(parseAccess("from 127.0.0.1:1 accepted garbage [mixed -> direct]")).toBeNull();
+  });
+
   it("skips what is not an accepted connection", () => {
     expect(parseAccess("from 1.2.3.4:5 rejected  proxy/vless: bad user")).toBeNull();
     expect(parseAccess("sample log line")).toBeNull();

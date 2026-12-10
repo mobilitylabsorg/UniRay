@@ -44,18 +44,27 @@ function splitPort(value: string): [string, number] | null {
   return host ? [host, port] : null;
 }
 
+/** The target of a plain-HTTP proxy request, which xray logs as a URL. */
+function splitUrl(value: string): [string, number] | null {
+  const match = /^(https?):\/\/(\[[^\]]+\]|[^/:?#]+)(?::(\d+))?/i.exec(value);
+  if (!match) return null;
+  const port = match[3] ? Number(match[3]) : match[1].toLowerCase() === "https" ? 443 : 80;
+  const host = match[2].replace(/^\[|\]$/g, "");
+  return host && port <= 65535 ? [host, port] : null;
+}
+
 export function parseAccess(text: string): AccessEntry | null {
-  const match = /^from (?:(?:tcp|udp):)?(\S+) accepted (?:\/\/)?(tcp|udp):(\S+) \[([^\]]*)\]/.exec(text.trim());
+  const match = /^from (?:(?:tcp|udp):)?(\S+) accepted (?:(?:\/\/)?(tcp|udp):)?(\S+) \[([^\]]*)\]/.exec(text.trim());
   if (!match) return null;
   const source = splitPort(match[1]);
-  const target = splitPort(match[3]);
+  const target = match[2] ? splitPort(match[3]) : splitUrl(match[3]);
   if (!target) return null;
   // `inbound -> outbound`, or `inbound >> outbound` when a balancer picked it.
   const outbound = match[4].split(/\s(?:->|>>)\s/).pop()?.trim() ?? "";
   if (!outbound) return null;
   return {
     source: source ? source[0] : match[1],
-    network: match[2] as "tcp" | "udp",
+    network: (match[2] ?? "tcp") as "tcp" | "udp",
     host: target[0].toLowerCase(),
     port: target[1],
     outbound,
