@@ -80,9 +80,15 @@ pub fn last_problem(logs: &VecDeque<LogLine>, mark: u64) -> Option<String> {
     recent()
         .find(|line| line.level == "error")
         .or_else(|| recent().find(|line| line.level == "warning"))
-        // A connection the core accepted explains nothing about its end.
-        .or_else(|| recent().find(|line| line.level != "access"))
+        // A connection the core accepted explains nothing about its end, and
+        // neither does the engine turning the app's own readiness probe away.
+        .or_else(|| recent().find(|line| line.level != "access" && !line.text.ends_with(": not Xray")))
         .map(|line| line.text.clone())
+}
+
+/// The last error in a core log file's text, as the journal would show it.
+pub fn last_error_line(text: &str) -> Option<String> {
+    text.lines().rev().map(|line| parse(line.trim_end())).find(|(level, _)| *level == "error").map(|(_, text)| text.to_owned())
 }
 
 /// Splits an Xray log line into level and message, dropping the timestamp:
@@ -268,5 +274,20 @@ mod tests {
         assert_eq!(last_problem(&logs, 1).as_deref(), Some("started"));
         assert_eq!(last_problem(&logs, 2), None);
         assert_eq!(last_problem(&VecDeque::new(), 0), None);
+        // The readiness probe the engine turns away is not why the core stopped.
+        let logs: VecDeque<LogLine> =
+            [line(1, "info", "engine: refused a connection from 127.0.0.1:5: not Xray")].into();
+        assert_eq!(last_problem(&logs, 1), None);
+    }
+
+    #[test]
+    fn the_core_logs_last_error_is_found_in_the_file() {
+        let text = "uniray-helper: TUN DNS ready\n2026/12/10 04:00:01 [Info] engine: refused a connection from 127.0.0.1:5: not Xray\n\
+            Failed to start: infra/conf/serial: failed to add system route 224.0.0.0/4: file exists\n";
+        assert_eq!(
+            last_error_line(text).as_deref(),
+            Some("Failed to start: infra/conf/serial: failed to add system route 224.0.0.0/4: file exists")
+        );
+        assert_eq!(last_error_line("all well\n"), None);
     }
 }
