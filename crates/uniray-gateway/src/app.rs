@@ -18,6 +18,7 @@ use uniray_core::hwid::{self, Device};
 use uniray_core::model::{new_id, Mode, RoutingPreset, Rule, RuleAction, RuleKind, Server, ServerSource, ServiceAction, Settings, Subscription};
 use uniray_core::{links, subscription};
 
+use crate::auth::{self, Auth};
 use crate::catalog::{self, Geo};
 use crate::connections;
 use crate::engine::{self, Engine};
@@ -116,6 +117,8 @@ pub struct App {
     access: Mutex<VecDeque<(u64, String)>>,
     /// Which geo databases Xray has; services made of them need them.
     pub geo: Geo,
+    /// The page's password.
+    pub auth: Auth,
     /// Counts the changes of the rules, to restart the core once after a row of them.
     apply_gen: AtomicU64,
     /// False from a change of the rules until the restart that applies it.
@@ -143,6 +146,7 @@ impl App {
             .and_then(|name| state.servers.iter().find(|server| &server.name == name))
             .map(|server| server.id.clone());
         let geo = Geo::detect(&options.xray, options.asset_dir.as_deref());
+        let auth = Auth::new(options.web_password.clone(), &options.data_dir);
         let app = Self {
             options,
             device,
@@ -151,6 +155,7 @@ impl App {
             logs: Mutex::new(VecDeque::new()),
             access: Mutex::new(VecDeque::new()),
             geo,
+            auth,
             apply_gen: AtomicU64::new(0),
             applied: AtomicBool::new(true),
             uplink,
@@ -591,7 +596,11 @@ impl App {
         let state = self.state.lock().unwrap();
         json!({
             "services": catalog::view(&state.services, self.geo),
-            "geo": { "site": self.geo.site, "ip": self.geo.ip },
+            "geo": {
+                "site": self.geo.site,
+                "ip": self.geo.ip,
+                "dir": Geo::dir(&self.options.xray, self.options.asset_dir.as_deref()),
+            },
             "applying": self.applying(),
         })
     }
@@ -789,6 +798,15 @@ impl App {
             "tun": self.options.tun,
             "rules": state.rules.len(),
             "accessLog": self.options.access_log,
+            "auth": {
+                "mode": match self.auth.mode() {
+                    auth::Mode::Env => "env",
+                    auth::Mode::Stored => "stored",
+                    auth::Mode::Open => "open",
+                },
+                "banner": self.auth.banner(),
+                "persistent": self.auth.persistent(),
+            },
             "mixedPort": self.options.mixed_port,
             "version": env!("CARGO_PKG_VERSION"),
         })

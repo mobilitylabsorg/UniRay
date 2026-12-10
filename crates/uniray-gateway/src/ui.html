@@ -74,12 +74,36 @@
   .chips button[aria-selected="true"] { background: var(--accent); color: var(--accent-ink); }
   .note { padding: 8px 4px; font-size: 12px; color: var(--muted); }
   .warn-box { background: var(--raised); border-radius: 10px; padding: 8px 12px; font-size: 13px; margin: 8px 0; }
+  .banner { background: var(--danger-soft); border: 1px solid var(--danger); border-radius: 12px; padding: 10px 14px; margin: 0 0 14px; font-size: 14px; }
+  .banner.ok { background: var(--accent-soft); border-color: var(--accent); }
+  .banner strong { display: block; margin-bottom: 2px; }
+  .banner .actions { margin-top: 8px; }
+  .secret { display: block; margin: 8px 0; padding: 8px 10px; background: var(--surface); border-radius: 8px; font-size: 16px; user-select: all; word-break: break-all; }
   [hidden] { display: none !important; }
 </style>
 </head>
 <body>
 <main>
   <h1><span aria-hidden="true">🍕</span> UniRay Gateway</h1>
+
+  <section class="banner" id="auth-banner" hidden>
+    <strong id="auth-title"></strong>
+    <span id="auth-text"></span>
+    <div class="actions">
+      <button class="primary" id="auth-set"></button>
+      <button id="auth-dismiss"></button>
+    </div>
+  </section>
+  <section class="banner ok" id="auth-done" hidden>
+    <strong id="auth-done-title"></strong>
+    <span id="auth-done-text"></span>
+    <code class="secret mono" id="auth-secret"></code>
+    <div class="muted" id="auth-done-note"></div>
+    <div class="actions">
+      <button id="auth-copy"></button>
+      <button class="primary" id="auth-saved"></button>
+    </div>
+  </section>
 
   <section class="card status" id="status" aria-live="polite">
     <div class="status-line"><span class="dot"></span><span id="status-text"></span></div>
@@ -145,8 +169,15 @@ const T = ru ? {
   ruleSaved: (h, a) => `${h}: ${a}`, applying: "Применяется…",
   cats: { video: "Видео", social: "Соцсети", ai: "ИИ", tools: "Прочее", game: "Игры", adult: "18+" }, adultAll: "Вся категория 18+",
   svcHint: "«Авто» — сервис идёт так же, как весь остальной трафик (через VPN). Свои правила со страницы «Подключения» важнее. Ядро перезапускается на пару секунд после выбора.",
-  noGeo: "Базы geosite.dat и geoip.dat не установлены (в образе их нет, чтобы он помещался в роутер): работают только сервисы с обычными доменами, остальные недоступны. См. README.",
-  unavailable: "нужна geosite/geoip",
+  noGeo: dir => `Базы geosite.dat и geoip.dat не установлены, поэтому работают только сервисы с обычными доменами, остальные недоступны. Чтобы включить все, поставьте сборку «-geo» (файлы uniray-gateway-<архитектура>-geo… вместо uniray-gateway-<архитектура>…: для роутеров с достаточной памятью и контейнеров; на слабых роутерах лучше сборка без баз) или положите обе базы в ${dir || "каталог рядом с xray"} и перезапустите шлюз. См. README.`,
+  unavailable: "нужна сборка с базами (-geo)",
+  authTitle: "Страница открыта всем в сети — задайте пароль",
+  authText: "Пока пароля нет, любой, кто подключён к вашей сети, может менять сервер и правила. Мы придумаем стойкий пароль и покажем его один раз.",
+  authSet: "Задать пароль", authDismiss: "Не напоминать", authConfirm: "Задать пароль страницы? Он будет показан один раз; после этого браузер будет спрашивать его при входе (имя пользователя любое).",
+  authDoneTitle: "Пароль задан. Запишите его сейчас",
+  authDoneText: "Он больше нигде не покажется (шлюз хранит только хэш). Имя пользователя при входе — любое.",
+  authCopy: "Копировать", authCopied: "Скопировано", authSaved: "Я записал, войти",
+  authVolatile: "Внимание: каталог DATA_DIR не подключён, пароль пропадёт при перезапуске, и страница снова станет открытой.",
   adultAsk: "В этом разделе — сайты с контентом для взрослых. Открывая его, вы подтверждаете, что вам исполнилось 18 лет и что просмотр таких материалов разрешён законами вашей страны. Продолжить?",
 } : {
   stopped: "Stopped", starting: "Starting…", running: "Connected", failed: "Error",
@@ -165,8 +196,15 @@ const T = ru ? {
   ruleSaved: (h, a) => `${h}: ${a}`, applying: "Applying…",
   cats: { video: "Video", social: "Social", ai: "AI", tools: "Tools", game: "Games", adult: "18+" }, adultAll: "The whole 18+ category",
   svcHint: "\"Auto\" means the service goes like the rest of the traffic (through the VPN). Your own rules from the Connections page win. The core restarts for a couple of seconds after a choice.",
-  noGeo: "geosite.dat and geoip.dat are not installed (the image leaves them out to fit a router): only services made of plain domains work, the others are unavailable. See the README.",
-  unavailable: "needs geosite/geoip",
+  noGeo: dir => `geosite.dat and geoip.dat are not installed, so only services made of plain domains work and the others are unavailable. To enable all of them install the "-geo" build (uniray-gateway-<arch>-geo... instead of uniray-gateway-<arch>...: for routers with enough memory and for containers; on weak routers the build without the databases is the better choice) or put both files in ${dir || "the directory next to xray"} and restart the gateway. See the README.`,
+  unavailable: "needs the -geo build",
+  authTitle: "This page is open to everyone on the network: set a password",
+  authText: "Without a password anyone connected to your network can change the server and the rules. We will make a strong password and show it once.",
+  authSet: "Set a password", authDismiss: "Don't remind me", authConfirm: "Set the page password? It is shown once; after that the browser asks for it at sign-in (any user name).",
+  authDoneTitle: "Password set. Write it down now",
+  authDoneText: "It is not shown anywhere again (the gateway keeps only a hash). Any user name works at sign-in.",
+  authCopy: "Copy", authCopied: "Copied", authSaved: "I saved it, sign in",
+  authVolatile: "Note: DATA_DIR is not mounted, so the password is lost on restart and the page opens up again.",
   adultAsk: "This section lists adult sites. By opening it you confirm that you are at least 18 and that viewing such material is legal where you live. Continue?",
 };
 document.documentElement.lang = ru ? "ru" : "en";
@@ -191,6 +229,8 @@ const duration = s => {
 };
 
 async function api(path, body) {
+  // The new password is on screen: a request now would make the browser ask for it.
+  if (showingPassword) throw new Error("paused");
   const response = await fetch(path, body === undefined ? {} : {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   });
@@ -238,9 +278,51 @@ function render(state) {
   $("ping").disabled = state.pinging || !state.servers.length;
   $("restart").textContent = T.restart;
 
+  renderAuth(state.auth);
   renderGroups(state);
   $("footer").textContent = `v${state.version} · ${state.tun ? T.gateway + " · " : ""}${T.proxy(state.mixedPort)} · HWID ${state.hwid}`;
 }
+
+// ---- the page's password -------------------------------------------------
+
+let showingPassword = false; // the new password is on screen: keep it there
+
+function renderAuth(auth) {
+  $("auth-banner").hidden = showingPassword || !(auth && auth.banner);
+  $("auth-done").hidden = !showingPassword;
+}
+
+async function setPassword() {
+  if (!confirm(T.authConfirm)) return;
+  try {
+    const data = await api("/api/password", { action: "generate" });
+    showingPassword = true;
+    $("auth-secret").textContent = data.password;
+    $("auth-done-note").textContent = data.persistent ? "" : T.authVolatile;
+    renderAuth(last && last.auth);
+  } catch (err) { alert(err.message); }
+}
+
+async function dismissAuth() {
+  try { await api("/api/password", { action: "dismiss" }); } catch (err) { alert(err.message); }
+  refresh();
+}
+
+$("auth-title").textContent = T.authTitle;
+$("auth-text").textContent = T.authText + " ";
+$("auth-set").textContent = T.authSet;
+$("auth-dismiss").textContent = T.authDismiss;
+$("auth-done-title").textContent = T.authDoneTitle;
+$("auth-done-text").textContent = T.authDoneText;
+$("auth-copy").textContent = T.authCopy;
+$("auth-saved").textContent = T.authSaved;
+$("auth-set").addEventListener("click", setPassword);
+$("auth-dismiss").addEventListener("click", dismissAuth);
+$("auth-copy").addEventListener("click", async () => {
+  try { await navigator.clipboard.writeText($("auth-secret").textContent); $("auth-copy").textContent = T.authCopied; } catch { /* select it by hand */ }
+});
+// The browser asks for the new password on the next request.
+$("auth-saved").addEventListener("click", () => { showingPassword = false; $("auth-secret").textContent = ""; location.reload(); });
 
 function renderGroups(state) {
   const groups = $("groups");
@@ -410,7 +492,7 @@ function renderServices() {
   const data = services;
   if (!data) return;
   $("svc-geo").hidden = data.geo.site && data.geo.ip;
-  $("svc-geo").textContent = T.noGeo;
+  $("svc-geo").textContent = T.noGeo(data.geo.dir);
   $("svc-hint").textContent = T.svcHint + (data.applying ? `  ${T.applying}` : "");
 
   const cats = $("svc-cats");

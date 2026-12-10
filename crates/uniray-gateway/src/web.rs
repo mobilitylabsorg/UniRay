@@ -12,12 +12,16 @@
 //! POST /api/rule      {"host": "...", "action": "proxy"|"direct"|"block"|"default"}
 //! GET  /api/services  the services catalog with the choices made
 //! POST /api/service   {"id": "...", "action": "default"|"proxy"|"direct"|"block"}
+//! POST /api/password  {"action": "generate"|"dismiss"}
 //! ```
 //!
-//! Everything, the page included, is behind `WEB_PASSWORD` when it is set.
+//! Everything, the page included, is behind the password when there is one:
+//! `WEB_PASSWORD`, or the one generated from the page (see `auth.rs`).
 //! The POSTs also have to be JSON: a page on another site cannot send that
 //! to the gateway (the browser asks first, and the gateway never agrees), so
-//! it cannot change the routing with the browser's saved login either.
+//! it cannot change the routing with the browser's saved login either. As a
+//! second lock a POST that names its origin (`Origin`, `Sec-Fetch-Site`) has
+//! to come from the page's own site; that is what guards setting the password.
 
 use std::io::Read;
 use std::thread;
@@ -51,6 +55,10 @@ fn handle(app: &'static App, mut request: Request) {
     let path = request.url().split('?').next().unwrap_or("/").to_owned();
     if method == Method::Post && !is_json(&request) {
         let _ = request.respond(Response::from_string("expected application/json").with_status_code(415));
+        return;
+    }
+    if method == Method::Post && !same_origin(&request) {
+        let _ = request.respond(Response::from_string("cross-site request").with_status_code(403));
         return;
     }
     let response = match (method, path.as_str()) {
@@ -105,6 +113,17 @@ fn handle(app: &'static App, mut request: Request) {
             },
             None => Err("bad request".to_owned()),
         },
+        (Method::Post, "/api/password") => match read_json(&mut request) {
+            Some(body) => match body["action"].as_str() {
+                Some("generate") => app.auth.generate().map(|password| {
+                    app.log("uniray: a web password was set from the page");
+                    json!({ "password": password, "persistent": app.auth.persistent() })
+                }),
+                Some("dismiss") => app.auth.dismiss_banner().map(|()| json!({ "ok": true })),
+                _ => Err("unknown action".to_owned()),
+            },
+            None => Err("bad request".to_owned()),
+        },
         (Method::Get, "/api/logs") => Ok(json!({ "lines": app.logs.lock().unwrap().iter().collect::<Vec<_>>() })),
         _ => {
             let _ = request.respond(Response::from_string("not found").with_status_code(404));
@@ -135,15 +154,37 @@ fn is_json(request: &Request) -> bool {
         .is_some_and(|header| header.value.as_str().trim().to_ascii_lowercase().starts_with("application/json"))
 }
 
+fn header_value(request: &Request, name: &str) -> Option<String> {
+    request.headers().iter().find(|header| header.field.as_str().as_str().eq_ignore_ascii_case(name)).map(|header| header.value.as_str().trim().to_owned())
+}
+
+/// A request that says where it comes from must come from this very site:
+/// `Origin`'s host and port are the `Host` the browser asked for, and
+/// `Sec-Fetch-Site` is not `cross-site`. Tools that send neither (curl) pass.
+fn same_origin(request: &Request) -> bool {
+    if header_value(request, "Sec-Fetch-Site").is_some_and(|site| site.eq_ignore_ascii_case("cross-site")) {
+        return false;
+    }
+    origin_matches(header_value(request, "Origin").as_deref(), header_value(request, "Host").as_deref())
+}
+
+fn origin_matches(origin: Option<&str>, host: Option<&str>) -> bool {
+    let Some(origin) = origin else { return true };
+    let origin_host = origin.split_once("://").map_or(origin, |(_, rest)| rest);
+    host.is_some_and(|host| origin_host.eq_ignore_ascii_case(host))
+}
+
 fn read_json(request: &mut Request) -> Option<Value> {
     let mut body = String::new();
     request.as_reader().take(MAX_BODY).read_to_string(&mut body).ok()?;
     serde_json::from_str(&body).ok()
 }
 
-/// HTTP basic auth against `WEB_PASSWORD`; any user name is accepted.
+/// HTTP basic auth against the web password; any user name is accepted.
 fn authorized(app: &App, request: &Request) -> bool {
-    let Some(password) = &app.options.web_password else { return true };
+    if !app.auth.needs_login() {
+        return true;
+    }
     request
         .headers()
         .iter()
@@ -151,11 +192,7 @@ fn authorized(app: &App, request: &Request) -> bool {
         .and_then(|header| header.value.as_str().strip_prefix("Basic ").map(str::to_owned))
         .and_then(|encoded| decode_base64(encoded.trim()))
         .and_then(|credentials| credentials.split_once(':').map(|(_, given)| given.to_owned()))
-        .is_some_and(|given| constant_time_eq(given.as_bytes(), password.as_bytes()))
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+        .is_some_and(|given| app.auth.check(&given))
 }
 
 fn decode_base64(input: &str) -> Option<String> {
@@ -185,8 +222,16 @@ mod tests {
         assert_eq!(decode_base64("YWRtaW46c2VjcmV0").as_deref(), Some("admin:secret"));
         assert_eq!(decode_base64("OnNlY3JldA==").as_deref(), Some(":secret"));
         assert_eq!(decode_base64("@@@"), None);
-        assert!(constant_time_eq(b"secret", b"secret"));
-        assert!(!constant_time_eq(b"secret", b"secreT"));
-        assert!(!constant_time_eq(b"secret", b"secre"));
+    }
+
+    #[test]
+    fn origin_has_to_be_the_host() {
+        assert!(origin_matches(None, Some("192.168.1.1:9090")));
+        assert!(origin_matches(Some("http://192.168.1.1:9090"), Some("192.168.1.1:9090")));
+        assert!(origin_matches(Some("http://Router.lan:9090"), Some("router.lan:9090")));
+        assert!(!origin_matches(Some("http://evil.example"), Some("192.168.1.1:9090")));
+        assert!(!origin_matches(Some("http://192.168.1.1:9091"), Some("192.168.1.1:9090")));
+        assert!(!origin_matches(Some("null"), Some("192.168.1.1:9090")));
+        assert!(!origin_matches(Some("http://192.168.1.1:9090"), None));
     }
 }

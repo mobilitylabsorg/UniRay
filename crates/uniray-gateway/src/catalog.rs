@@ -56,8 +56,12 @@ pub struct Geo {
 
 impl Geo {
     /// Where Xray looks: `XRAY_LOCATION_ASSET`, else next to the binary.
+    pub fn dir(xray: &Path, asset_dir: Option<&Path>) -> Option<std::path::PathBuf> {
+        asset_dir.map(Path::to_path_buf).or_else(|| xray.parent().map(Path::to_path_buf))
+    }
+
     pub fn detect(xray: &Path, asset_dir: Option<&Path>) -> Self {
-        let dir = asset_dir.map(Path::to_path_buf).or_else(|| xray.parent().map(Path::to_path_buf));
+        let dir = Self::dir(xray, asset_dir);
         let has = |name: &str| dir.as_ref().is_some_and(|dir| dir.join(name).is_file());
         Self { site: has("geosite.dat"), ip: has("geoip.dat") }
     }
