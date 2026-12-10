@@ -9,7 +9,9 @@
 # `/container add file=uniray-gateway-<arch>.tar ...`. linux/amd64 and
 # linux/arm64 also give build/uniray-gateway-<arch>-lxc.tar.gz, the root
 # filesystem as a template Proxmox VE creates an LXC container from (see
-# docker/gateway/README.md).
+# docker/gateway/README.md). Every platform also gives
+# build/uniray-gateway-<arch>-openwrt.tar.gz: the binaries and a procd init
+# script for running the gateway on OpenWrt itself (docker/gateway/openwrt).
 #
 # The image holds the gateway, Xray (UniRay's fork, built by build-xray.sh:
 # BBRv3 and RACK in its TUN stack), and for the servers Xray cannot run
@@ -17,6 +19,14 @@
 # naive is built against glibc, so the image gets the few glibc libraries it
 # needs, taken from Debian's image of the same platform. NAIVE=0 leaves naive
 # and glibc out (a smaller image without Naive servers).
+#
+# GEO picks the variants: 0 (default) builds without the geo databases, 1 only
+# with them, both builds each artifact twice. A "-geo" variant carries
+# geosite.dat and geoip.dat (the Xray release's, as the desktop app bundles:
+# see fetch-xray.sh) in /usr/share/xray, for the page's "Services" tab. Xray
+# parses them at start and holds what it needs in memory: for a router with
+# 64 MB or less take the variant without. The name says which one it is:
+# uniray-gateway-<arch>-geo[-lowmem|-lxc|-openwrt].
 #
 # Needs docker (with buildx), Go 1.25+ (the engine), cargo-zigbuild
 # (`cargo install cargo-zigbuild`), Zig (`pip install ziglang` or a system
@@ -83,6 +93,47 @@ make_lxc() {
   echo "build-gateway: $out ($(ls -lh "$out" | awk '{print $5}'))"
 }
 
+# The binaries and the procd init script for OpenWrt (docker/gateway/openwrt),
+# with the geo databases when the rootfs has them (usr/share/xray):
+# no naive and glibc (OpenWrt is musl; Naive servers need a container), no CA
+# bundle (the ca-bundle package has it). Unpacked at / it puts the files under
+# /opt/uniray; the init script and the settings file are installed from there.
+make_openwrt() {
+  local rootfs=$1 out=$2 hot=${3:-1}
+  local stage="$rootfs-openwrt"
+  rm -rf "$stage"
+  mkdir -p "$stage/opt/uniray/usr/bin"
+  for bin in uniray-gateway xray uniray-engine; do
+    install -m 755 "$rootfs/usr/bin/$bin" "$stage/opt/uniray/usr/bin/$bin"
+  done
+  if [[ -d "$rootfs/usr/share/xray" ]]; then
+    mkdir -p "$stage/opt/uniray/usr/share"
+    cp -a "$rootfs/usr/share/xray" "$stage/opt/uniray/usr/share/xray"
+  fi
+  install -m 755 "$root/docker/gateway/openwrt/files/uniray-gateway.init" "$stage/opt/uniray/uniray-gateway.init"
+  install -m 600 "$root/docker/gateway/openwrt/files/uniray-gateway.config" "$stage/opt/uniray/uniray-gateway.config"
+  # Small routers: rules are applied by restarting Xray, not through its API,
+  # whose helper process takes ~30 MB for a moment.
+  if [[ "$hot" == 0 ]]; then
+    sed -i "s/^\t#option hot_rules '1'$/\toption hot_rules '0'/" "$stage/opt/uniray/uniray-gateway.config"
+    grep -q "^.option hot_rules '0'" "$stage/opt/uniray/uniray-gateway.config"
+  fi
+  tar -C "$stage" --owner=0 --group=0 --numeric-owner -czf "$out" .
+  rm -rf "$stage"
+  echo "build-gateway: $out ($(ls -lh "$out" | awk '{print $5}'))"
+}
+
+case "${GEO:-0}" in
+  0) geos=(0) ;;
+  1) geos=(1) ;;
+  both) geos=(0 1) ;;
+  *) echo "build-gateway: GEO is 0, 1 or both" >&2; exit 1 ;;
+esac
+geo_dir="$root/build/cache/geo"
+if [[ " ${geos[*]} " == *" 1 "* ]]; then
+  GEO_ONLY_DIR="$geo_dir" "$root/scripts/fetch-xray.sh"
+fi
+
 platforms=("$@")
 [[ ${#platforms[@]} -eq 0 ]] && platforms=(linux/arm/v7)
 
@@ -105,7 +156,7 @@ for platform in "${platforms[@]}"; do
   mkdir -p "$rootfs/usr/bin" "$rootfs/etc/ssl/certs" "$rootfs/data" "$rootfs/tmp"
   chmod 1777 "$rootfs/tmp"
   install -m 755 "$root/target/$target/release/uniray-gateway" "$rootfs/usr/bin/uniray-gateway"
-  # Only the core: without split routing the geo databases are not needed.
+  # Only the core; the geo databases are added per variant (GEO, above).
   "$root/scripts/build-xray.sh" "$target" "$rootfs/usr/bin/xray"
   # Xray verifies TLS (DoH, servers with security "tls") against these roots;
   # it has none built in.
@@ -121,23 +172,39 @@ for platform in "${platforms[@]}"; do
   for variant in default lowmem; do
     if [[ "$variant" == lowmem ]]; then
       ENGINE_LOWMEM=1 "$root/scripts/build-engine.sh" "$target" "$rootfs/usr/bin/uniray-engine"
-      out="$root/build/uniray-gateway-$arch-lowmem.tar" tag=lowmem
+      suffix=-lowmem tag=lowmem hot=0
     else
       ENGINE_LOWMEM="" "$root/scripts/build-engine.sh" "$target" "$rootfs/usr/bin/uniray-engine"
-      out="$root/build/uniray-gateway-$arch.tar" tag=latest
+      suffix="" tag=latest hot=1
     fi
-    docker buildx build \
-      --platform "$platform" \
-      --build-context rootfs="$rootfs" \
-      -f "$root/docker/gateway/Dockerfile" \
-      -t "uniray-gateway:$tag" \
-      -o "type=docker,dest=$out" \
-      "$root/docker/gateway"
-    # The file's size: du shows the blocks it takes, which a compressing
-    # filesystem (ZFS, as on the CI runner) makes far smaller.
-    echo "build-gateway: $out ($(ls -lh "$out" | awk '{print $5}'))"
-    if [[ "$variant" == default && ( "$arch" == amd64 || "$arch" == arm64 ) ]]; then
-      make_lxc "$rootfs" "$root/build/uniray-gateway-$arch-lxc.tar.gz"
-    fi
+    for geo in "${geos[@]}"; do
+      rm -rf "$rootfs/usr/share/xray"
+      name="$arch" gtag="$tag"
+      if [[ "$geo" == 1 ]]; then
+        mkdir -p "$rootfs/usr/share/xray"
+        install -m 644 "$geo_dir/geoip.dat" "$geo_dir/geosite.dat" "$rootfs/usr/share/xray/"
+        name="$arch-geo" gtag="$tag-geo"
+      fi
+      out="$root/build/uniray-gateway-$name$suffix.tar"
+      docker buildx build \
+        --platform "$platform" \
+        --build-context rootfs="$rootfs" \
+        --build-arg HOT_RULES="$hot" \
+        -f "$root/docker/gateway/Dockerfile" \
+        -t "uniray-gateway:$gtag" \
+        -o "type=docker,dest=$out" \
+        "$root/docker/gateway"
+      # The file's size: du shows the blocks it takes, which a compressing
+      # filesystem (ZFS, as on the CI runner) makes far smaller.
+      echo "build-gateway: $out ($(ls -lh "$out" | awk '{print $5}'))"
+      if [[ "$variant" == default && ( "$arch" == amd64 || "$arch" == arm64 ) ]]; then
+        make_lxc "$rootfs" "$root/build/uniray-gateway-$name-lxc.tar.gz"
+      fi
+      # armv7 routers are the small ones: their archive takes the lowmem engine.
+      if [[ ( "$variant" == default && "$arch" != armv7 ) || ( "$variant" == lowmem && "$arch" == armv7 ) ]]; then
+        make_openwrt "$rootfs" "$root/build/uniray-gateway-$name-openwrt.tar.gz" "$hot"
+      fi
+    done
   done
+  rm -rf "$rootfs/usr/share/xray"
 done

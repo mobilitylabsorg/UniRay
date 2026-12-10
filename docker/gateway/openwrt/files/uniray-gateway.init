@@ -1,0 +1,92 @@
+#!/bin/sh /etc/rc.common
+# procd init script for uniray-gateway on OpenWrt. Settings come from
+# /etc/config/uniray-gateway and are passed to the gateway as the environment
+# variables documented in docker/gateway/README.md.
+
+START=95
+STOP=10
+USE_PROCD=1
+
+NAME=uniray-gateway
+
+# Appends KEY=value to the instance environment unless the value is empty.
+env_opt() {
+	[ -n "$2" ] && procd_append_param env "$1=$2"
+}
+
+add_item() {
+	items="${items:+$items }$1"
+}
+
+start_service() {
+	local enabled root web_port web_password mixed_port tun server update_interval
+	local log_level data_dir remote_dns direct_dns send_hwid hwid device_model access_log access_lines asset_dir hot_rules
+
+	config_load "$NAME"
+	config_get_bool enabled main enabled 0
+	[ "$enabled" = 1 ] || return 0
+
+	config_get root main root /opt/uniray
+	[ -x "$root/usr/bin/uniray-gateway" ] || {
+		logger -t "$NAME" "$root/usr/bin/uniray-gateway not found: see docker/gateway/openwrt/README.md"
+		return 1
+	}
+	config_get web_port main web_port
+	config_get web_password main web_password
+	config_get mixed_port main mixed_port
+	config_get tun main tun 1
+	config_get server main server
+	config_get update_interval main update_interval
+	config_get log_level main log_level
+	config_get data_dir main data_dir /etc/uniray-gateway
+	config_get remote_dns main remote_dns
+	config_get direct_dns main direct_dns
+	config_get send_hwid main send_hwid
+	config_get hwid main hwid
+	config_get device_model main device_model OpenWrt
+	config_get access_log main access_log
+	config_get access_lines main access_lines
+	config_get hot_rules main hot_rules
+	config_get asset_dir main asset_dir "$root/usr/share/xray"
+
+	mkdir -p "$data_dir"
+	chmod 700 "$data_dir"
+
+	procd_open_instance
+	procd_set_param command "$root/usr/bin/uniray-gateway"
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_set_param env \
+		"XRAY_BIN=$root/usr/bin/xray" \
+		"ENGINE_BIN=$root/usr/bin/uniray-engine" \
+		"NAIVE_BIN=$root/usr/bin/naive" \
+		"DATA_DIR=$data_dir" \
+		"TUN=$tun" \
+		"DEVICE_MODEL=$device_model"
+	local items=""
+	config_list_foreach main sub add_item
+	env_opt SUB "$items"
+	items=""
+	config_list_foreach main srv add_item
+	env_opt SRV "$items"
+	env_opt WEB_PORT "$web_port"
+	env_opt WEB_PASSWORD "$web_password"
+	env_opt MIXED_PORT "$mixed_port"
+	env_opt SERVER "$server"
+	env_opt UPDATE_INTERVAL "$update_interval"
+	env_opt LOG_LEVEL "$log_level"
+	env_opt REMOTE_DNS "$remote_dns"
+	env_opt DIRECT_DNS "$direct_dns"
+	env_opt SEND_HWID "$send_hwid"
+	env_opt HWID "$hwid"
+	env_opt ACCESS_LOG "$access_log"
+	env_opt ACCESS_LINES "$access_lines"
+	env_opt HOT_RULES "$hot_rules"
+	env_opt XRAY_LOCATION_ASSET "$asset_dir"
+	procd_close_instance
+}
+
+service_triggers() {
+	procd_add_reload_trigger "$NAME"
+}

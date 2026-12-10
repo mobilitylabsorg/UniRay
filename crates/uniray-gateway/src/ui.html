@@ -52,11 +52,58 @@
   .good { color: var(--accent); } .slow { color: var(--warn); } .bad { color: var(--danger); }
   pre { margin: 0; padding: 12px; max-height: 320px; overflow: auto; font-size: 11px; line-height: 1.5; white-space: pre-wrap; word-break: break-all; }
   details summary { cursor: pointer; padding: 12px 16px; color: var(--muted); }
+  .tabs { display: flex; gap: 4px; margin: 20px 0 4px; padding: 4px; background: var(--raised); border-radius: 12px; }
+  .tabs button { flex: 1; background: none; padding: 8px 6px; }
+  .tabs button[aria-selected="true"] { background: var(--surface); box-shadow: 0 1px 2px rgba(0,0,0,.12); font-weight: 600; }
+  .seg { display: inline-flex; flex: none; background: var(--raised); border-radius: 10px; padding: 2px; gap: 2px; }
+  .seg button { padding: 5px 10px; font-size: 13px; background: none; border-radius: 8px; }
+  .seg button[aria-pressed="true"] { background: var(--surface); box-shadow: 0 1px 2px rgba(0,0,0,.15); font-weight: 600; }
+  .seg button[aria-pressed="true"].t-proxy { color: var(--accent); }
+  .seg button[aria-pressed="true"].t-block { color: var(--danger); }
+  .row { display: flex; align-items: center; gap: 8px 12px; padding: 10px 16px; flex-wrap: wrap; }
+  .row-text { flex: 1; min-width: 0; }
+  .row-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row-meta { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--muted); }
+  .tag { font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: 999px; background: var(--raised); color: var(--muted); margin-left: 6px; vertical-align: 1px; }
+  .tag.proxy { background: var(--accent-soft); color: var(--accent); }
+  .tag.block { background: var(--danger-soft); color: var(--danger); }
+  .tag.rule { color: var(--ink); }
+  input[type="search"] { width: 100%; font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 9px 12px; margin-top: 12px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0 8px; }
+  .chips button { padding: 6px 12px; border-radius: 999px; font-size: 13px; }
+  .chips button[aria-selected="true"] { background: var(--accent); color: var(--accent-ink); }
+  .note { padding: 8px 4px; font-size: 12px; color: var(--muted); }
+  .warn-box { background: var(--raised); border-radius: 10px; padding: 8px 12px; font-size: 13px; margin: 8px 0; }
+  .banner { background: var(--danger-soft); border: 1px solid var(--danger); border-radius: 12px; padding: 10px 14px; margin: 0 0 14px; font-size: 14px; }
+  .banner.ok { background: var(--accent-soft); border-color: var(--accent); }
+  .banner strong { display: block; margin-bottom: 2px; }
+  .banner .actions { margin-top: 8px; }
+  .secret { display: block; margin: 8px 0; padding: 8px 10px; background: var(--surface); border-radius: 8px; font-size: 16px; user-select: all; word-break: break-all; }
+  [hidden] { display: none !important; }
 </style>
 </head>
 <body>
 <main>
   <h1><span aria-hidden="true">🍕</span> UniRay Gateway</h1>
+
+  <section class="banner" id="auth-banner" hidden>
+    <strong id="auth-title"></strong>
+    <span id="auth-text"></span>
+    <div class="actions">
+      <button class="primary" id="auth-set"></button>
+      <button id="auth-dismiss"></button>
+    </div>
+  </section>
+  <section class="banner ok" id="auth-done" hidden>
+    <strong id="auth-done-title"></strong>
+    <span id="auth-done-text"></span>
+    <code class="secret mono" id="auth-secret"></code>
+    <div class="muted" id="auth-done-note"></div>
+    <div class="actions">
+      <button id="auth-copy"></button>
+      <button class="primary" id="auth-saved"></button>
+    </div>
+  </section>
 
   <section class="card status" id="status" aria-live="polite">
     <div class="status-line"><span class="dot"></span><span id="status-text"></span></div>
@@ -70,13 +117,35 @@
     </div>
   </section>
 
-  <div id="groups"></div>
+  <div class="tabs" role="tablist">
+    <button role="tab" id="tab-servers" aria-selected="true"></button>
+    <button role="tab" id="tab-connections" aria-selected="false"></button>
+    <button role="tab" id="tab-services" aria-selected="false"></button>
+  </div>
 
-  <h2 id="logs-title"></h2>
-  <details class="card" id="logs">
-    <summary id="logs-summary"></summary>
-    <pre id="logs-text" class="mono"></pre>
-  </details>
+  <div id="page-servers">
+    <div id="groups"></div>
+
+    <h2 id="logs-title"></h2>
+    <details class="card" id="logs">
+      <summary id="logs-summary"></summary>
+      <pre id="logs-text" class="mono"></pre>
+    </details>
+  </div>
+
+  <div id="page-connections" hidden>
+    <input type="search" id="conn-search" spellcheck="false" autocapitalize="off">
+    <div class="note" id="conn-count"></div>
+    <div id="conn-list"></div>
+    <p class="note" id="conn-hint"></p>
+  </div>
+
+  <div id="page-services" hidden>
+    <div class="warn-box" id="svc-geo" hidden></div>
+    <div class="chips" id="svc-cats" role="tablist"></div>
+    <div id="svc-list"></div>
+    <p class="note" id="svc-hint"></p>
+  </div>
 
   <p class="muted mono" id="footer"></p>
 </main>
@@ -90,6 +159,28 @@ const T = ru ? {
   traffic: (d, u) => `↓ ${d}   ↑ ${u}`, used: (u, t) => t ? `${u} из ${t}` : `${u}, без лимита`,
   until: d => `до ${d}`, updated: d => `обновлено ${d}`, timeout: "нет ответа", logs: "Журнал", showLogs: "Показать журнал",
   uptime: "работает", proxy: p => `прокси :${p}`, gateway: "шлюз TUN",
+  tabServers: "Серверы", tabConnections: "Подключения", tabServices: "Сервисы",
+  search: "Адрес или устройство", count: n => `адресов: ${n}`, times: n => `${n}×`, hasRule: "есть правило",
+  connEmpty: "Подключений пока нет", connOffline: "Когда шлюз подключится, подключения появятся здесь",
+  connOff: "Журнал подключений выключен (ACCESS_LOG=0)", noMatch: "Ничего не найдено",
+  connHint: "Список строится по журналу ядра: недавние подключения, а не только открытые. Он хранится в памяти роутера и пропадает при перезапуске. Выбор создаёт правило.",
+  route: { proxy: "VPN", direct: "напрямую", block: "блок", corp: "рабочая сеть", other: "другое" },
+  act: { direct: "Напрямую", proxy: "VPN", block: "Блок", default: "Авто" },
+  ruleSaved: (h, a) => `${h}: ${a}`, applying: "Применяется…",
+  cats: { video: "Видео", social: "Соцсети", ai: "ИИ", tools: "Прочее", game: "Игры", adult: "18+" }, adultAll: "Вся категория 18+",
+  svcHint: "«Авто» — сервис идёт так же, как весь остальной трафик (через VPN). Свои правила со страницы «Подключения» важнее.",
+  noGeo: dir => `Базы geosite.dat и geoip.dat не установлены, поэтому работают только сервисы с обычными доменами, остальные недоступны. Чтобы включить все, поставьте сборку «-geo» (файлы uniray-gateway-<архитектура>-geo… вместо uniray-gateway-<архитектура>…: для роутеров с достаточной памятью и контейнеров; на слабых роутерах лучше сборка без баз) или положите обе базы в ${dir || "каталог рядом с xray"} и перезапустите шлюз. См. README.`,
+  unavailable: "нужна сборка с базами (-geo)",
+  applyHot: "Выбор применяется сразу, без перерыва; новые подключения идут уже по нему. Исключение: выбор «Напрямую» для домена меняет DNS, и тогда ядро перезапускается, а сеть прервётся на 2–3 секунды.",
+  applyRestart: "После выбора ядро перезапускается: сеть прервётся на 2–3 секунды (серия нажатий подряд даёт один перезапуск).",
+  authTitle: "Страница открыта всем в сети — задайте пароль",
+  authText: "Пока пароля нет, любой, кто подключён к вашей сети, может менять сервер и правила. Мы придумаем стойкий пароль и покажем его один раз.",
+  authSet: "Задать пароль", authDismiss: "Не напоминать", authConfirm: "Задать пароль страницы? Он будет показан один раз; после этого браузер будет спрашивать его при входе (имя пользователя любое).",
+  authDoneTitle: "Пароль задан. Запишите его сейчас",
+  authDoneText: "Он больше нигде не покажется (шлюз хранит только хэш). Имя пользователя при входе — любое.",
+  authCopy: "Копировать", authCopied: "Скопировано", authSaved: "Я записал, войти",
+  authVolatile: "Внимание: каталог DATA_DIR не подключён, пароль пропадёт при перезапуске, и страница снова станет открытой.",
+  adultAsk: "В этом разделе — сайты с контентом для взрослых. Открывая его, вы подтверждаете, что вам исполнилось 18 лет и что просмотр таких материалов разрешён законами вашей страны. Продолжить?",
 } : {
   stopped: "Stopped", starting: "Starting…", running: "Connected", failed: "Error",
   update: "Update subscription", updating: "Updating…", ping: "Ping", pinging: "Pinging…", restart: "Restart",
@@ -97,6 +188,28 @@ const T = ru ? {
   traffic: (d, u) => `↓ ${d}   ↑ ${u}`, used: (u, t) => t ? `${u} of ${t}` : `${u}, unlimited`,
   until: d => `until ${d}`, updated: d => `updated ${d}`, timeout: "no reply", logs: "Log", showLogs: "Show log",
   uptime: "up", proxy: p => `proxy :${p}`, gateway: "TUN gateway",
+  tabServers: "Servers", tabConnections: "Connections", tabServices: "Services",
+  search: "Address or device", count: n => `addresses: ${n}`, times: n => `${n}×`, hasRule: "has a rule",
+  connEmpty: "No connections yet", connOffline: "Once the gateway is connected, connections show up here",
+  connOff: "The connection log is off (ACCESS_LOG=0)", noMatch: "Nothing found",
+  connHint: "The list comes from the core's log: recent connections, not only open ones. It lives in the router's memory and is gone after a restart. A choice makes a rule.",
+  route: { proxy: "VPN", direct: "direct", block: "blocked", corp: "work network", other: "other" },
+  act: { direct: "Direct", proxy: "VPN", block: "Block", default: "Auto" },
+  ruleSaved: (h, a) => `${h}: ${a}`, applying: "Applying…",
+  cats: { video: "Video", social: "Social", ai: "AI", tools: "Tools", game: "Games", adult: "18+" }, adultAll: "The whole 18+ category",
+  svcHint: "\"Auto\" means the service goes like the rest of the traffic (through the VPN). Your own rules from the Connections page win.",
+  noGeo: dir => `geosite.dat and geoip.dat are not installed, so only services made of plain domains work and the others are unavailable. To enable all of them install the "-geo" build (uniray-gateway-<arch>-geo... instead of uniray-gateway-<arch>...: for routers with enough memory and for containers; on weak routers the build without the databases is the better choice) or put both files in ${dir || "the directory next to xray"} and restart the gateway. See the README.`,
+  unavailable: "needs the -geo build",
+  applyHot: "A choice takes effect at once, without a break; new connections follow it. The exception: \"Direct\" for a domain changes DNS, so the core restarts and the network drops for 2-3 seconds.",
+  applyRestart: "After a choice the core restarts: the network drops for 2-3 seconds (a row of clicks makes one restart).",
+  authTitle: "This page is open to everyone on the network: set a password",
+  authText: "Without a password anyone connected to your network can change the server and the rules. We will make a strong password and show it once.",
+  authSet: "Set a password", authDismiss: "Don't remind me", authConfirm: "Set the page password? It is shown once; after that the browser asks for it at sign-in (any user name).",
+  authDoneTitle: "Password set. Write it down now",
+  authDoneText: "It is not shown anywhere again (the gateway keeps only a hash). Any user name works at sign-in.",
+  authCopy: "Copy", authCopied: "Copied", authSaved: "I saved it, sign in",
+  authVolatile: "Note: DATA_DIR is not mounted, so the password is lost on restart and the page opens up again.",
+  adultAsk: "This section lists adult sites. By opening it you confirm that you are at least 18 and that viewing such material is legal where you live. Continue?",
 };
 document.documentElement.lang = ru ? "ru" : "en";
 
@@ -120,6 +233,8 @@ const duration = s => {
 };
 
 async function api(path, body) {
+  // The new password is on screen: a request now would make the browser ask for it.
+  if (showingPassword) throw new Error("paused");
   const response = await fetch(path, body === undefined ? {} : {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   });
@@ -167,9 +282,51 @@ function render(state) {
   $("ping").disabled = state.pinging || !state.servers.length;
   $("restart").textContent = T.restart;
 
+  renderAuth(state.auth);
   renderGroups(state);
   $("footer").textContent = `v${state.version} · ${state.tun ? T.gateway + " · " : ""}${T.proxy(state.mixedPort)} · HWID ${state.hwid}`;
 }
+
+// ---- the page's password -------------------------------------------------
+
+let showingPassword = false; // the new password is on screen: keep it there
+
+function renderAuth(auth) {
+  $("auth-banner").hidden = showingPassword || !(auth && auth.banner);
+  $("auth-done").hidden = !showingPassword;
+}
+
+async function setPassword() {
+  if (!confirm(T.authConfirm)) return;
+  try {
+    const data = await api("/api/password", { action: "generate" });
+    showingPassword = true;
+    $("auth-secret").textContent = data.password;
+    $("auth-done-note").textContent = data.persistent ? "" : T.authVolatile;
+    renderAuth(last && last.auth);
+  } catch (err) { alert(err.message); }
+}
+
+async function dismissAuth() {
+  try { await api("/api/password", { action: "dismiss" }); } catch (err) { alert(err.message); }
+  refresh();
+}
+
+$("auth-title").textContent = T.authTitle;
+$("auth-text").textContent = T.authText + " ";
+$("auth-set").textContent = T.authSet;
+$("auth-dismiss").textContent = T.authDismiss;
+$("auth-done-title").textContent = T.authDoneTitle;
+$("auth-done-text").textContent = T.authDoneText;
+$("auth-copy").textContent = T.authCopy;
+$("auth-saved").textContent = T.authSaved;
+$("auth-set").addEventListener("click", setPassword);
+$("auth-dismiss").addEventListener("click", dismissAuth);
+$("auth-copy").addEventListener("click", async () => {
+  try { await navigator.clipboard.writeText($("auth-secret").textContent); $("auth-copy").textContent = T.authCopied; } catch { /* select it by hand */ }
+});
+// The browser asks for the new password on the next request.
+$("auth-saved").addEventListener("click", () => { showingPassword = false; $("auth-secret").textContent = ""; location.reload(); });
 
 function renderGroups(state) {
   const groups = $("groups");
@@ -247,6 +404,156 @@ async function loadLogs() {
   } catch (err) { console.warn(err); }
 }
 
+// ---- tabs ----------------------------------------------------------------
+
+const TABS = ["servers", "connections", "services"];
+let tab = "servers";
+function showTab(name) {
+  tab = name;
+  for (const id of TABS) {
+    $(`page-${id}`).hidden = id !== name;
+    $(`tab-${id}`).setAttribute("aria-selected", String(id === name));
+  }
+  if (location.hash.slice(1) !== name) history.replaceState(null, "", `#${name}`);
+  if (name === "connections") loadConnections();
+  if (name === "services") loadServices();
+}
+for (const id of TABS) {
+  $(`tab-${id}`).textContent = T[`tab${id[0].toUpperCase()}${id.slice(1)}`];
+  $(`tab-${id}`).addEventListener("click", () => showTab(id));
+}
+
+// Whether a change reaches the core without a restart (HOT_RULES, the default).
+const applyNote = () => (last && last.hotRules === false ? T.applyRestart : T.applyHot);
+
+// Direct / VPN / Block, one of them pressed.
+function segmented(current, choices, label, onPick) {
+  const box = el("span", "seg");
+  box.setAttribute("role", "group");
+  box.setAttribute("aria-label", label);
+  for (const value of choices) {
+    const b = el("button", `t-${value}`, T.act[value]);
+    b.setAttribute("aria-pressed", String(value === current));
+    b.addEventListener("click", () => onPick(value));
+    box.append(b);
+  }
+  return box;
+}
+
+// ---- connections -----------------------------------------------------------
+
+let connections = null;
+let busy = false; // a choice is on its way: do not redraw over it
+
+function renderConnections() {
+  const list = $("conn-list");
+  list.replaceChildren();
+  const data = connections;
+  if (!data) return;
+  const q = $("conn-search").value.trim().toLowerCase();
+  const found = q ? data.connections.filter(c => c.host.includes(q) || c.sources.some(s => s.includes(q))) : data.connections;
+  $("conn-count").textContent = T.count(found.length) + (data.applying ? `  ·  ${T.applying}` : "");
+  $("conn-hint").textContent = `${T.connHint} ${applyNote()}`;
+  if (!data.connections.length || !found.length) {
+    list.append(el("p", "card sub muted", !data.enabled ? T.connOff : !data.connections.length ? (data.running ? T.connEmpty : T.connOffline) : T.noMatch));
+    return;
+  }
+  const card = el("ul", "card");
+  for (const c of found) {
+    const item = el("li", "row");
+    const text = el("span", "row-text");
+    const name = el("span", "row-name mono", c.host);
+    name.append(el("span", `tag ${c.route}`, T.route[c.route] || c.route));
+    if (c.rule) name.append(el("span", "tag rule", T.hasRule));
+    const others = c.sources.filter(s => s !== "127.0.0.1" && s !== "::1");
+    const who = (others.length ? others : c.sources).slice(0, 2).join(", ") + (others.length > 2 ? "…" : "");
+    text.append(name, el("span", "row-meta mono", `${c.network}:${c.port} · ${T.times(c.count)} · ${who} · ${new Date(c.last).toLocaleTimeString()}`));
+    // The rule of its own decides what is pressed; without one nothing is.
+    item.append(text, segmented(c.rule, ["direct", "proxy", "block"], c.host, action => chooseRule(c, action)));
+    card.append(item);
+  }
+  list.append(card);
+}
+
+async function loadConnections() {
+  if (tab !== "connections" || busy) return;
+  try { connections = await api("/api/connections"); renderConnections(); } catch (err) { console.warn(err); }
+}
+
+async function chooseRule(c, action) {
+  if (c.rule === action) action = "default"; // pressing the chosen one takes the rule away
+  busy = true;
+  try { await api("/api/rule", { host: c.host, action }); } catch (err) { alert(err.message); }
+  busy = false;
+  await loadConnections();
+  refresh();
+}
+
+// ---- services --------------------------------------------------------------
+
+let services = null;
+let category = "video";
+const adultOk = () => { try { return localStorage.getItem("uniray.adult") === "1"; } catch { return false; } };
+
+function renderServices() {
+  const data = services;
+  if (!data) return;
+  $("svc-geo").hidden = data.geo.site && data.geo.ip;
+  $("svc-geo").textContent = T.noGeo(data.geo.dir);
+  $("svc-hint").textContent = `${T.svcHint} ${applyNote()}` + (data.applying ? `  ${T.applying}` : "");
+
+  const cats = $("svc-cats");
+  cats.replaceChildren();
+  for (const id of Object.keys(T.cats)) {
+    const chosen = data.services.filter(s => s.category === id && s.action !== "default").length;
+    const b = el("button", null, T.cats[id] + (chosen ? ` ${chosen}` : ""));
+    b.setAttribute("role", "tab");
+    b.setAttribute("aria-selected", String(id === category));
+    b.addEventListener("click", () => {
+      if (id === "adult" && !adultOk()) {
+        if (!confirm(T.adultAsk)) return;
+        try { localStorage.setItem("uniray.adult", "1"); } catch { /* the answer lasts until the page is closed */ }
+      }
+      category = id;
+      renderServices();
+    });
+    cats.append(b);
+  }
+
+  const list = $("svc-list");
+  list.replaceChildren();
+  const card = el("ul", "card");
+  for (const s of data.services.filter(s => s.category === category)) {
+    const item = el("li", "row");
+    const text = el("span", "row-text");
+    text.append(el("span", "row-name", s.name || T.adultAll));
+    if (!s.usable) text.append(el("span", "row-meta", T.unavailable));
+    const seg = segmented(s.action, ["default", "direct", "proxy", "block"], s.name || T.adultAll, action => chooseService(s, action));
+    if (!s.usable) seg.querySelectorAll("button").forEach(b => { b.disabled = true; });
+    item.append(text, seg);
+    card.append(item);
+  }
+  list.append(card);
+}
+
+async function loadServices() {
+  if (tab !== "services" || busy) return;
+  try { services = await api("/api/services"); renderServices(); } catch (err) { console.warn(err); }
+}
+
+async function chooseService(s, action) {
+  busy = true;
+  try { await api("/api/service", { id: s.id, action }); } catch (err) { alert(err.message); }
+  busy = false;
+  await loadServices();
+  refresh();
+}
+
+$("conn-search").placeholder = T.search;
+$("conn-search").addEventListener("input", renderConnections);
+setInterval(loadConnections, 3000);
+setInterval(loadServices, 5000);
+
 $("update").addEventListener("click", () => action("/api/update"));
 $("ping").addEventListener("click", () => action("/api/ping"));
 $("restart").addEventListener("click", () => action("/api/restart"));
@@ -254,6 +561,7 @@ $("logs").addEventListener("toggle", loadLogs);
 $("logs-title").textContent = T.logs;
 $("logs-summary").textContent = T.showLogs;
 
+if (TABS.includes(location.hash.slice(1))) showTab(location.hash.slice(1));
 refresh();
 setInterval(refresh, 2000);
 setInterval(loadLogs, 3000);

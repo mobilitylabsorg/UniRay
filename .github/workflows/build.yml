@@ -496,13 +496,16 @@ jobs:
 
       # Images RouterOS (or Docker) imports as files: build/uniray-gateway-<arch>.tar
       # and -lowmem.tar (the engine with bounded buffers, for a 64 MB container);
-      # for amd64 and arm64 also -lxc.tar.gz, a Proxmox VE container template.
+      # for amd64 and arm64 also -lxc.tar.gz, a Proxmox VE container template;
+      # -openwrt.tar.gz, the binaries and an init script for OpenWrt itself.
       - name: Build
         run: |
           bash scripts/build-gateway.sh linux/arm/v7 linux/arm64 linux/amd64
         env:
           # fetch-naive.sh, should the pinned naive change.
           GITHUB_TOKEN: ${{ github.token }}
+          # Every image also with the geo databases: uniray-gateway-<arch>-geo*.
+          GEO: both
 
       - uses: actions/upload-artifact@v4
         with:
@@ -510,6 +513,7 @@ jobs:
           path: |
             build/uniray-gateway-*.tar
             build/uniray-gateway-*-lxc.tar.gz
+            build/uniray-gateway-*-openwrt.tar.gz
           if-no-files-found: error
           retention-days: 7
 
