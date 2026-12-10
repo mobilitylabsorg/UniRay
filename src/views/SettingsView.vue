@@ -181,6 +181,37 @@ function saveInterfaceName() {
   }
 }
 
+// Turning Advanced node settings off restarts a live connection without its
+// chain and the servers of its rules: ask first when it has any.
+const confirmNodesOff = ref(false);
+
+/** The live VPN connection goes through a chain or a rule's own server. */
+function liveConnectionUsesNodes(): boolean {
+  const settings = store.settings;
+  if (!settings?.advancedNodes || !store.vpnOn) return false;
+  const active = store.servers.find((server) => server.id === store.connection?.serverId);
+  const targets = settings.routeTargets;
+  return (
+    !!active?.detour ||
+    !!(targets.local || targets.ru || targets.global) ||
+    settings.customRules.some((rule) => rule.enabled && rule.action === "proxy" && rule.target)
+  );
+}
+
+function toggleAdvancedNodes(advancedNodes: boolean) {
+  if (!advancedNodes && liveConnectionUsesNodes()) {
+    confirmNodesOff.value = true;
+    return;
+  }
+  confirmNodesOff.value = false;
+  return save({ advancedNodes });
+}
+
+function confirmAdvancedNodesOff() {
+  confirmNodesOff.value = false;
+  return save({ advancedNodes: false });
+}
+
 function save(patch: Partial<Settings>) {
   return store.saveSettings(patch);
 }
@@ -357,9 +388,14 @@ const proxyAddress = computed(() => `socks5://127.0.0.1:${store.settings?.mixedP
                 :id="id"
                 :model-value="store.settings.advancedNodes"
                 :label="t('settings.advancedNodes')"
-                @update:model-value="(advancedNodes: boolean) => save({ advancedNodes })"
+                @update:model-value="toggleAdvancedNodes"
               />
             </SettingRow>
+            <div v-if="confirmNodesOff" class="flex flex-wrap items-center gap-2 px-4 py-3 text-sm" role="alert">
+              <span class="min-w-0 flex-1 basis-60">{{ t("settings.advancedNodesOffConfirm") }}</span>
+              <button type="button" class="btn btn-quiet btn-sm" @click="confirmNodesOff = false">{{ t("common.cancel") }}</button>
+              <button type="button" class="btn btn-sm" @click="confirmAdvancedNodesOff">{{ t("settings.advancedNodesOffAction") }}</button>
+            </div>
             <SettingRow v-slot="{ id }" :label="t('settings.autoFailover')" :hint="t('settings.autoFailoverHint')">
               <ToggleSwitch
                 :id="id"
