@@ -621,6 +621,11 @@ fn the_tun_leaves_the_engine_servers_address_out() {
     let covered = |ip: &str| routes.iter().any(|route| crate::routes::covers(route, ip.parse().unwrap()));
     assert!(!covered("203.0.113.9"), "the engine's server goes the system's way");
     assert!(covered("203.0.113.8") && covered("1.1.1.1") && covered("2606:4700::1111"));
+    // The local link's multicast and broadcast stay with the system's own
+    // routes: Xray cannot add `224.0.0.0/4` where the OS has it already.
+    assert!(!covered("224.0.0.251") && !covered("239.255.255.250") && !covered("255.255.255.255") && !covered("ff02::fb"));
+    assert!(covered("223.255.255.255") && covered("fe80::1"));
+    assert!(!routes.iter().any(|route| matches!(route.as_str(), "224.0.0.0/4" | "255.255.255.255/32" | "ff00::/8")));
     assert_eq!(tunnel_routes(None), ["0.0.0.0/0", "::/0"]);
 }
 
