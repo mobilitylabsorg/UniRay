@@ -866,7 +866,7 @@ async fn tcp_delays_past_kill_switch(app: &AppHandle, servers: &[Server], on_res
                 "inbounds": [{ "listen": "127.0.0.1", "port": port, "protocol": "socks", "settings": { "udp": false } }],
                 "outbounds": [{ "protocol": "freedom" }],
             });
-            ProbeCore::start(app, config, "", true).await.map(|(core, exited)| (core, exited, port))
+            ProbeCore::start(app, config, &format!("probe-tcp-{port}.json"), true).await.map(|(core, exited)| (core, exited, port))
         }
         Err(err) => Err(err),
     };
