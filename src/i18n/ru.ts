@@ -379,6 +379,8 @@ export default {
     autoRecoverHint: "Перезапуск туннеля при зависании или сбое сети",
     advancedNodes: "Расширенная настройка узлов",
     advancedNodesHint: "Правка серверов, цепочки прокси, свой сервер для категории маршрута",
+    advancedNodesOffConfirm: "Подключение будет перезапущено без цепочки и серверов правил. Всё равно выключить?",
+    advancedNodesOffAction: "Выключить",
     tcpFastOpen: "TCP Fast Open (TFO)",
     tcpFastOpenHint: "Выключите, если оператор сбрасывает данные в SYN",
     allowInsecure: "Небезопасный TLS (Allow Insecure)",

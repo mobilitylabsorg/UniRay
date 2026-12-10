@@ -381,6 +381,8 @@ const en: typeof ru = {
     autoRecoverHint: "Restart the tunnel when it stalls or the network resets",
     advancedNodes: "Advanced node settings",
     advancedNodesHint: "Edit servers, proxy chains, a server per routing category",
+    advancedNodesOffConfirm: "The connection will be restarted without its chain and the servers of its rules. Turn off anyway?",
+    advancedNodesOffAction: "Turn off",
     tcpFastOpen: "TCP Fast Open (TFO)",
     tcpFastOpenHint: "Turn off if the carrier drops data in SYN",
     allowInsecure: "Allow Insecure TLS",
