@@ -323,6 +323,7 @@ pub fn live_corps(app: &AppHandle) -> Vec<String> {
 /// The main switch: the selected server with the corporate networks set to
 /// come with the VPN and those up already, replacing any running connection.
 pub async fn connect(app: &AppHandle) -> CmdResult<()> {
+    crate::failover::reset();
     let mut corps = live_corps(app);
     {
         let state = app.state::<App>();
@@ -362,7 +363,12 @@ async fn start(app: &AppHandle, with_server: bool, corps: Vec<String>) -> CmdRes
         let store = state.store.lock().unwrap();
         // Networks deleted meanwhile are left out.
         let corps: Vec<String> = corps.into_iter().filter(|id| store.data.corps.iter().any(|corp| &corp.id == id)).collect();
-        (store.selected_server().cloned(), store.data.settings.clone(), corps)
+        // Auto-failover runs the connection on another server than the saved
+        // choice, which stays the user's (see `failover`).
+        let server = crate::failover::active_override()
+            .and_then(|id| store.data.servers.iter().find(|server| server.id == id).cloned())
+            .or_else(|| store.selected_server().cloned());
+        (server, store.data.settings.clone(), corps)
     };
 
     // The Kill Switch blocks ordinary DNS once it is armed, and the new
@@ -446,6 +452,7 @@ async fn start(app: &AppHandle, with_server: bool, corps: Vec<String>) -> CmdRes
 }
 
 pub async fn disconnect(app: &AppHandle) {
+    crate::failover::reset();
     let state = app.state::<App>();
     let mut running = state.running.lock().await;
     crate::monitor::stop(app);
@@ -520,6 +527,7 @@ pub(crate) async fn on_run_end(app: &AppHandle, generation: u64, end: RunEnd) {
         return;
     };
     let log_mark = stopped.log_mark;
+    crate::failover::reset();
     crate::monitor::stop(app);
     let teardown = stopped.stop(app).await;
     let error = match end {
