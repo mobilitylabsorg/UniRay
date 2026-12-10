@@ -151,7 +151,34 @@ fn custom_rule(rule: &Rule, proxy_tag: &str) -> Value {
 /// (a trailing `/`), with `/` as the separator, as Windows paths are written
 /// by Xray itself (`C:/Program Files/App/app.exe`).
 pub(crate) fn process_matcher(value: &str) -> String {
-    value.trim().replace('\\', "/")
+    let value = value.trim();
+    #[cfg(windows)]
+    let value = &on_disk_case(value);
+    value.replace('\\', "/")
+}
+
+/// Xray compares a path with the one Windows reports for the process
+/// (`C:\Windows\System32\curl.exe`, the case of the file on disk), and
+/// case-sensitively, while the rule's path may come from anywhere
+/// (`C:\WINDOWS\system32\curl.exe` from WMI, or typed by hand). A path that
+/// exists is rewritten as the disk spells it; any other value stays as it is.
+#[cfg(windows)]
+fn on_disk_case(value: &str) -> String {
+    let folder = value.ends_with(['\\', '/']);
+    if !folder && !value.contains(['\\', '/']) {
+        return value.to_owned();
+    }
+    match std::fs::canonicalize(value) {
+        Ok(path) => {
+            let path = path.to_string_lossy();
+            if path.starts_with(r"\\?\UNC\") {
+                return value.to_owned();
+            }
+            let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
+            if folder && !path.ends_with('\\') { format!("{path}\\") } else { path.to_owned() }
+        }
+        Err(_) => value.to_owned(),
+    }
 }
 
 /// A bare `example.com` means the domain and its subdomains; Xray would read
