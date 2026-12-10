@@ -4,12 +4,12 @@
 
 | Способ | Что получается |
 | --- | --- |
-| **Шлюз на самом роутере** (архив `uniray-gateway-<arch>-openwrt.tar.gz`, init-скрипт procd) | Роутер и сети за ним идут через VPN. Подходит для OpenWrt 22.03+ с fw4/nftables. Ниже. |
+| **Шлюз на самом роутере** (архив `uniray-gateway-<arch>-openwrt.tar.gz`, init-скрипт procd) | Роутер и сети за ним идут через VPN. Подходит для OpenWrt 22.03+ с fw4/nftables, `opkg` (до 24.10) и `apk` (25.12+). Ниже. |
 | **Контейнер Docker** (пакеты `dockerd`, `docker`) | Образ из [README шлюза](../README.md) как на MikroTik: свой адрес в сети, устройства направляются в него политикой маршрутизации (`pbr` или `ip rule`). Не проверялось. |
 
 ## Какой архив
 
-| Архитектура роутера (`uname -m` / `opkg print-architecture`) | Архив |
+| Архитектура роутера (`uname -m` / `opkg print-architecture` / `apk --print-arch`) | Архив |
 | --- | --- |
 | `x86_64` | `uniray-gateway-amd64-openwrt.tar.gz` |
 | `aarch64_*` (mediatek filogic, rockchip, mvebu cortexa72, bcm27xx) | `uniray-gateway-arm64-openwrt.tar.gz` |
@@ -24,7 +24,10 @@ MIPS и другие архитектуры не собираются (см. т�
 Файлы лежат в `/opt/uniray` (можно примонтировать туда USB-диск или поставить симлинк: на флеше роутера 45 МБ могут не поместиться). Сертификаты берутся у системы.
 
 ```sh
-opkg update && opkg install ca-bundle kmod-tun   # OpenWrt 24.10+: apk add ca-bundle kmod-tun
+# OpenWrt 24.10 и старше (менеджер пакетов opkg):
+opkg update && opkg install ca-bundle kmod-tun
+# OpenWrt 25.12 и новее (apk вместо opkg):
+apk update && apk add ca-bundle kmod-tun
 # архив скопируйте на роутер (scp -O), затем:
 tar -xzf /tmp/uniray-gateway-amd64-openwrt.tar.gz -C /
 cp /opt/uniray/uniray-gateway.init /etc/init.d/uniray-gateway
@@ -67,14 +70,14 @@ uci commit firewall
 
 Маскарад (`masq`) не нужен: Xray завершает соединения сам.
 
-Проверено (OpenWrt 23.05.5, x86-64, настоящие procd, netifd и fw4 в контейнере Docker): устройство из LAN через такой роутер ходит через VPN, пока шлюз работает; без зоны соединения получают отказ.
+Проверено: OpenWrt 23.05.5 (x86-64, procd, netifd и fw4 в контейнере Docker), **24.10.8 (opkg) и 25.12.6 (apk)** (x86-64, виртуальная машина под KVM). Установка по этой инструкции, устройство из LAN ходит через VPN, пока шлюз работает (без зоны соединения получают отказ), шлюз поднимается сам после перезагрузки, правила со страницы «Подключения» действуют, удаление по инструкции ниже убирает всё.
 
 ## Что учесть
 
 - **Kill switch нет.** Пока шлюз остановлен или не поднял туннель, трафик роутера и LAN идёт по обычному маршруту, мимо VPN. Нужна строгая блокировка: правило фаервола `lan -> wan` отключите, оставив только `lan -> uniray`.
 - **Весь трафик роутера тоже идёт в VPN**, включая запросы dnsmasq к публичным DNS. Серверы из `/etc/resolv.conf` шлюз исключает из туннеля только если это не `127.0.0.1`. Если у роутера dnsmasq, а VPN-сервер задан именем, а не адресом, укажите в `direct_dns` адрес DNS провайдера или используйте сервер по IP. Для адресов проверено только это.
 - **Раздельной маршрутизации нет**, как и в контейнере. Нужны исключения (устройства мимо VPN) — policy routing (`pbr`, `ip rule`) и режим `option tun 'false'` с прокси.
-- Обновление: распаковать новый архив поверх, `service uniray-gateway restart`. Настройки в `/etc/config` сохраняются.
+- Обновление: распаковать новый архив поверх, `service uniray-gateway restart`. Настройки в `/etc/config` сохраняются. Если места на флеше впритык (образ x86 даёт корневой раздел 100 МБ), распаковка поверх работающих файлов может упереться в `No space left on device`: остановите службу и удалите старые файлы (`service uniray-gateway stop; rm -rf /opt/uniray/usr`), затем распакуйте архив.
 - Удаление: `service uniray-gateway stop; service uniray-gateway disable; rm -rf /opt/uniray /etc/init.d/uniray-gateway /etc/config/uniray-gateway`.
   Остаются выбор сервера, подписка и правила (`/etc/uniray-gateway`, `rm -rf /etc/uniray-gateway`, если они не нужны) и зона фаервола `uniray` с пересылкой `lan -> uniray`:
   ```sh
