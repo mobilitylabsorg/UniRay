@@ -40,13 +40,16 @@ export function installWindowFit(router: Router, desktop: () => boolean) {
     grown = plan.grown;
     if (!plan.size) return;
     const mine = grown;
+    // A small screen gives less than asked for, and not at once (the window
+    // is fitted to the screen after the resize): what the window became is
+    // what "nobody touched it" is compared with.
+    const settle = () => {
+      if (mine && grown === mine) mine.to = { width: window.innerWidth, height: window.innerHeight };
+    };
     void api
       .resizeWindow(plan.size.width, plan.size.height)
-      .then(() => new Promise((resolve) => setTimeout(resolve, 200)))
       .then(() => {
-        // A small screen gives less than asked for: what the window became is
-        // what "nobody touched it" is compared with.
-        if (mine && grown === mine) mine.to = { width: window.innerWidth, height: window.innerHeight };
+        for (const delay of [200, 600, 1500]) setTimeout(settle, delay);
       })
       .catch(() => {});
   });
