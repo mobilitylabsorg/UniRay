@@ -236,3 +236,14 @@ fn recovery_clears_the_active_override() {
     assert_eq!(f.on_recover_test(s(180), true), Action::Switch("a".into()));
     assert_eq!(f.active(), None);
 }
+
+#[test]
+fn servers_tried_earlier_are_candidates_again_when_nobody_is_left() {
+    let servers = vec![server("a", None, None, false), server("b", None, None, false)];
+    let mut f = Failover::new();
+    fail_three(&mut f, 0);
+    f.switch_to(s(60), "a", Some("b".into()));
+    assert_eq!(f.next_blind(&servers, "b"), None);
+    assert_eq!(f.switch_to(s(120), "b", None), Action::NoCandidates);
+    assert_eq!(f.next_blind(&servers, "b").as_deref(), Some("a"));
+}
