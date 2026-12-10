@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -37,6 +38,7 @@ pub fn run(uid: libc::uid_t, anchor: &str) -> io::Result<()> {
     // now, before any user is logged in; first thing, since every
     // millisecond until then the network is open.
     crate::kill_switch::restore_after_boot();
+    thread::spawn(sweep_orphans);
     let helper = std::env::current_exe()?;
     let bin = helper
         .parent()
@@ -189,7 +191,11 @@ impl Service {
             .arg("-")
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
-            .stderr(log);
+            .stderr(log)
+            // Its own process group, led by the worker: the engines and their
+            // children (uniray-ovpn) stay in it, and the group is swept when
+            // the run ends, however it ends. See `supervise`.
+            .process_group(0);
         if let Some(policy) = policy {
             worker
                 .arg("--kill-switch")
@@ -279,7 +285,12 @@ impl Drop for ConfigFiles {
     }
 }
 
+/// How long the worker gets to stop Xray and the engines and put the system's
+/// DNS back, once asked. The app waits ten seconds for it.
+const WORKER_GRACE: Duration = Duration::from_secs(9);
+
 fn supervise(mut child: Child, peer: &mut UnixStream) -> io::Result<()> {
+    let group = child.id() as libc::pid_t;
     let result = (|| {
         protocol::send(peer, &Response::Started(child.id()))?;
         peer.set_read_timeout(Some(Duration::from_millis(250)))?;
@@ -303,16 +314,91 @@ fn supervise(mut child: Child, peer: &mut UnixStream) -> io::Result<()> {
     if matches!(child.try_wait(), Ok(None)) {
         // SAFETY: this is our unreaped child and the worker handles SIGTERM.
         unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-        let deadline = Instant::now() + Duration::from_secs(25);
+        let deadline = Instant::now() + WORKER_GRACE;
         while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(50));
         }
-        if matches!(child.try_wait(), Ok(None)) {
-            let _ = child.kill();
-            let _ = child.wait();
+    }
+    // Whether the worker ended by itself or had to be killed, nothing of its
+    // run is left: a uniray-ovpn that ignored the stop, an engine, Xray. The
+    // group outlives its leader, so this reaches the orphans too.
+    reap(&mut child, group);
+    result
+}
+
+/// SIGKILL to the whole process group of a worker, then reaps the worker. The
+/// system's DNS goes back to what it was if the worker could not do it: a
+/// worker that is killed does not.
+fn reap(child: &mut Child, group: libc::pid_t) {
+    // SAFETY: killpg to a group this daemon created; ESRCH (nothing left) is the usual answer.
+    unsafe { libc::killpg(group, libc::SIGKILL) };
+    let _ = child.wait();
+    restore_dns();
+}
+
+fn restore_dns() {
+    let state = Path::new(protocol::SUPPORT).join("run").join("worker.dns");
+    crate::unix::system_dns::restore(&state);
+}
+
+/// The (pid, process group, is a worker) of every process in a `ps -axo
+/// pid=,ppid=,pgid=,comm=` listing that belongs to an installed copy of the
+/// app and has no parent but launchd, `ours` (the daemon itself) excepted.
+fn orphans_in(listing: &str, ours: u32) -> Vec<(libc::pid_t, libc::pid_t, bool)> {
+    let prefix = format!("{}/app-", protocol::SUPPORT);
+    listing
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let (pid, ppid, pgid): (libc::pid_t, libc::pid_t, libc::pid_t) =
+                (fields.next()?.parse().ok()?, fields.next()?.parse().ok()?, fields.next()?.parse().ok()?);
+            let mut path = line;
+            for _ in 0..3 {
+                path = path.trim_start();
+                path = &path[path.find(char::is_whitespace)?..];
+            }
+            let path = path.trim();
+            let name = Path::new(path).file_name()?.to_str()?;
+            let installed = path.starts_with(&prefix)
+                && matches!(name, "uniray-helper" | "uniray-xray" | "uniray-engine" | "uniray-ovpn" | "uniray-naive" | "uniray-cp");
+            (installed && ppid == 1 && pid as u32 != ours).then_some((pid, pgid, name == "uniray-helper"))
+        })
+        .collect()
+}
+
+/// What a worker of an earlier daemon left behind, when that daemon was
+/// killed or restarted: workers and engines with no parent but launchd, from
+/// the installed copies of the app. They get a chance to stop on SIGTERM (the
+/// worker puts the DNS back), then SIGKILL, group and all.
+fn sweep_orphans() {
+    let Ok(listing) = Command::new("/bin/ps").args(["-axo", "pid=,ppid=,pgid=,comm="]).output() else { return };
+    let orphans = orphans_in(&String::from_utf8_lossy(&listing.stdout), std::process::id());
+    if orphans.is_empty() {
+        return;
+    }
+    eprintln!("uniray-helper: {} stopping {} process(es) left by an earlier service", crate::kill_switch::stamp(), orphans.len());
+    for (pid, _, worker) in &orphans {
+        if *worker {
+            // SAFETY: a signal to a process found a moment ago; at worst it has gone.
+            unsafe { libc::kill(*pid, libc::SIGTERM) };
         }
     }
-    result
+    let deadline = Instant::now() + WORKER_GRACE;
+    while Instant::now() < deadline
+        && orphans.iter().any(|(pid, _, worker)| *worker && unsafe { libc::kill(*pid, 0) } == 0)
+    {
+        thread::sleep(Duration::from_millis(100));
+    }
+    for (pid, pgid, _) in &orphans {
+        // SAFETY: as above; the group of a worker holds its engines.
+        unsafe {
+            if *pgid == *pid {
+                libc::killpg(*pgid, libc::SIGKILL);
+            }
+            libc::kill(*pid, libc::SIGKILL);
+        }
+    }
+    restore_dns();
 }
 
 #[cfg(test)]
@@ -394,6 +480,22 @@ mod tests {
         daemon.join().unwrap();
         fs::remove_file(&socket).unwrap();
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_orphans_of_the_installed_app_are_swept() {
+        let app = "/Library/Application Support/UniRay/app-0123";
+        let listing = format!(
+            "    1     0     1 /sbin/launchd\n  \
+             100     1   100 {app}/Contents/MacOS/uniray-helper\n  \
+             101   100   100 {app}/Contents/MacOS/uniray-xray\n\
+             200     1   100 {app}/Contents/MacOS/uniray-ovpn\n\
+             201     1   201 {app}/Contents/MacOS/uniray-helper\n\
+             300     1   300 /usr/local/bin/uniray-ovpn\n\
+             301     1   301 /Applications/UniRay.app/Contents/MacOS/uniray-xray\n"
+        );
+        // 100 is the daemon itself; 101 has a parent; 300 and 301 are not the installed copy.
+        assert_eq!(orphans_in(&listing, 100), [(200, 100, false), (201, 201, true)]);
     }
 
     #[test]

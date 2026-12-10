@@ -33,7 +33,10 @@
 //     reconnecting
 //     error <message>      fatal: it exits after this
 //   The log goes to stderr.
-// - It exits when stdin closes: the engine is gone.
+// - It exits when stdin closes: the engine is gone. It does not depend on the
+//   core to wind down: a few seconds after stdin closes, or at once on SIGTERM,
+//   the process ends however the core is doing, so that no stale client is left
+//   to fight the next one for the server's session.
 //
 // The core asks for a TUN through TunBuilderBase (USE_TUN_BUILDER, as on
 // Android and iOS); tun_builder_establish hands it the packet socket, which
@@ -53,6 +56,8 @@
 #endif
 
 #include <atomic>
+#include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
@@ -483,6 +488,13 @@ int main(int argc, char *argv[])
 {
     std::string config_path, server, port, proto, otp_mode;
     int packet_fd = -1, packet_port = 0;
+#if !defined(_WIN32)
+    // Whatever signal state the parent left (a job started in the background
+    // has SIGINT ignored, and the children inherit that), SIGTERM ends us.
+    std::signal(SIGTERM, [](int) { std::_Exit(0); });
+    std::signal(SIGINT, [](int) { std::_Exit(0); });
+    std::signal(SIGHUP, [](int) { std::_Exit(0); });
+#endif
     for (int i = 1; i + 1 < argc; i += 2)
     {
         const std::string flag = argv[i];
@@ -521,6 +533,9 @@ int main(int argc, char *argv[])
     std::getline(std::cin, username);
     std::getline(std::cin, password);
     std::getline(std::cin, cookie);
+    // stdin closed before the session even began: the engine is gone.
+    if (std::cin.eof())
+        quit(0);
     std::string token;
     if (packet_port > 0)
         std::getline(std::cin, token);
@@ -588,12 +603,16 @@ int main(int argc, char *argv[])
             fail("the credentials: " + status.message);
     }
 
-    // stdin closing (the engine is gone) stops the session.
+    // stdin closing (the engine is gone) stops the session; should the core
+    // not wind down by itself (it may sit in a resolve or a reconnect wait),
+    // the process ends anyway.
     std::thread watcher([&client] {
         std::string line;
         while (std::getline(std::cin, line))
             client.submit_code(line);
         client.stop();
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+        quit(client.failed ? 1 : 0);
     });
     watcher.detach();
 
