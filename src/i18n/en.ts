@@ -257,6 +257,8 @@ const en: typeof ru = {
     switchOff: "off",
   },
   panel: {
+    killOn: "no internet without the VPN",
+    killOff: "off",
     open: "Open UniRay",
     corpOff: "off",
   },

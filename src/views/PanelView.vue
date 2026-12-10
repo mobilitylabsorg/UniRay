@@ -5,6 +5,7 @@ import { useI18n } from "vue-i18n";
 import AppIcon from "../components/AppIcon.vue";
 import CorpPowerButton from "../components/CorpPowerButton.vue";
 import MascotImage from "../components/MascotImage.vue";
+import ToggleSwitch from "../components/ToggleSwitch.vue";
 import { api } from "../lib/api";
 import { mascotState, resolveMascot } from "../lib/mascot";
 import { nameLine, parseServerName } from "../lib/serverName";
@@ -38,6 +39,11 @@ const corps = computed(() => {
   const running = store.status === "disconnected" ? {} : (store.connection?.corps ?? {});
   return (store.snapshot?.corps ?? []).map((network) => ({ id: network.id, name: network.name, status: running[network.id] ?? null }));
 });
+
+const killSwitch = computed(() => Boolean(store.settings?.killSwitch || store.snapshot?.killSwitchArmed));
+function setKillSwitch(on: boolean) {
+  void store.run(() => api.setKillSwitch(on));
+}
 
 // The window is as tall as the panel's content.
 const root = ref<HTMLElement | null>(null);
@@ -83,6 +89,14 @@ watch([() => corps.value.length, error, () => store.snapshot !== null], fit);
         <CorpPowerButton :id="corp.id" :name="corp.name" :status="corp.status" />
       </li>
     </ul>
+
+    <div class="guard">
+      <div class="min-w-0 flex-1">
+        <div class="font-medium">Kill Switch</div>
+        <div class="truncate text-xs text-muted">{{ t(killSwitch ? "panel.killOn" : "panel.killOff") }}</div>
+      </div>
+      <ToggleSwitch label="Kill Switch" :model-value="killSwitch" @update:model-value="setKillSwitch" />
+    </div>
 
     <button type="button" class="open" @click="api.panelOpenMain()">
       {{ t("panel.open") }}<AppIcon name="external" :size="14" />
@@ -179,6 +193,12 @@ watch([() => corps.value.length, error, () => store.snapshot !== null], fit);
   gap: 0.75rem;
   min-height: 3.25rem;
   border-bottom: 1px solid var(--color-line);
+}
+.guard {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  min-height: 2.75rem;
 }
 .open {
   display: flex;

@@ -255,6 +255,8 @@ export default {
     switchOff: "выключена",
   },
   panel: {
+    killOn: "без VPN интернет закрыт",
+    killOff: "выключен",
     open: "Открыть UniRay",
     corpOff: "отключена",
   },
