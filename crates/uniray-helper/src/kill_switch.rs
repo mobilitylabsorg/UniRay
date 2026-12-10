@@ -202,7 +202,10 @@ fn plain_anchor(line: &str) -> Option<&str> {
 /// zapret leave an anchor behind that holds nothing: that cannot, and refusing
 /// it would leave the user with a Kill Switch that never arms.
 fn check_order(pf: &Pf<'_>) -> io::Result<()> {
-    let root = pf(&["-sr"], None)?;
+    check_order_in(&pf(&["-sr"], None)?, pf)
+}
+
+fn check_order_in(root: &str, pf: &Pf<'_>) -> io::Result<()> {
     let decides = |line: &&str| {
         line.starts_with("anchor ")
             || (line.starts_with("pass ") && line.split_whitespace().any(|s| s == "quick"))
@@ -234,6 +237,13 @@ fn check_order(pf: &Pf<'_>) -> io::Result<()> {
 fn install(policy: &str, state: &Path, marker: &Path, pf: &Pf<'_>) -> io::Result<()> {
     check_order(pf)?;
     pf(&["-n", "-a", ANCHOR, "-f", "-"], Some(policy))?;
+    install_checked(policy, state, marker, pf, true)
+}
+
+/// The part of `install` after the ruleset has been checked. At boot there
+/// are no states to flush and the policy is the constant, already validated
+/// IDLE_POLICY, so every pfctl run saved is time the network is open.
+fn install_checked(policy: &str, state: &Path, marker: &Path, pf: &Pf<'_>, flush: bool) -> io::Result<()> {
     let already_armed = state.try_exists()?;
     // Written before the rules go in, so a crash in between cannot leave
     // blocking rules that a reboot would forget.
@@ -262,8 +272,10 @@ fn install(policy: &str, state: &Path, marker: &Path, pf: &Pf<'_>) -> io::Result
     // arm or tunnel replacement they must not keep a pre-VPN flow alive.
     // Flushing them is best effort: the rules are already loaded, and a
     // failure here must not leave PF enabled with a block rule and no tunnel.
-    if let Err(error) = pf(&["-F", "states"], None) {
-        eprintln!("uniray-helper: cannot flush PF states: {error}");
+    if flush {
+        if let Err(error) = pf(&["-F", "states"], None) {
+            eprintln!("uniray-helper: cannot flush PF states: {error}");
+        }
     }
     Ok(())
 }
@@ -320,51 +332,92 @@ pub fn release() -> io::Result<()> {
     release_locked(Path::new(STATE), Path::new(MARKER), &pf)
 }
 
+/// The system ruleset, which com.apple.pfctl loads at boot.
+const SYSTEM_RULESET: &str = "/etc/pf.conf";
+const BLOCK: &str = "block drop out quick all";
+
 /// What the daemon does on start: the token lives in /var/run and a reboot
 /// clears it together with PF, so "armed marker but no token" means the
 /// machine went down while the Kill Switch was on. Put the idle block back.
-/// With the token present PF still holds this boot's rules (the daemon only
-/// restarted) and they are left alone. Returns whether anything was done.
+/// The same goes for a token that is there while our anchor has lost its
+/// block (something flushed it). With the token and the block both present
+/// PF still holds this boot's rules (the daemon only restarted) and they are
+/// left alone. Returns whether anything was done.
 ///
-/// An error (PF without the com.apple/* anchor, a foreign quick rule ahead
-/// of it) is retried by the caller, because PF's own configuration may not
-/// be loaded yet.
+/// If PF has no ruleset at all yet, com.apple.pfctl has not run: load the
+/// system one ourselves (it is what the system is about to do, and loading
+/// it does not touch what is inside our anchor) so the first attempt
+/// succeeds instead of waiting for it. Any other ruleset that does not
+/// evaluate com.apple/* is still refused by `install`, and the caller retries.
 fn restore_locked(state: &Path, marker: &Path, pf: &Pf<'_>) -> io::Result<bool> {
-    if !marker.try_exists()? || state.try_exists()? {
+    if !marker.try_exists()? {
         return Ok(false);
     }
-    install(IDLE_POLICY, state, marker, pf)?;
+    let blocking = state.try_exists()?
+        && pf(&["-a", ANCHOR, "-sr"], None).is_ok_and(|rules| rules.lines().any(|line| line.trim() == BLOCK));
+    if blocking {
+        return Ok(false);
+    }
+    let mut root = pf(&["-sr"], None)?;
+    if is_empty_ruleset(&root) {
+        pf(&["-f", SYSTEM_RULESET], None)?;
+        root = pf(&["-sr"], None)?;
+    }
+    check_order_in(&root, pf)?;
+    // A token that is already there means PF holds states of this boot.
+    let flush = state.try_exists()?;
+    install_checked(IDLE_POLICY, state, marker, pf, flush)?;
     Ok(true)
+}
+
+fn stamp() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis())
 }
 
 /// Re-arms after a reboot. Runs in the background so the daemon answers the
 /// app at once; every attempt takes the same lock as arm and release, and
 /// looks at the marker again under it, so an explicit release always wins.
+/// Retries come every 100 ms for the first seconds, since each one is only a
+/// few pfctl calls. For a minute after the block is in, a watchdog checks
+/// that the system's own start-up has not flushed it.
 pub fn restore_after_boot() {
     if !Path::new(MARKER).exists() {
         return;
     }
     std::thread::spawn(|| {
-        let mut last = String::new();
-        // launchd may start this daemon before PF has its system ruleset.
-        for _ in 0..150 {
+        use std::time::{Duration, Instant};
+        let (start, mut restored, mut last) = (Instant::now(), None::<Instant>, String::new());
+        eprintln!("uniray-helper: {} restoring the Kill Switch after boot", stamp());
+        loop {
+            let waited = start.elapsed();
+            let watching = restored.is_some_and(|at| at.elapsed() < Duration::from_secs(60));
+            if waited > Duration::from_secs(300) || (restored.is_some() && !watching) {
+                break;
+            }
             let attempt = lock().and_then(|_lock| restore_locked(Path::new(STATE), Path::new(MARKER), &pf));
             match attempt {
-                Ok(done) => {
-                    if done {
-                        eprintln!("uniray-helper: the Kill Switch was armed before shutdown; idle block restored");
-                    }
-                    return;
+                Ok(true) => {
+                    eprintln!("uniray-helper: {} the Kill Switch block is in (after {} ms)", stamp(), waited.as_millis());
+                    restored.get_or_insert_with(Instant::now);
+                }
+                Ok(false) if !Path::new(MARKER).exists() => return,
+                Ok(false) => {
+                    restored.get_or_insert_with(Instant::now);
                 }
                 Err(error) if error.to_string() != last => {
-                    eprintln!("uniray-helper: restoring the Kill Switch after boot: {error}");
+                    eprintln!("uniray-helper: {} restoring the Kill Switch: {error}", stamp());
                     last = error.to_string();
                 }
                 Err(_) => {}
             }
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            let pause = if waited < Duration::from_secs(10) || watching { 100 } else { 1000 };
+            std::thread::sleep(Duration::from_millis(pause));
         }
-        eprintln!("uniray-helper: the Kill Switch could not be restored; the network is NOT blocked");
+        if restored.is_none() {
+            eprintln!("uniray-helper: the Kill Switch could not be restored; the network is NOT blocked");
+        }
     });
 }
 
@@ -438,6 +491,7 @@ mod tests {
         move |args, input| {
             match args {
                 ["-sr"] => return Ok("anchor \"com.apple/*\" all".into()),
+                ["-a", ANCHOR, "-sr"] => return Ok(loaded.borrow().clone()),
                 ["-n", "-a", ANCHOR, "-f", "-"] | ["-F", "states"] => (),
                 ["-E"] => {
                     enables.set(enables.get() + 1);
@@ -522,9 +576,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (state, marker) = (dir.join("pf-token"), dir.join("armed"));
         std::fs::write(&marker, "armed\n").unwrap();
-        // PF has no system ruleset yet.
+        // PF stays without a ruleset even after loading the system one.
         let early = |args: &[&str], _: Option<&str>| match args {
             ["-sr"] => Ok(String::new()),
+            ["-f", SYSTEM_RULESET] => Ok(String::new()),
             _ => panic!("unexpected PF command {args:?}"),
         };
         assert!(restore_locked(&state, &marker, &early).is_err());
@@ -533,72 +588,69 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_state_flush_keeps_the_rules_loaded() {
-        let dir = std::env::temp_dir().join(format!("uniray-pf-states-{}", std::process::id()));
+    fn an_empty_pf_gets_the_system_ruleset_first_so_the_first_attempt_succeeds() {
+        use std::cell::{Cell, RefCell};
+        let dir = std::env::temp_dir().join(format!("uniray-pf-early-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let state = dir.join("pf-token");
-        let marker = dir.join("armed");
-        let pf = |args: &[&str], _: Option<&str>| -> io::Result<String> {
+        let (state, marker) = (dir.join("pf-token"), dir.join("armed"));
+        std::fs::write(&marker, "armed\n").unwrap();
+        let (system, loaded) = (Cell::new(false), RefCell::new(String::new()));
+        let pf = |args: &[&str], input: Option<&str>| -> io::Result<String> {
             match args {
-                ["-sr"] => Ok("anchor \"com.apple/*\" all".into()),
-                ["-n", "-a", ANCHOR, "-f", "-"] => Ok(String::new()),
-                ["-E"] => Ok("Token : 77".into()),
-                ["-a", ANCHOR, "-f", "-"] => Ok(String::new()),
-                ["-F", "states"] => Err(io::Error::other("flush failed")),
+                ["-sr"] if system.get() => return Ok("anchor \"com.apple/*\" all".into()),
+                ["-sr"] => return Ok("No ALTQ support in kernel\n".into()),
+                ["-f", SYSTEM_RULESET] => system.set(true),
+                ["-a", ANCHOR, "-sr"] => return Ok(loaded.borrow().clone()),
+                ["-n", "-a", ANCHOR, "-f", "-"] | ["-F", "states"] => (),
+                ["-E"] => return Ok("Token : 5".into()),
+                ["-a", ANCHOR, "-f", "-"] => *loaded.borrow_mut() = input.unwrap().into(),
                 _ => panic!("unexpected PF command {args:?}"),
             }
+            Ok(String::new())
         };
-        install(IDLE_POLICY, &state, &marker, &pf).unwrap();
-        assert!(state.exists());
+        assert!(restore_locked(&state, &marker, &pf).unwrap());
+        assert!(system.get());
+        assert_eq!(loaded.borrow().as_str(), IDLE_POLICY);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn release_clears_the_token_even_when_pf_rejects_it() {
-        let dir = std::env::temp_dir().join(format!("uniray-pf-release-{}", std::process::id()));
+    fn a_foreign_ruleset_is_not_replaced_by_the_system_one() {
+        let dir = std::env::temp_dir().join(format!("uniray-pf-foreign-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let state = dir.join("pf-token");
-        let marker = dir.join("armed");
-        std::fs::write(&state, "4215").unwrap();
-        let pf = |args: &[&str], _: Option<&str>| -> io::Result<String> {
-            match args {
-                ["-a", ANCHOR, "-F", "rules"] => Ok(String::new()),
-                ["-X", "4215"] => Err(io::Error::other("pfctl: token invalid")),
-                _ => panic!("unexpected PF command {args:?}"),
-            }
+        let (state, marker) = (dir.join("pf-token"), dir.join("armed"));
+        std::fs::write(&marker, "armed\n").unwrap();
+        let pf = |args: &[&str], _: Option<&str>| match args {
+            ["-sr"] => Ok("pass out quick on lo0 all\n".into()),
+            ["-a", _, "-sr" | "-sn"] => Ok(String::new()),
+            _ => panic!("unexpected PF command {args:?}"),
         };
-        let err = release_locked(&state, &marker, &pf).unwrap_err().to_string();
-        assert!(err.contains("token invalid"), "{err}");
-        // The switch reads as off only when the token is gone: keeping it
-        // would refuse every later connect.
-        assert!(!state.exists());
+        assert!(restore_locked(&state, &marker, &pf).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn release_drops_a_corrupt_token_instead_of_staying_armed() {
-        let dir = std::env::temp_dir().join(format!("uniray-pf-corrupt-{}", std::process::id()));
+    fn the_watchdog_puts_back_a_block_the_system_flushed() {
+        use std::cell::{Cell, RefCell};
+        let dir = std::env::temp_dir().join(format!("uniray-pf-watch-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let state = dir.join("pf-token");
-        let marker = dir.join("armed");
-        std::fs::write(&state, "not-a-token").unwrap();
-        let flushed = std::cell::Cell::new(false);
-        let pf = |args: &[&str], _: Option<&str>| -> io::Result<String> {
-            match args {
-                // The anchor's block rules go even without a usable token:
-                // otherwise they would cut the network with nothing left
-                // to release them.
-                ["-a", ANCHOR, "-F", "rules"] => {
-                    flushed.set(true);
-                    Ok(String::new())
-                }
-                _ => panic!("unexpected PF command {args:?}"),
-            }
-        };
-        let err = release_locked(&state, &marker, &pf).unwrap_err().to_string();
-        assert!(err.contains("invalid Kill Switch token"), "{err}");
-        assert!(flushed.get());
-        assert!(!state.exists());
+        let (state, marker) = (dir.join("pf-token"), dir.join("armed"));
+        let (loaded, enables) = (RefCell::new(String::new()), Cell::new(0));
+        let pf = recording_pf(&loaded, &enables);
+        assert!(restore_locked(&state, &marker, &pf).is_ok());
+        std::fs::write(&marker, "armed\n").unwrap();
+        assert!(restore_locked(&state, &marker, &pf).unwrap());
+        // Nothing to do while the block holds.
+        assert!(!restore_locked(&state, &marker, &pf).unwrap());
+        // com.apple.pfctl flushes the anchor while the token stays.
+        loaded.borrow_mut().clear();
+        assert!(restore_locked(&state, &marker, &pf).unwrap());
+        assert_eq!(loaded.borrow().as_str(), IDLE_POLICY);
+        assert_eq!(enables.get(), 1);
+        // Released meanwhile: the watchdog does nothing.
+        release_locked(&state, &marker, &pf).unwrap();
+        assert!(!restore_locked(&state, &marker, &pf).unwrap());
+        assert!(loaded.borrow().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

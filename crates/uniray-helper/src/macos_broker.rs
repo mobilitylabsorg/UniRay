@@ -33,6 +33,10 @@ pub fn run(uid: libc::uid_t, anchor: &str) -> io::Result<()> {
             "expected a system daemon and an approved user",
         ));
     }
+    // A Kill Switch that was armed when the machine went down comes back
+    // now, before any user is logged in; first thing, since every
+    // millisecond until then the network is open.
+    crate::kill_switch::restore_after_boot();
     let helper = std::env::current_exe()?;
     let bin = helper
         .parent()
@@ -64,9 +68,6 @@ pub fn run(uid: libc::uid_t, anchor: &str) -> io::Result<()> {
     }
     let listener = UnixListener::bind(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o666))?;
-    // A Kill Switch that was armed when the machine went down comes back
-    // now, before any user is logged in.
-    crate::kill_switch::restore_after_boot();
 
     let service = Arc::new(Service {
         uid,
