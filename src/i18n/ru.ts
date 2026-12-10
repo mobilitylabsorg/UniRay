@@ -419,6 +419,8 @@ export default {
     themeClassic: "Обычная",
     themeGamer: "Геймерская",
     themeAnime: "Анимешная",
+    themeZebra: "Зебра",
+    secretFound: "Вам открыты новая тема и маскот — они в настройках",
     colorMode: "День и ночь",
     colorModeSystem: "Как в системе",
     colorModeLight: "День",
@@ -428,6 +430,7 @@ export default {
     mascotNone: "Нет",
     mascotCyber: "Кибер-девушка",
     mascotChibi: "Чиби",
+    mascotZebra: "Зебра",
   },
   tools: {
     title: "Инструменты и диагностика",

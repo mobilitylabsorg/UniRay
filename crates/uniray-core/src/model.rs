@@ -217,6 +217,8 @@ pub enum Theme {
     Classic,
     Gamer,
     Anime,
+    /// Not in the list until it is found.
+    Zebra,
 }
 
 /// Day, night, or whatever the system is set to.
@@ -240,6 +242,7 @@ pub enum Mascot {
     None,
     Cyber,
     Chibi,
+    Zebra,
 }
 
 impl<'de> Deserialize<'de> for Mascot {
@@ -249,6 +252,7 @@ impl<'de> Deserialize<'de> for Mascot {
             Some("none") => Self::None,
             Some("cyber") => Self::Cyber,
             Some("chibi") => Self::Chibi,
+            Some("zebra") => Self::Zebra,
             _ => Self::Auto,
         })
     }
@@ -262,6 +266,7 @@ impl<'de> Deserialize<'de> for Theme {
         Ok(match value.as_str() {
             Some("gamer") => Self::Gamer,
             Some("anime") => Self::Anime,
+            Some("zebra") => Self::Zebra,
             _ => Self::Classic,
         })
     }

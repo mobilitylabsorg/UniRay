@@ -22,7 +22,10 @@ let colorMode: ColorMode = "system";
 /** Whether the night palette is on, for what must follow it (the mascot). */
 export const dark = ref(false);
 
+/** The themes in the list. */
 export const THEMES: Theme[] = ["classic", "gamer", "anime"];
+/** Every theme there is: the hidden one works once chosen, found or not. */
+const ALL_THEMES: Theme[] = [...THEMES, "zebra"];
 export const COLOR_MODES: ColorMode[] = ["system", "light", "dark"];
 
 /** Whether the night palette is in use now. */
@@ -32,7 +35,7 @@ export function isDark(mode: ColorMode = colorMode): boolean {
 
 /** Sets the theme and the day/night on <html>; unknown values fall back to the defaults. */
 export function setAppearance(nextTheme: Theme | undefined, nextMode: ColorMode | undefined) {
-  theme = THEMES.includes(nextTheme as Theme) ? (nextTheme as Theme) : "classic";
+  theme = ALL_THEMES.includes(nextTheme as Theme) ? (nextTheme as Theme) : "classic";
   colorMode = COLOR_MODES.includes(nextMode as ColorMode) ? (nextMode as ColorMode) : "system";
   apply();
 }
