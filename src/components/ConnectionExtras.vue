@@ -34,7 +34,7 @@ const MODES = computed<{ value: Mode; label: string }[]>(() => [
     <section v-if="connected" class="card block lines"><ConnectionCheck /></section>
 
     <section v-if="mode && store.settings" class="card block lines">
-      <div class="sline">
+      <div class="sline mode-line">
         <div class="sline-body">
           <div class="sline-title">{{ t("home.mode") }}</div>
           <div class="sline-text">
@@ -85,6 +85,18 @@ const MODES = computed<{ value: Mode; label: string }[]>(() => [
 }
 .lines {
   --sline-height: 2.75rem;
+}
+.mode-line {
+  flex-wrap: wrap;
+}
+/* The label and the address keep a readable width; the switch wraps under
+   them in a narrow column instead of squeezing them to an ellipsis. */
+.mode-line .sline-body {
+  flex: 1 1 8rem;
+}
+.mode-line .sline-text {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .tools {
   display: flex;
