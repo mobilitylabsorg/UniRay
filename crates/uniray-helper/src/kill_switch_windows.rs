@@ -163,6 +163,7 @@ const BLOCK_BUILT_IN_ALLOWS: &str = r#"  $apps = @{}
     $service = if ($app.Service -and $app.Service -ne 'Any') { $app.Service } else { $null }
     if (-not ($program -or $package -or $service)) { continue }
     if ($program -and ([Environment]::ExpandEnvironmentVariables($program) -ieq $xray)) { continue }
+    if ($program -and ([Environment]::ExpandEnvironmentVariables($program) -ieq $helper)) { continue }
     # `|` separates fields in the firewall's own rule strings: not for names.
     $key = "$program;$package;$service"
     if ($seen.ContainsKey($key)) { continue }
@@ -183,8 +184,10 @@ fn arm_script(
     sources: &BTreeSet<String>,
     peers: &BTreeSet<SocketAddr>,
     xray: &Path,
+    helper: &Path,
     state: &Path,
 ) -> String {
+    let helper = ps_literal(&helper.to_string_lossy());
     let state = ps_literal(&state.to_string_lossy());
     let xray = ps_literal(&xray.to_string_lossy());
     let interface = ps_literal(interface);
@@ -229,8 +232,9 @@ try {{
     // per-application Block rules (see `BLOCK_BUILT_IN_ALLOWS`), and the profile
     // default (Block) stops everything else.
     script.push_str(&format!(
-        "  New-NetFirewallRule -Group $group -DisplayName 'UniRay: Xray direct' -Direction Outbound -Action Allow -Profile Any -Program {xray} | Out-Null\n  $local = @({local})\n  $remote = @({remote})\n  $xray = {xray}\n",
+        "  New-NetFirewallRule -Group $group -DisplayName 'UniRay: Xray direct' -Direction Outbound -Action Allow -Profile Any -Program {xray} | Out-Null\n  New-NetFirewallRule -Group $group -DisplayName 'UniRay: helper delay test' -Direction Outbound -Action Allow -Profile Any -Program {helper} | Out-Null\n  $local = @({local})\n  $remote = @({remote})\n  $xray = {xray}\n  $helper = {helper}\n",
         xray = xray,
+        helper = helper,
         local = ps_list(&local),
         remote = ps_list(&remote),
     ));
@@ -297,6 +301,9 @@ mod run {
         sources: BTreeSet<String>,
         peers: BTreeSet<SocketAddr>,
         xray: PathBuf,
+        /// The helper's own program: the app runs `--tcp-rtt` from it for the
+        /// delay test, and that connect has to leave past the tunnel.
+        helper: PathBuf,
         armed: bool,
     }
 
@@ -315,7 +322,8 @@ mod run {
                 return Err(bad());
             }
             let xray = std::path::absolute(xray)?;
-            Ok(Self { interface, sources, peers, xray, armed: false })
+            let helper = std::env::current_exe()?;
+            Ok(Self { interface, sources, peers, xray, helper, armed: false })
         }
 
         pub fn is_armed(&self) -> bool {
@@ -331,7 +339,7 @@ mod run {
                 return Ok(false);
             }
             let state = super::state_path();
-            run(&super::arm_script(&self.interface, &self.sources, &self.peers, &self.xray, &state))?;
+            run(&super::arm_script(&self.interface, &self.sources, &self.peers, &self.xray, &self.helper, &state))?;
             self.armed = true;
             Ok(true)
         }
@@ -404,7 +412,7 @@ mod tests {
             ["192.0.2.5:443".parse().unwrap(), "[2001:db8::3]:8443".parse().unwrap()].into();
         let sources = BTreeSet::from(["172.19.0.1/30".to_owned()]);
         let xray = Path::new(r"C:\Apps\uniray-xray.exe");
-        let script = arm_script("rmnet3", &sources, &peers, xray, Path::new(r"C:\ProgramData\UniRay\kill-switch.json"));
+        let script = arm_script("rmnet3", &sources, &peers, xray, Path::new(r"C:\Apps\uniray-helper.exe"), Path::new(r"C:\ProgramData\UniRay\kill-switch.json"));
         assert!(script.contains("-InterfaceAlias 'rmnet3'"));
         assert_eq!(script.matches("-RemoteAddress '192.0.2.5' -RemotePort 443").count(), 2);
         assert!(script.contains("-RemoteAddress '2001:db8::3' -RemotePort 8443"));
@@ -419,13 +427,16 @@ mod tests {
         assert!(allow < block, "Xray's allow rule must exist before the default block");
         assert!(!script.contains("block outside the tunnel"), "a broad Block rule would beat Xray's Allow rule");
         assert!(script.contains("-ieq $xray"), "Xray must be skipped by the per-application Block rules");
+        let helper_allow = script.find("-Program 'C:\\Apps\\uniray-helper.exe'").unwrap();
+        assert!(helper_allow < block, "the helper's allow rule must exist before the default block");
+        assert!(script.contains("-ieq $helper"));
         assert!(script.contains("$fresh = -not (Test-Path -LiteralPath $state)"));
     }
 
     #[test]
     fn interface_names_are_escaped_for_powershell() {
         let sources = BTreeSet::from(["172.19.0.1/30".to_owned()]);
-        let script = arm_script("O'Brien", &sources, &BTreeSet::new(), Path::new(r"C:\x.exe"), Path::new(r"C:\state.json"));
+        let script = arm_script("O'Brien", &sources, &BTreeSet::new(), Path::new(r"C:\x.exe"), Path::new(r"C:\h.exe"), Path::new(r"C:\state.json"));
         assert!(script.contains("-InterfaceAlias 'O''Brien'"));
     }
 
