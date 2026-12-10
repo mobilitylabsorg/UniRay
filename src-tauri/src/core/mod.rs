@@ -129,9 +129,40 @@ async fn connect_bound(addr: SocketAddr, uplink: &crate::uplink::Uplink) -> std:
         let Some(source) = uplink.address.filter(|_| addr.is_ipv4()) else {
             return Err(std::io::Error::other("no IPv4 source address on the uplink"));
         };
+        // The source address alone does not keep the connect out of the TUN
+        // (its routes win for a public destination); IP_UNICAST_IF does.
+        windows_unicast_if(&socket, &uplink.name)?;
         socket.bind(SocketAddr::from((source, 0)))?;
     }
     socket.connect(addr).await.map(drop)
+}
+
+/// Sends the socket's IPv4 traffic out of the adapter named `alias`.
+#[cfg(all(desktop, windows))]
+fn windows_unicast_if(socket: &tokio::net::TcpSocket, alias: &str) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex};
+    use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+    use windows_sys::Win32::Networking::WinSock::{setsockopt, IPPROTO_IP, IP_UNICAST_IF};
+
+    let wide: Vec<u16> = alias.encode_utf16().chain([0]).collect();
+    // SAFETY: plain data, filled in below.
+    let mut luid: NET_LUID_LH = unsafe { std::mem::zeroed() };
+    let mut index = 0u32;
+    // SAFETY: `wide` is NUL-terminated; the output values are live.
+    let found = unsafe {
+        ConvertInterfaceAliasToLuid(wide.as_ptr(), &mut luid) == 0 && ConvertInterfaceLuidToIndex(&luid, &mut index) == 0
+    };
+    if !found {
+        return Err(std::io::Error::other("unknown interface"));
+    }
+    let option = index.to_be();
+    // SAFETY: a live socket and a 4-byte option value.
+    let result = unsafe { setsockopt(socket.as_raw_socket() as usize, IPPROTO_IP, IP_UNICAST_IF, (&raw const option).cast(), 4) };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// The middle of `samples` (the mean of the two middle ones for an even count).

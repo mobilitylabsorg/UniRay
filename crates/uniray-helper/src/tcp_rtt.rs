@@ -100,6 +100,18 @@ fn bind_to_uplink(socket: &Socket, addr: &SocketAddr, job: &Job) -> io::Result<(
     {
         // Only an IPv4 source address is known.
         let source = job.source.filter(|_| addr.is_ipv4()).ok_or_else(|| io::Error::other("no IPv4 source address"))?;
+        // The source address alone does not keep the connect out of the TUN:
+        // its routes win for a public destination. IP_UNICAST_IF does.
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{setsockopt, IPPROTO_IP, IP_UNICAST_IF};
+        let index = interface_index(&job.interface)?.to_be();
+        // SAFETY: a live socket and a 4-byte option value.
+        let result = unsafe {
+            setsockopt(socket.as_raw_socket() as usize, IPPROTO_IP, IP_UNICAST_IF, (&raw const index).cast(), 4)
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
         socket.bind(&SockAddr::from(SocketAddr::from((source, 0))))
     }
     #[cfg(not(any(target_os = "macos", windows)))]
@@ -107,6 +119,27 @@ fn bind_to_uplink(socket: &Socket, addr: &SocketAddr, job: &Job) -> io::Result<(
         let _ = (socket, addr, job);
         Err(io::Error::other("unsupported platform"))
     }
+}
+
+/// The interface index of a Windows adapter by its name (the friendly name).
+#[cfg(windows)]
+fn interface_index(alias: &str) -> io::Result<u32> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex};
+    use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+
+    let wide: Vec<u16> = alias.encode_utf16().chain([0]).collect();
+    // SAFETY: plain data, filled in below.
+    let mut luid: NET_LUID_LH = unsafe { std::mem::zeroed() };
+    // SAFETY: `wide` is NUL-terminated and `luid` is a live output value.
+    if unsafe { ConvertInterfaceAliasToLuid(wide.as_ptr(), &mut luid) } != 0 {
+        return Err(io::Error::other("unknown interface"));
+    }
+    let mut index = 0u32;
+    // SAFETY: both pointers are live.
+    if unsafe { ConvertInterfaceLuidToIndex(&luid, &mut index) } != 0 {
+        return Err(io::Error::other("unknown interface"));
+    }
+    Ok(index)
 }
 
 /// One handshake, in milliseconds; the socket closes on return.
