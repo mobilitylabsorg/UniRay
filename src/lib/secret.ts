@@ -1,6 +1,5 @@
-// A hidden theme and mascot: they join the lists once a check passes,
-// and stay there. Only a SHA-256 digest is kept here.
-// Nothing else depends on it; what was chosen stays chosen either way.
+// A hidden theme and mascot: they join the lists once the check below
+// passes, and stay there. Only a SHA-256 digest is kept here.
 
 import { ref } from "vue";
 
