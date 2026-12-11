@@ -36,7 +36,10 @@ if ! printf '%s\n' "$M" | while read -r sum rel mode; do printf '%s  %s\n' "$sum
 fi
 # Not exec'd: the copies (the configs hold the server's credentials) are
 # removed once the helper is done. Its stdin, the app's stop signal, stays.
-"$D/$H" "$@" <&0 &
+# (A background job's stdin is /dev/null in `sh` unless it is redirected from
+# another descriptor than 0.)
+exec 3<&0
+"$D/$H" "$@" <&3 &
 p=$!
 trap 'kill -TERM "$p" 2>/dev/null' TERM INT HUP
 wait "$p" && rc=0 || rc=$?
@@ -122,28 +125,36 @@ mod tests {
     }
 
     fn run(root: &Path, stage_dir: &Path, manifest: &str) -> std::process::Output {
-        Command::new("sh")
+        use std::io::Write as _;
+        use std::process::Stdio;
+        let mut child = Command::new("sh")
             .args(["-c", SCRIPT, "sh"])
             .arg(root)
             .arg(stage_dir)
             .arg(manifest)
             .arg("uniray-helper")
             .args(["first", "second"])
-            .output()
-            .unwrap()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // What the app writes to its pipe reaches the helper; closing it ends the run.
+        child.stdin.take().unwrap().write_all(b"from the app").unwrap();
+        child.wait_with_output().unwrap()
     }
 
     #[test]
     fn root_runs_its_own_verified_copy() {
         let base = temp("ok");
-        std::fs::write(base.join("helper"), "#!/bin/sh\necho \"ran $0 $*\"\ncat \"$(dirname \"$0\")/assets/geoip.dat\"\nexit 3\n").unwrap();
+        std::fs::write(base.join("helper"), "#!/bin/sh\necho \"ran $0 $*\"\ncat \"$(dirname \"$0\")/assets/geoip.dat\"\ncat\nexit 3\n").unwrap();
         let stage_dir = base.join("stage");
         let staged = stage(&stage_dir, &items(&base.join("helper"))).unwrap();
         let root = base.join("root");
         let out = run(&root, &stage_dir, &staged.manifest);
         // The helper's own status comes through, and its copies are gone after it.
         assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
-        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("ran {}/uniray-helper first second\nip", root.display()));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("ran {}/uniray-helper first second\nipfrom the app", root.display()));
         assert!(!root.exists(), "the copies are removed when the helper is done");
         // The same directory again, as on the next connect, after a swap.
         std::fs::write(stage_dir.join("uniray-helper"), "evil").unwrap();
