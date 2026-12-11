@@ -35,6 +35,10 @@ tiny_http = "0.12"
 [target.'cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))'.dependencies]
 libc = "0.2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# The digests of what root is handed (core/root_stage.rs).
+sha2 = "0.10"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["system-proxy"] }
 # The privileged part of the bundle, digested to decide whether to reinstall
