@@ -71,7 +71,17 @@ object Engine {
    * prints `delay <ms>`; it serves nothing meanwhile, so no port is open.
    * Blocks for up to [timeoutSeconds] and then some.
    */
-  fun probe(context: Context, mode: String, config: String, url: String, timeoutSeconds: Int): Long {
+  fun probe(context: Context, mode: String, config: String, url: String, timeoutSeconds: Int, connected: Boolean = false): Long {
+    // While the VPN is up, the engine's own sockets would enter the tunnel: it
+    // reaches its server through relays bound to the real network instead.
+    if (!connected) return probeDirect(context, mode, config, url, timeoutSeconds)
+    val network = UnderlyingNetwork.network(context) ?: return -1L
+    ProbeRelay(network).use { relay ->
+      return probeDirect(context, mode, relay.redirect(mode, config), url, timeoutSeconds)
+    }
+  }
+
+  private fun probeDirect(context: Context, mode: String, config: String, url: String, timeoutSeconds: Int): Long {
     val file = File(context.cacheDir, "probe-${java.util.UUID.randomUUID()}.json")
     file.writeText(withBinaries(context, config))
     try {
