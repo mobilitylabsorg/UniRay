@@ -20,15 +20,52 @@ use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
+/// This build's rule group and the directory of its state file (under
+/// ProgramData). The alpha builds use "UniRay Alpha Kill Switch" and
+/// "UniRay Alpha".
 const GROUP: &str = "UniRay Kill Switch";
+const DIR: &str = "UniRay";
+
+/// Every build variant that can be installed next to this one, as (rule
+/// group, state directory). The firewall's rules and default actions are
+/// machine-wide, so a group left armed by another variant keeps blocking
+/// after this one disarms; arm and release clean up all of them.
+const VARIANTS: [(&str, &str); 2] = [("UniRay Kill Switch", "UniRay"), ("UniRay Alpha Kill Switch", "UniRay Alpha")];
+
+fn state_in(dir: &str) -> PathBuf {
+    let base = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    base.join(dir).join("kill-switch.json")
+}
+
+/// The other variants' (rule group, state file).
+fn others() -> Vec<(&'static str, PathBuf)> {
+    VARIANTS.iter().filter(|(group, _)| *group != GROUP).map(|(group, dir)| (*group, state_in(dir))).collect()
+}
+
+/// PowerShell that removes the other variants' rule groups, and (`adopt`)
+/// takes over the profile actions the first of them saved, when this build has
+/// none of its own: the machine's defaults are what that variant found, not
+/// the Block it left.
+fn other_variants_script(others: &[(&str, PathBuf)], adopt: bool) -> String {
+    let groups = others.iter().map(|(group, _)| ps_literal(group)).collect::<Vec<_>>().join(",");
+    let states = others.iter().map(|(_, state)| ps_literal(&state.to_string_lossy())).collect::<Vec<_>>().join(",");
+    let adopt = if adopt {
+        "    if ($fresh) { New-Item -ItemType Directory -Force -Path (Split-Path -Parent $state) | Out-Null; Copy-Item -LiteralPath $other -Destination $state -Force; $fresh = $false }\n"
+    } else {
+        ""
+    };
+    format!(
+        "foreach ($other in @({groups})) {{ Get-NetFirewallRule -Group $other -ErrorAction SilentlyContinue | Remove-NetFirewallRule }}\n\
+         foreach ($other in @({states})) {{\n  if (Test-Path -LiteralPath $other) {{\n{adopt}    Remove-Item -LiteralPath $other -Force\n  }}\n}}\n"
+    )
+}
 
 /// The file the GUI checks to show the "protection is active" state. Keep in
 /// sync with `src-tauri/src/core/kill_switch.rs`.
 pub fn state_path() -> PathBuf {
-    let base = std::env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    base.join("UniRay").join("kill-switch.json")
+    state_in(DIR)
 }
 
 pub fn armed() -> bool {
@@ -216,7 +253,7 @@ fn arm_script(
 $group = {group}
 $state = {state}
 $fresh = -not (Test-Path -LiteralPath $state)
-try {{
+{others}try {{
   if ($fresh) {{
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $state) | Out-Null
     @(Get-NetFirewallProfile | Select-Object Name, @{{n='Action';e={{[string]$_.DefaultOutboundAction}}}}) |
@@ -233,6 +270,7 @@ try {{
         group = ps_literal(GROUP),
         state = state,
         interface = interface,
+        others = other_variants_script(&others(), true),
     );
     for peer in peers {
         for protocol in ["TCP", "UDP"] {
@@ -288,7 +326,8 @@ fn release_script(state: &Path) -> String {
 $group = {group}
 $state = {state}
 Get-NetFirewallRule -Group $group -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-if (Test-Path -LiteralPath $state) {{
+$fresh = -not (Test-Path -LiteralPath $state)
+{others}if (Test-Path -LiteralPath $state) {{
   $saved = Get-Content -Raw -LiteralPath $state | ConvertFrom-Json
   foreach ($entry in @($saved)) {{
     try {{ Set-NetFirewallProfile -Profile $entry.Name -DefaultOutboundAction $entry.Action }}
@@ -301,6 +340,7 @@ if (Test-Path -LiteralPath $state) {{
 "#,
         group = ps_literal(GROUP),
         state = ps_literal(&state.to_string_lossy()),
+        others = other_variants_script(&others(), true),
     )
 }
 
@@ -527,5 +567,34 @@ mod tests {
         assert!(script.contains("Get-NetFirewallRule -Group $group"));
         assert!(script.contains("Set-NetFirewallProfile -Profile $entry.Name -DefaultOutboundAction $entry.Action"));
         assert!(script.contains("Remove-Item -LiteralPath $state -Force"));
+    }
+
+    #[test]
+    fn arm_and_release_clean_up_the_other_variants_group() {
+        let state = Path::new(r"C:\ProgramData\UniRay\kill-switch.json");
+        let release = release_script(state);
+        let sources = BTreeSet::from(["172.19.0.1/30".to_owned()]);
+        let arm = arm_script("t", &sources, &BTreeSet::new(), &BTreeSet::new(), Path::new(r"C:\x.exe"), Path::new(r"C:\h.exe"), state);
+        for script in [&release, &arm] {
+            assert!(script.contains("foreach ($other in @('UniRay Alpha Kill Switch'))"), "{script}");
+            // The separator is the host's in this test.
+            assert!(script.contains("UniRay Alpha") && script.contains("kill-switch.json'"));
+            // Never this build's own group among the others.
+            assert!(!script.contains("foreach ($other in @('UniRay Kill Switch'"));
+        }
+        // The original profile actions are taken over before this run saves
+        // the (blocking) current ones, and before any new rule.
+        let adopt = arm.find("Copy-Item -LiteralPath $other").unwrap();
+        assert!(adopt < arm.find("Get-NetFirewallProfile").unwrap());
+        assert!(adopt < arm.find("New-NetFirewallRule").unwrap());
+        // Release restores from the adopted state like from its own.
+        assert!(release.find("Copy-Item").unwrap() < release.find("Test-Path -LiteralPath $state) {").unwrap());
+    }
+
+    #[test]
+    fn variants_are_listed_once_and_this_build_is_one_of_them() {
+        assert!(VARIANTS.contains(&(GROUP, DIR)));
+        assert_eq!(others().len(), VARIANTS.len() - 1);
+        assert!(others().iter().all(|(group, _)| *group != GROUP));
     }
 }
