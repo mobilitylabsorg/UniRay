@@ -403,6 +403,7 @@ fn from_outbound(outbound: &Value, settings: &Settings, runtime: &Runtime, engin
         "routing": { "domainStrategy": "IPIfNonMatch", "rules": rules },
     });
     apply_corps(&mut config, settings, &runtime.corps, Some(TAG_PROXY), TAG_DIRECT);
+    dedupe_rules(&mut config);
     apply_observability(&mut config, settings, runtime);
     let mut proxy_tags = vec![TAG_PROXY.to_owned()];
     proxy_tags.extend(plan.proxy_tags.iter().cloned());
@@ -540,6 +541,7 @@ fn from_config(source: &Value, settings: &Settings, runtime: &Runtime) -> Result
     }
     // The provider's routing picks the main server for the front's traffic.
     apply_corps(&mut config, settings, &runtime.corps, None, &direct);
+    dedupe_rules(&mut config);
     apply_observability(&mut config, settings, runtime);
     Ok(Built { config, proxy_tags })
 }
@@ -954,6 +956,22 @@ fn apply_corps(config: &mut Value, settings: &Settings, corps: &[Corp], main: Op
         if let Some(servers) = servers.as_array_mut() {
             servers.splice(0..0, dns_servers);
         }
+    }
+}
+
+/// Drops routing rules identical to an earlier one: the first always wins, so
+/// the repeat can never match anything (the direct DNS server's rule is emitted
+/// both for the proxy servers' domains and for a corporate network's host).
+fn dedupe_rules(config: &mut Value) {
+    if let Some(rules) = config.pointer_mut("/routing/rules").and_then(Value::as_array_mut) {
+        let mut seen: Vec<Value> = Vec::with_capacity(rules.len());
+        rules.retain(|rule| {
+            if seen.contains(rule) {
+                return false;
+            }
+            seen.push(rule.clone());
+            true
+        });
     }
 }
 

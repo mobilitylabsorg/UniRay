@@ -730,6 +730,31 @@ fn corp_network_goes_ahead_of_the_preset() {
 }
 
 #[test]
+fn direct_dns_rule_is_emitted_once_with_a_corp_host() {
+    let server = parse_link(VLESS).unwrap();
+    let mut with_host = corp(None);
+    with_host.host = Some("vpn.corp.test".into());
+    let runtime = Runtime { tun: Some(Tun::Managed { name: "rmnet3".into(), ipv6: true }), corps: vec![with_host], ..proxy_runtime() };
+    let config = build(&server, &Settings::default(), &runtime).unwrap().config;
+    let rules = config["routing"]["rules"].as_array().unwrap();
+    let dns_direct = json!({ "inboundTag": ["dns"], "ip": ["8.8.8.8"], "outboundTag": "direct" });
+    assert_eq!(rules.iter().filter(|rule| **rule == dns_direct).count(), 1);
+    // The earliest one stays, ahead of the corporate DNS rule.
+    let at = rules.iter().position(|rule| *rule == dns_direct).unwrap();
+    let corp_dns = rules.iter().position(|rule| rule["outboundTag"] == "corp" && rule["ip"] == json!(["10.8.0.1/32"])).unwrap();
+    assert!(at < corp_dns);
+}
+
+#[test]
+fn dedupe_rules_keeps_the_first_of_identical_ones() {
+    let mut config = json!({ "routing": { "rules": [
+        { "port": "53", "outboundTag": "a" }, { "port": "80", "outboundTag": "a" }, { "port": "53", "outboundTag": "a" },
+    ] } });
+    dedupe_rules(&mut config);
+    assert_eq!(config["routing"]["rules"].as_array().unwrap().len(), 2);
+}
+
+#[test]
 fn corporate_networks_without_the_vpn() {
     let settings = Settings { tls_fragment: true, ..Settings::default() };
     let runtime = Runtime { corps: vec![corp(None)], ..proxy_runtime() };
