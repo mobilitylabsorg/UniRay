@@ -50,6 +50,10 @@ pub fn feed(app: &AppHandle, sniffed: &mut uniray_core::sniffed::Sniffed, raw: &
         Line::Detail => {
             if SHOW_DETAIL.load(Ordering::Relaxed) {
                 push(app, raw);
+            } else {
+                // Hidden from the log view, but the engines' tunnel reports
+                // (`[Info] engine: corp[..]: up ..`) still drive the status.
+                crate::corp::on_log(app, raw.trim_end());
             }
         }
         Line::Access(renamed) => push(app, &renamed),
