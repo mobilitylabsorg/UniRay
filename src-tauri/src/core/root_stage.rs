@@ -1,0 +1,183 @@
+//! Handing files to a root process on Linux without trusting what the user can
+//! write.
+//!
+//! `pkexec` runs the helper as root, and the helper, the core, the engines and
+//! their configs all live where the user (or anything running as the user) can
+//! replace them between the app's last look and root's first use. So nothing
+//! is run from there. The app stages the files in its private directory and
+//! records their SHA-256 digests from the bytes it staged; `pkexec` runs a
+//! fixed `sh` script that, as root, copies the files into a directory only
+//! root can write to, checks the digests of those root-owned copies, and only
+//! then executes the helper from there. A file swapped at any moment fails the
+//! check or is never looked at again.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+/// Runs as root; see the module's description. Arguments: the root-owned
+/// directory, the staging directory, the manifest (`digest name mode` lines),
+/// the helper's name in it, then the helper's own arguments.
+pub const SCRIPT: &str = r#"set -eu
+D=$1; S=$2; M=$3; H=$4; shift 4
+umask 077
+rm -rf -- "$D"
+mkdir -m 755 -- "$D" "$D/assets"
+printf '%s\n' "$M" | while read -r sum rel mode; do
+  if [ ! -f "$S/$rel" ] || [ -L "$S/$rel" ]; then echo "uniray: $rel is not a regular file" >&2; exit 1; fi
+  cp -- "$S/$rel" "$D/$rel"
+  chmod "$mode" "$D/$rel"
+done
+if ! printf '%s\n' "$M" | while read -r sum rel mode; do printf '%s  %s\n' "$sum" "$rel"; done | (cd "$D" && sha256sum -c --quiet - >&2); then
+  echo "uniray: the staged files changed, refusing to run them" >&2
+  rm -rf -- "$D"
+  exit 1
+fi
+exec "$D/$H" "$@"
+"#;
+
+/// One file for root: where it comes from, its name inside the directory
+/// (`assets/x` for assets) and its mode.
+pub enum Source<'a> {
+    Path(&'a Path),
+    Bytes(&'a [u8]),
+}
+
+pub struct Item<'a> {
+    pub rel: String,
+    pub source: Source<'a>,
+    pub mode: u32,
+}
+
+/// What was staged: the manifest for the script.
+pub struct Staged {
+    pub manifest: String,
+}
+
+/// Where root keeps its copies for the user `uid`.
+pub fn root_dir(uid: u32) -> PathBuf {
+    PathBuf::from(format!("/run/uniray-{uid}"))
+}
+
+/// Writes the items into `dir` (private to the user, replaced on every run)
+/// and returns their manifest, with digests of the bytes written.
+pub fn stage(dir: &Path, items: &[Item]) -> std::io::Result<Staged> {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::create_dir_all(dir.join("assets"))?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    let mut manifest = String::new();
+    for item in items {
+        if item.rel.is_empty() || item.rel.contains(|c: char| c.is_whitespace() || c == '\\') || item.rel.contains("..") {
+            return Err(std::io::Error::other(format!("cannot hand {:?} to root", item.rel)));
+        }
+        let to = dir.join(&item.rel);
+        // Replaced, not overwritten in place: a running copy cannot be written.
+        let _ = std::fs::remove_file(&to);
+        let owned;
+        let bytes: &[u8] = match &item.source {
+            Source::Path(path) => {
+                owned = std::fs::read(path)?;
+                &owned
+            }
+            Source::Bytes(bytes) => bytes,
+        };
+        std::fs::write(&to, bytes)?;
+        std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o600))?;
+        let digest = Sha256::digest(bytes);
+        let _ = writeln!(manifest, "{digest:x} {} {:o}", item.rel, item.mode);
+    }
+    // `printf '%s\n'` in the script adds the final newline itself.
+    Ok(Staged { manifest: manifest.trim_end().to_owned() })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("uniray-root-stage-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn items(helper: &Path) -> Vec<Item<'_>> {
+        vec![
+            Item { rel: "uniray-helper".into(), source: Source::Path(helper), mode: 0o755 },
+            Item { rel: "config.json".into(), source: Source::Bytes(b"{}"), mode: 0o644 },
+            Item { rel: "assets/geoip.dat".into(), source: Source::Bytes(b"ip"), mode: 0o644 },
+        ]
+    }
+
+    fn run(root: &Path, stage_dir: &Path, manifest: &str) -> std::process::Output {
+        Command::new("sh")
+            .args(["-c", SCRIPT, "sh"])
+            .arg(root)
+            .arg(stage_dir)
+            .arg(manifest)
+            .arg("uniray-helper")
+            .args(["first", "second"])
+            .output()
+            .unwrap()
+    }
+
+    #[test]
+    fn root_runs_its_own_verified_copy() {
+        let base = temp("ok");
+        std::fs::write(base.join("helper"), "#!/bin/sh\necho \"ran $0 $*\"\n").unwrap();
+        let stage_dir = base.join("stage");
+        let staged = stage(&stage_dir, &items(&base.join("helper"))).unwrap();
+        let root = base.join("root");
+        let out = run(&root, &stage_dir, &staged.manifest);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), format!("ran {}/uniray-helper first second", root.display()));
+        assert_eq!(std::fs::read(root.join("assets/geoip.dat")).unwrap(), b"ip");
+        // Later changes to the staging directory do not reach the copy.
+        std::fs::write(stage_dir.join("uniray-helper"), "evil").unwrap();
+        assert!(std::fs::read_to_string(root.join("uniray-helper")).unwrap().contains("ran"));
+        // The same directory again, as on the next connect.
+        let again = run(&root, &stage_dir, &staged.manifest);
+        assert!(!again.status.success(), "the swapped helper must be refused");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_swapped_file_is_never_run() {
+        let base = temp("swap");
+        std::fs::write(base.join("helper"), "#!/bin/sh\necho ran\n").unwrap();
+        let stage_dir = base.join("stage");
+        let staged = stage(&stage_dir, &items(&base.join("helper"))).unwrap();
+        // Swapped for another file after the digests were taken.
+        std::fs::write(stage_dir.join("uniray-helper"), "#!/bin/sh\necho evil\n").unwrap();
+        let out = run(&base.join("root"), &stage_dir, &staged.manifest);
+        assert!(!out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("evil"));
+        assert!(!base.join("root").exists(), "the copies are removed after a failed check");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_symlink_is_not_followed() {
+        let base = temp("link");
+        std::fs::write(base.join("helper"), "#!/bin/sh\necho ran\n").unwrap();
+        let stage_dir = base.join("stage");
+        let staged = stage(&stage_dir, &items(&base.join("helper"))).unwrap();
+        std::fs::remove_file(stage_dir.join("config.json")).unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", stage_dir.join("config.json")).unwrap();
+        let out = run(&base.join("root"), &stage_dir, &staged.manifest);
+        assert!(!out.status.success());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn names_that_break_the_manifest_are_refused() {
+        let base = temp("names");
+        let bad = [Item { rel: "a b".into(), source: Source::Bytes(b""), mode: 0o644 }];
+        assert!(stage(&base, &bad).is_err());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+}

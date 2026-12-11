@@ -361,18 +361,9 @@ async fn launch(
     let engine_configs: Vec<std::path::PathBuf> =
         (0..engines.len()).map(|index| state.paths.run_dir.join(engine_config_name(index))).collect();
     if tun {
-        #[cfg(not(any(windows, target_os = "macos")))]
-        let staged = root_readable(app)?;
         // The helper tells the engines Xray's pid once it has started it.
+        #[cfg(any(windows, target_os = "macos"))]
         for (run, path) in engines.iter().zip(&engine_configs) {
-            #[cfg(not(any(windows, target_os = "macos")))]
-            let run = {
-                let mut run = (*run).clone();
-                run.set_naive_binary(&staged.naive);
-                run.set_ovpn_binary(&staged.ovpn);
-                run.set_cp_binary(&staged.cp);
-                run
-            };
             write_private(path, &run.config_for(&Peers::Pids(Vec::new()), false)).map_err(CmdError::io)?;
         }
         #[cfg(any(windows, target_os = "macos"))]
@@ -383,21 +374,16 @@ async fn launch(
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {
+            let launch = root_launch(app, config_path, engines, &engine_configs)?;
             let mut command = Command::new("pkexec");
             command
-                .arg(&staged.helper)
-                .arg(&staged.xray)
-                .arg(config_path)
-                .arg(&staged.assets)
+                .args(&launch.args)
                 // An AppImage points the loader at its own, older glib; the
                 // system's polkit does not load with it when pkexec is not
                 // setuid-cleaned (started as root).
                 .env_remove("LD_LIBRARY_PATH")
                 .env_remove("LD_PRELOAD")
                 .stdin(Stdio::piped());
-            for (run, path) in engines.iter().zip(&engine_configs) {
-                command.arg("--engine").arg(&staged.engine).arg(run.mode).arg(path);
-            }
             let (stop, supervisor, exited, _) = spawn_supervised(app, command, Some(generation))?;
             return Ok((stop, supervisor, exited, None, Vec::new()));
         }
@@ -431,84 +417,92 @@ async fn launch(
     Ok((stop, supervisor, exited, None, children))
 }
 
-/// What root runs in TUN mode, from where root can read it.
+/// What the elevated helper is started with on Linux: everything root runs or
+/// reads is first copied by root into its own directory and checked against
+/// digests taken here (see `root_stage`), so none of it is trusted from where
+/// the user can write. Also covers an AppImage's FUSE mount, which root cannot
+/// read.
 #[cfg(not(any(windows, target_os = "macos")))]
-struct RootReadable {
-    helper: PathBuf,
-    xray: PathBuf,
-    engine: PathBuf,
-    naive: PathBuf,
-    ovpn: PathBuf,
-    cp: PathBuf,
-    assets: PathBuf,
+struct RootLaunch {
+    /// The `pkexec` arguments: the script and everything it needs.
+    args: Vec<std::ffi::OsString>,
 }
 
-/// The helper, the core and the asset directory, from where root can read
-/// them. An AppImage runs from a FUSE mount that only the user who started it
-/// may read - root included - so pkexec could not even open the helper there
-/// ("Permission denied"). From an AppImage they are copied out to the app's
-/// data directory first; an installed package needs nothing of the kind.
 #[cfg(not(any(windows, target_os = "macos")))]
-fn root_readable(app: &AppHandle) -> CmdResult<RootReadable> {
+fn root_launch(
+    app: &AppHandle,
+    config_path: &Path,
+    engines: &[&EngineRun],
+    engine_configs: &[PathBuf],
+) -> CmdResult<RootLaunch> {
+    use std::ffi::OsString;
+    use std::os::unix::fs::MetadataExt;
+
+    use super::root_stage::{root_dir, stage, Item, Source, SCRIPT};
+
     let paths = &app.state::<App>().paths;
-    if std::env::var_os("APPIMAGE").is_none() {
-        return Ok(RootReadable {
-            helper: paths.helper.clone(),
-            xray: paths.xray.clone(),
-            engine: paths.engine.clone(),
-            naive: paths.naive.clone(),
-            ovpn: paths.ovpn.clone(),
-            cp: paths.cp.clone(),
-            assets: paths.assets.clone(),
-        });
-    }
-    let mut binaries = vec![paths.helper.as_path(), &paths.xray, &paths.engine, &paths.naive];
-    // Only builds that have them.
+    let uid = std::fs::metadata(&paths.run_dir).map_err(CmdError::io)?.uid();
+    let root = root_dir(uid);
+    let name_of = |path: &Path| -> CmdResult<String> {
+        path.file_name().map(|name| name.to_string_lossy().into_owned()).ok_or_else(|| CmdError::core("a binary path has no file name"))
+    };
     let (has_ovpn, has_cp) = (paths.ovpn.is_file(), paths.cp.is_file());
+    let mut binaries = vec![paths.helper.as_path(), &paths.xray, &paths.engine, &paths.naive];
     if has_ovpn {
         binaries.push(&paths.ovpn);
     }
     if has_cp {
         binaries.push(&paths.cp);
     }
-    let (mut binaries, assets) =
-        stage_for_root(&paths.run_dir.join("elevated"), &binaries, &paths.assets).map_err(CmdError::io)?;
-    let cp = if has_cp { binaries.pop().expect("one copy per binary") } else { paths.cp.clone() };
-    let ovpn = if has_ovpn { binaries.pop().expect("one copy per binary") } else { paths.ovpn.clone() };
-    let [helper, xray, engine, naive] = <[PathBuf; 4]>::try_from(binaries).expect("one copy per binary");
-    Ok(RootReadable { helper, xray, engine, naive, ovpn, cp, assets })
-}
-
-/// Copies the binaries (under their own names) and the files of the asset
-/// directory into `dir`, which only the user can write to.
-#[cfg(not(any(windows, target_os = "macos")))]
-fn stage_for_root(dir: &Path, binaries: &[&Path], assets: &Path) -> std::io::Result<(Vec<PathBuf>, PathBuf)> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let staged_assets = dir.join("assets");
-    std::fs::create_dir_all(&staged_assets)?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    let copy = |from: &Path, to: PathBuf, mode: u32| -> std::io::Result<PathBuf> {
-        // Replaced, not overwritten in place: a running copy cannot be written.
-        let _ = std::fs::remove_file(&to);
-        std::fs::copy(from, &to)?;
-        std::fs::set_permissions(&to, std::fs::Permissions::from_mode(mode))?;
-        Ok(to)
-    };
-    let binaries = binaries
-        .iter()
-        .map(|binary| {
-            let name = binary.file_name().ok_or_else(|| std::io::Error::other("a binary path has no file name"))?;
-            copy(binary, dir.join(name), 0o755)
-        })
-        .collect::<std::io::Result<Vec<_>>>()?;
-    for entry in std::fs::read_dir(assets)? {
-        let entry = entry?;
-        if entry.file_type()?.is_file() {
-            copy(&entry.path(), staged_assets.join(entry.file_name()), 0o644)?;
-        }
+    // The engines' configs name their binaries by the root-owned copies.
+    let in_root = |path: &Path, present: bool| if present { root.join(path.file_name().unwrap_or_default()) } else { path.to_path_buf() };
+    let mut config_bytes = Vec::new();
+    for (run, path) in engines.iter().zip(engine_configs) {
+        let mut run = (*run).clone();
+        run.set_naive_binary(&in_root(&paths.naive, true));
+        run.set_ovpn_binary(&in_root(&paths.ovpn, has_ovpn));
+        run.set_cp_binary(&in_root(&paths.cp, has_cp));
+        let bytes = run.config_for(&Peers::Pids(Vec::new()), false);
+        write_private(path, &bytes).map_err(CmdError::io)?;
+        config_bytes.push((name_of(path)?, bytes));
     }
-    Ok((binaries, staged_assets))
+    let xray_config = std::fs::read(config_path).map_err(CmdError::io)?;
+
+    let mut items: Vec<Item> = Vec::new();
+    for binary in &binaries {
+        items.push(Item { rel: name_of(binary)?, source: Source::Path(binary), mode: 0o755 });
+    }
+    items.push(Item { rel: name_of(config_path)?, source: Source::Bytes(&xray_config), mode: 0o644 });
+    for (rel, bytes) in &config_bytes {
+        items.push(Item { rel: rel.clone(), source: Source::Bytes(bytes), mode: 0o644 });
+    }
+    let asset_files: Vec<(String, PathBuf)> = std::fs::read_dir(&paths.assets)
+        .map_err(CmdError::io)?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .map(|entry| (format!("assets/{}", entry.file_name().to_string_lossy()), entry.path()))
+        .collect();
+    for (rel, path) in &asset_files {
+        items.push(Item { rel: rel.clone(), source: Source::Path(path), mode: 0o644 });
+    }
+    let stage_dir = paths.run_dir.join("elevated");
+    let staged = stage(&stage_dir, &items).map_err(CmdError::io)?;
+
+    let mut args: Vec<OsString> = vec![
+        "/bin/sh".into(), "-c".into(), SCRIPT.into(), "sh".into(),
+        root.clone().into_os_string(), stage_dir.into_os_string(), staged.manifest.into(),
+        name_of(&paths.helper)?.into(),
+        root.join(name_of(&paths.xray)?).into_os_string(),
+        root.join(name_of(config_path)?).into_os_string(),
+        root.join("assets").into_os_string(),
+    ];
+    for ((run, _), (rel, _)) in engines.iter().zip(engine_configs).zip(&config_bytes) {
+        args.push("--engine".into());
+        args.push(root.join(name_of(&paths.engine)?).into_os_string());
+        args.push(run.mode.into());
+        args.push(root.join(rel).into_os_string());
+    }
+    Ok(RootLaunch { args })
 }
 
 /// TUN on Windows and macOS. Follow the elevated worker's log and ask it
@@ -1154,44 +1148,4 @@ async fn probe_delay(port: u16, probe_url: &str) -> i64 {
         response.status().is_success().then(|| started.elapsed().as_millis() as i64)
     })
     .await
-}
-
-#[cfg(all(test, not(any(windows, target_os = "macos"))))]
-mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
-    use super::stage_for_root;
-
-    #[test]
-    fn staging_copies_what_root_runs() {
-        let root = std::env::temp_dir().join(format!("uniray-stage-{}", std::process::id()));
-        let source = root.join("mount");
-        std::fs::create_dir_all(source.join("resources")).unwrap();
-        std::fs::write(source.join("uniray-helper"), b"helper").unwrap();
-        std::fs::write(source.join("uniray-xray"), b"xray").unwrap();
-        std::fs::write(source.join("resources/geoip.dat"), b"ip").unwrap();
-        std::fs::write(source.join("resources/geosite.dat"), b"site").unwrap();
-
-        std::fs::write(source.join("uniray-engine"), b"engine").unwrap();
-
-        let dir = root.join("run/elevated");
-        let binaries = [source.join("uniray-helper"), source.join("uniray-xray"), source.join("uniray-engine")];
-        let stage = || {
-            let binaries: Vec<&std::path::Path> = binaries.iter().map(|binary| binary.as_path()).collect();
-            stage_for_root(&dir, &binaries, &source.join("resources")).unwrap()
-        };
-        let (staged, assets) = stage();
-        let [helper, xray, engine] = <[std::path::PathBuf; 3]>::try_from(staged).unwrap();
-        assert_eq!(helper, dir.join("uniray-helper"));
-        assert_eq!(std::fs::read(&helper).unwrap(), b"helper");
-        assert_eq!(std::fs::read(&xray).unwrap(), b"xray");
-        assert_eq!(std::fs::read(&engine).unwrap(), b"engine");
-        assert_eq!(std::fs::read(assets.join("geosite.dat")).unwrap(), b"site");
-        assert_eq!(std::fs::metadata(&helper).unwrap().permissions().mode() & 0o777, 0o755);
-        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
-        // Again over the previous copies, as on the next connect.
-        stage();
-
-        std::fs::remove_dir_all(&root).unwrap();
-    }
 }

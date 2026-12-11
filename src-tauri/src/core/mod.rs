@@ -9,6 +9,9 @@ pub(crate) mod kill_switch;
 mod desktop;
 #[cfg(desktop)]
 mod elevated;
+#[cfg(all(desktop, unix))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod root_stage;
 #[cfg(mobile)]
 mod mobile;
 
