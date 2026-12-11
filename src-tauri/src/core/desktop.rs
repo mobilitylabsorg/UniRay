@@ -274,6 +274,14 @@ pub async fn system_dns() -> Vec<String> {
 #[cfg(unix)]
 fn read_system_dns() -> Vec<String> {
     use crate::network::{provider_dns, resolv_conf_servers};
+    // While a TUN run is up (and after one that could not put the DNS back)
+    // the services' DNS is the tunnel's address, and /etc/resolv.conf with
+    // it: reconnecting would take that for the network's. What DHCP gave the
+    // physical interface stays the network's own.
+    #[cfg(target_os = "macos")]
+    if let Some(server) = dhcp_dns() {
+        return vec![server];
+    }
     // With systemd-resolved /etc/resolv.conf names only its local stub; the
     // network's servers are in the other file. macOS keeps /etc/resolv.conf
     // current itself.
@@ -286,6 +294,19 @@ fn read_system_dns() -> Vec<String> {
         }
     }
     Vec::new()
+}
+
+/// The DNS server DHCP gave the physical interface (`ipconfig getoption`
+/// names the first), whatever the network service is set to now.
+#[cfg(target_os = "macos")]
+fn dhcp_dns() -> Option<String> {
+    let uplink = crate::uplink::detect()?;
+    let output = std::process::Command::new("/usr/sbin/ipconfig")
+        .args(["getoption", &uplink.name, "domain_name_server"])
+        .output()
+        .ok()?;
+    let servers = String::from_utf8_lossy(&output.stdout).split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+    crate::network::provider_dns(&servers).map(|ip| ip.to_string())
 }
 
 /// Whether a new interface may have an IPv6 address: on Linux not where
