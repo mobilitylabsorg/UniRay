@@ -208,6 +208,7 @@ pub fn run() {
             corp::corp_switch,
             corp::corp_with_vpn,
             corp::corp_otp_code,
+            corp::corp_otp_answer,
             commands::connect,
             commands::disconnect,
             commands::test_delays,

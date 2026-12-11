@@ -338,7 +338,10 @@ pub(crate) async fn prepare_corps(app: &AppHandle, server: Option<&Server>, sett
     let mut runs: Vec<CorpRun> = Vec::new();
     let mut names: Vec<String> = Vec::new();
     let mut taken = vec![settings.mixed_port];
-    for (corp, front) in corps {
+    for (mut corp, front) in corps {
+        if corp.asks_otp() {
+            corp.otp_code = crate::corp::ask_otp(app, &corp).await?;
+        }
         let named = |message: String| CmdError::new("corpVia", format!("{}: {message}", corp.name));
         let Some(binary) = crate::corp::binary(app, corp.kind) else {
             return Err(named("this build cannot run this corporate network".into()));

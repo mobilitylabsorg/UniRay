@@ -20,6 +20,34 @@ import (
 	"time"
 )
 
+// otpSource gives the one-time code for each login: "" when stop closed
+// first, an error when there is no code to give.
+type otpSource interface {
+	login(stop <-chan struct{}) (string, error)
+}
+
+// typedCode is the one code the user typed for this run: a server takes
+// each code once, so a second login has none.
+type typedCode struct {
+	mu   sync.Mutex
+	code string
+}
+
+func (c *typedCode) login(<-chan struct{}) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	code := c.code
+	if code == "" {
+		return "", errors.New("the server asks for a new one-time code: connect again and enter it")
+	}
+	c.code = ""
+	return code, nil
+}
+
+func (t *totp) login(stop <-chan struct{}) (string, error) {
+	return t.next(stop), nil
+}
+
 // totp is a time-based one-time password generator (RFC 6238), from a
 // base32 key or an otpauth:// URI as authenticator apps export them.
 type totp struct {

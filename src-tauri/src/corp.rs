@@ -5,7 +5,7 @@
 //! with an engine of its own.
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use uniray_core::corp::{self, CorpKind, CorpNetwork, OtpMode, ProfileInfo, Pushed, Via};
 
 use crate::app::{emit_state, App};
@@ -314,6 +314,64 @@ pub fn corp_otp_code(app: AppHandle, id: String) -> CmdResult<Option<OtpCode>> {
     Ok(Some(OtpCode { code, remaining }))
 }
 
+/// How long a connection waits for the user to type a one-time code.
+const OTP_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// The connections waiting for a typed code, by network id.
+static OTP_ASKED: std::sync::Mutex<Vec<(String, tokio::sync::oneshot::Sender<Option<String>>)>> = std::sync::Mutex::new(Vec::new());
+
+/// What the window is told to ask for (`corp-otp`).
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OtpRequest {
+    id: String,
+    name: String,
+}
+
+/// The one-time code for network `corp`, typed by the user: the window is
+/// brought forward and asked (`corp-otp`), and the connection waits for
+/// [`corp_otp_answer`].
+pub(crate) async fn ask_otp(app: &AppHandle, corp: &CorpNetwork) -> CmdResult<String> {
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    {
+        let mut asked = OTP_ASKED.lock().unwrap();
+        // A newer question replaces one still open for the same network.
+        asked.retain(|(id, _)| *id != corp.id);
+        asked.push((corp.id.clone(), answer));
+    }
+    #[cfg(desktop)]
+    crate::tray::show_main_window(app);
+    let _ = app.emit("corp-otp", OtpRequest { id: corp.id.clone(), name: corp.name.clone() });
+    logs::push(app, &format!("[Info] corp: {}: waiting for the one-time code", corp.name));
+    let code = tokio::time::timeout(OTP_WAIT, answered).await;
+    OTP_ASKED.lock().unwrap().retain(|(id, answer)| *id != corp.id || !answer.is_closed());
+    match code {
+        Ok(Ok(Some(code))) => Ok(code),
+        Ok(_) => Err(CmdError::new("otpCancelled", format!("{}: no one-time code entered", corp.name))),
+        Err(_) => Err(CmdError::new("otpCancelled", format!("{}: the one-time code was not entered in time", corp.name))),
+    }
+}
+
+/// The user's answer to `corp-otp` for network `id`: the code, or `None`
+/// to give up connecting.
+#[tauri::command]
+pub fn corp_otp_answer(id: String, code: Option<String>) -> CmdResult<()> {
+    let code = code.map(|code| code.split_whitespace().collect::<String>());
+    if code.as_deref().is_some_and(|code| code.is_empty() || code.len() > 64) {
+        return Err(CmdError::new("invalidSettings", "enter the one-time code"));
+    }
+    let answer = {
+        let mut asked = OTP_ASKED.lock().unwrap();
+        let at = asked.iter().position(|(asked_id, _)| *asked_id == id);
+        at.map(|at| asked.remove(at).1)
+    };
+    let Some(answer) = answer else {
+        return Err(CmdError::new("notFound", "the connection no longer waits for this code"));
+    };
+    let _ = answer.send(code);
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn corp_save(app: AppHandle, update: CorpUpdate) -> CmdResult<()> {
     let clean = |items: Vec<String>| -> Vec<String> {
@@ -366,9 +424,6 @@ pub async fn corp_save(app: AppHandle, update: CorpUpdate) -> CmdResult<()> {
                 }
                 if let Some(secret) = update.otp_secret {
                     corp.otp_secret = secret.trim().to_owned();
-                }
-                if corp.otp_mode != OtpMode::Off && corp.otp_secret.is_empty() {
-                    return Err(CmdError::new("invalidSettings", "a one-time code needs its key"));
                 }
             }
             if corp.kind == CorpKind::CheckPoint {

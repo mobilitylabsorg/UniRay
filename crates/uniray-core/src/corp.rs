@@ -58,9 +58,15 @@ pub struct CorpNetwork {
     pub password: String,
     /// OpenVPN: a one-time password (TOTP) for each login, from this key
     /// (base32 or an `otpauth://` link, see [`crate::otp`]), as `otp_mode`
-    /// says; the engine computes the code itself, at each login.
+    /// says; the engine computes the code itself, at each login. Empty with
+    /// a mode set: the user types the code at each connection
+    /// ([`Self::otp_code`]).
     pub otp_secret: String,
     pub otp_mode: OtpMode,
+    /// The code the user typed for this run, when there is no `otp_secret`.
+    /// Never stored.
+    #[serde(skip)]
+    pub otp_code: String,
     /// Route what the server pushes (networks, DNS, domains) into the tunnel,
     /// besides [`Self::routes`] and [`Self::domains`].
     #[serde(default = "yes")]
@@ -291,6 +297,12 @@ pub fn gateway_info(gateway: &str) -> Result<ProfileInfo> {
 
 impl CorpNetwork {
     /// Where it connects, as the UI shows it.
+    /// An OpenVPN login that takes a one-time code without the key to make
+    /// it: the user types the code at each connection.
+    pub fn asks_otp(&self) -> bool {
+        self.kind == CorpKind::OpenVpn && self.otp_mode != OtpMode::Off && self.otp_secret.is_empty()
+    }
+
     pub fn info(&self) -> Result<ProfileInfo> {
         match self.kind {
             CorpKind::OpenVpn => profile_info(&self.profile),
@@ -416,6 +428,12 @@ pub fn prepare_at(corp: &CorpNetwork, port: u16, ipv6: bool, binary: &Path, way:
 /// The engine's `ovpn` section, the bypass rule and the front.
 fn prepare_ovpn(corp: &CorpNetwork, ipv6: bool, binary: &Path, way: Way, cached_ip: Option<IpAddr>) -> Result<(Value, Vec<Bypass>, Option<config::CorpFront>)> {
     let remote = profile_info(&corp.profile)?;
+    let (otp_secret, otp_code) = match corp.otp_mode {
+        OtpMode::Off => ("", ""),
+        _ if !corp.otp_secret.is_empty() => (corp.otp_secret.as_str(), ""),
+        _ if !corp.otp_code.is_empty() => ("", corp.otp_code.as_str()),
+        _ => return Err(Error::InvalidConfig("no one-time code entered".into())),
+    };
     let (server, front, bypass) = match way {
         Way::Direct => {
             let addr = match cached_ip {
@@ -441,8 +459,9 @@ fn prepare_ovpn(corp: &CorpNetwork, ipv6: bool, binary: &Path, way: Way, cached_
             "profile": corp.profile,
             "username": corp.username,
             "password": corp.password,
-            "otpSecret": if corp.otp_mode == OtpMode::Off { "" } else { corp.otp_secret.as_str() },
-            "otpMode": if corp.otp_secret.is_empty() { "" } else { corp.otp_mode.engine_name() },
+            "otpSecret": otp_secret,
+            "otpCode": otp_code,
+            "otpMode": corp.otp_mode.engine_name(),
             "server": server.ip().to_string(),
             "port": server.port(),
             "proto": remote.proto,
@@ -678,6 +697,32 @@ mod tests {
         assert_eq!((front.port, front.host.as_str(), front.remote_port, front.network), (40300, "203.0.113.7", 1195, "udp"));
         let engine: Value = serde_json::from_slice(&run.engine.config_for(&crate::engine::Peers::Pids(vec![]), false)).unwrap();
         assert_eq!((engine["ovpn"]["server"].as_str(), engine["ovpn"]["port"].as_u64()), (Some("127.0.0.1"), Some(40300)));
+    }
+
+    #[test]
+    fn prepare_hands_the_engine_a_key_or_the_typed_code() {
+        let corp = CorpNetwork { profile: "client\nremote 203.0.113.7 1195\n".into(), otp_mode: OtpMode::Append, ..Default::default() };
+        let ovpn = |corp: &CorpNetwork| -> Result<Value> {
+            let run = prepare(corp, 40200, false, Path::new("x"), Way::Direct)?;
+            let engine: Value = serde_json::from_slice(&run.engine.config_for(&crate::engine::Peers::Pids(vec![]), false)).unwrap();
+            Ok(engine["ovpn"].clone())
+        };
+        assert!(corp.asks_otp());
+        assert!(ovpn(&corp).is_err(), "no key and no code");
+
+        let typed = ovpn(&CorpNetwork { otp_code: "123456".into(), ..corp.clone() }).unwrap();
+        assert_eq!((typed["otpMode"].as_str(), typed["otpCode"].as_str(), typed["otpSecret"].as_str()), (Some("append"), Some("123456"), Some("")));
+
+        let keyed = CorpNetwork { otp_secret: "JBSWY3DPEHPK3PXP".into(), otp_code: "123456".into(), ..corp.clone() };
+        assert!(!keyed.asks_otp());
+        let keyed = ovpn(&keyed).unwrap();
+        assert_eq!((keyed["otpCode"].as_str(), keyed["otpSecret"].as_str()), (Some(""), Some("JBSWY3DPEHPK3PXP")));
+
+        let off = ovpn(&CorpNetwork { otp_mode: OtpMode::Off, otp_secret: "JBSWY3DPEHPK3PXP".into(), ..corp.clone() }).unwrap();
+        assert_eq!((off["otpMode"].as_str(), off["otpSecret"].as_str()), (Some(""), Some("")));
+        // Typed for one run, never written to the store.
+        let stored = serde_json::to_value(CorpNetwork { otp_code: "123456".into(), ..corp }).unwrap();
+        assert!(stored.get("otpCode").is_none());
     }
 
     #[test]

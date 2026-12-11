@@ -379,7 +379,13 @@ onBeforeUnmount(() => clearInterval(otpTimer));
             autocapitalize="off"
             spellcheck="false"
           />
-          <span class="row-hint">{{ otpCode ? t("corp.otpCode", { code: otpCode.code, seconds: otpCode.remaining }) : t("corp.otpSecretHint") }}</span>
+          <span class="row-hint">{{
+            otpCode
+              ? t("corp.otpCode", { code: otpCode.code, seconds: otpCode.remaining })
+              : corp.hasOtpSecret || otpSecret.trim() !== ""
+                ? t("corp.otpSecretHint")
+                : t("corp.otpAskHint")
+          }}</span>
         </template>
       </div>
 
