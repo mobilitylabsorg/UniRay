@@ -88,10 +88,76 @@ fn subnet(cidr: &str) -> io::Result<String> {
     }
 }
 
+/// The local network the policy leaves open: the uplink interface and its
+/// directly-connected IPv4 subnets (`Lan` in `src-tauri/src/core/kill_switch.rs`).
+type Lan = (Option<String>, BTreeSet<String>);
+
+/// An IPv4 subnet to open as it is, no wider than `/16`: a wide prefix would
+/// let the corporate ranges (10.x) around the tunnel.
+fn lan_subnet(cidr: &str) -> io::Result<String> {
+    let bad = || io::Error::other(format!("invalid Kill Switch local subnet {cidr:?}"));
+    let (addr, prefix) = cidr.split_once('/').ok_or_else(bad)?;
+    let prefix: u32 = prefix.parse().map_err(|_| bad())?;
+    match addr.parse::<IpAddr>().map_err(|_| bad())? {
+        IpAddr::V4(addr) if (16..=30).contains(&prefix) => {
+            let net = Ipv4Addr::from(u32::from(addr) & (u32::MAX << (32 - prefix)));
+            Ok(format!("{net}/{prefix}"))
+        }
+        _ => Err(bad()),
+    }
+}
+
+/// Rules for the local network. The names and subnets come from the app, so
+/// they are checked as strictly as the tunnel's. PF's `(if:network)` follows
+/// the interface's addresses when the network changes. Discovery traffic
+/// (mDNS, SSDP, DHCP-less link-local) is allowed on the interface; ordinary
+/// DNS to the LAN is not, or the router's resolver would see every query.
+fn lan_rules(lan: &Lan) -> io::Result<String> {
+    let (interface, subnets) = lan;
+    let mut out = String::new();
+    let Some(interface) = interface.as_deref() else {
+        // No interface known: only the subnets themselves.
+        let subnets = subnets.iter().map(|cidr| lan_subnet(cidr)).collect::<io::Result<BTreeSet<_>>>()?;
+        if !subnets.is_empty() {
+            let list = subnets.iter().cloned().collect::<Vec<_>>().join(", ");
+            out.push_str(&format!("block drop out quick inet proto {{ tcp udp }} to {{ {list} }} port 53 no state\n"));
+            out.push_str(&format!("pass out quick inet from any to {{ {list} }} no state\n"));
+        }
+        out.push_str(LAN_DISCOVERY_ANY);
+        return Ok(out);
+    };
+    let valid = !interface.is_empty()
+        && interface.len() <= 16
+        && interface.starts_with(|c: char| c.is_ascii_lowercase())
+        && interface.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && interface.ends_with(|c: char| c.is_ascii_digit())
+        && !interface.starts_with("utun")
+        && !interface.starts_with("lo");
+    if !valid {
+        return Err(io::Error::other(format!("invalid Kill Switch uplink interface {interface:?}")));
+    }
+    out.push_str(&format!(
+        "block drop out quick on {interface} proto {{ tcp udp }} to ({interface}:network) port 53 no state\n"
+    ));
+    out.push_str(&format!("pass out quick on {interface} from any to ({interface}:network) no state\n"));
+    out.push_str(&format!("pass out quick on {interface} inet from any to ({interface}:broadcast) no state\n"));
+    out.push_str(&format!(
+        "pass out quick on {interface} inet from any to {{ 169.254.0.0/16, 224.0.0.0/24, 239.255.255.250, 255.255.255.255 }} no state\n"
+    ));
+    out.push_str(&format!("pass out quick on {interface} inet6 from any to {{ fe80::/10, ff02::/16 }} no state\n"));
+    Ok(out)
+}
+
+const LAN_DISCOVERY_ANY: &str = concat!(
+    "pass out quick inet from any to { 169.254.0.0/16, 224.0.0.0/24, 239.255.255.250, 255.255.255.255 } no state\n",
+    "pass out quick inet6 from any to { fe80::/10, ff02::/16 } no state\n",
+);
+
 fn rules(
     interface: &str,
     sources: &BTreeSet<String>,
     peers: &BTreeSet<SocketAddr>,
+    lan: Option<&Lan>,
 ) -> io::Result<String> {
     if interface
         .strip_prefix("utun")
@@ -127,6 +193,9 @@ fn rules(
     policy.push_str(&format!(
         "pass out quick proto {{ tcp udp }} group {CORE_GID} no state\n"
     ));
+    if let Some(lan) = lan {
+        policy.push_str(&lan_rules(lan)?);
+    }
     policy.push_str(IDLE_POLICY);
     Ok(policy)
 }
@@ -172,9 +241,9 @@ impl Drop for Session {
 }
 
 pub fn arm(path: &Path) -> io::Result<Session> {
-    let (interface, sources, peers): (String, BTreeSet<String>, BTreeSet<SocketAddr>) =
+    let (interface, sources, peers, lan): (String, BTreeSet<String>, BTreeSet<SocketAddr>, Option<Lan>) =
         serde_json::from_reader(File::open(path)?)?;
-    let policy = rules(&interface, &sources, &peers)?;
+    let policy = rules(&interface, &sources, &peers, lan.as_ref())?;
     let mut lock = lock()?;
     let session = std::process::id();
     lock.set_len(0)?;
@@ -466,7 +535,7 @@ mod tests {
             Ok(String::new())
         };
         let sources = ["172.19.0.1/30".to_owned()].into();
-        let first = rules("utun90", &sources, &BTreeSet::new()).unwrap();
+        let first = rules("utun90", &sources, &BTreeSet::new(), None).unwrap();
         install(&first, &state, &marker, &fake_pf).unwrap();
         assert_eq!(loaded.borrow().as_str(), first);
         // A helper belonging to a previous connection cannot close this run.
@@ -474,7 +543,7 @@ mod tests {
         assert_eq!(loaded.borrow().as_str(), first);
         // A failed replacement leaves both these rules and the token intact.
         fail_load.set(true);
-        let second = rules("utun91", &sources, &BTreeSet::new()).unwrap();
+        let second = rules("utun91", &sources, &BTreeSet::new(), None).unwrap();
         assert!(install(&second, &state, &marker, &fake_pf).is_err());
         assert_eq!(loaded.borrow().as_str(), first);
         assert!(state.exists());
@@ -526,7 +595,7 @@ mod tests {
         let (loaded, enables) = (RefCell::new(String::new()), Cell::new(0));
         let pf = recording_pf(&loaded, &enables);
         let sources = ["172.19.0.1/30".to_owned()].into();
-        let tunnel = rules("utun90", &sources, &BTreeSet::new()).unwrap();
+        let tunnel = rules("utun90", &sources, &BTreeSet::new(), None).unwrap();
         install(&tunnel, &state, &marker, &pf).unwrap();
         assert!(marker.exists() && state.exists());
         // The daemon restarting alone (token still there) leaves the tunnel rules.
@@ -741,7 +810,7 @@ mod tests {
         ] {
             assert!(subnet(bad).is_err(), "{bad:?}");
         }
-        assert!(rules("utun93", &["172.19.0.1".to_owned()].into(), &BTreeSet::new()).is_err());
+        assert!(rules("utun93", &["172.19.0.1".to_owned()].into(), &BTreeSet::new(), None).is_err());
     }
 
     #[test]
@@ -752,7 +821,7 @@ mod tests {
         ]
         .into();
         let sources = ["172.19.0.1/30".to_owned(), "fdfe:dcba:9876::1/126".to_owned()].into();
-        let text = rules("utun92", &sources, &peers).unwrap();
+        let text = rules("utun92", &sources, &peers, None).unwrap();
         assert!(text.contains("pass out quick on utun92 from 172.19.0.0/30 to any no state"));
         assert!(text.contains("pass out quick on utun92 from fdfe:dcba:9876::/126 to any no state"));
         assert!(text.contains("to 192.0.2.4 port 443 user root"));
@@ -762,8 +831,57 @@ mod tests {
         assert!(core < text.find("block drop out quick all").unwrap());
         assert!(text.ends_with("block drop out quick all\n"));
         for invalid in ["en0", "utun", "utun1\npass out all"] {
-            assert!(rules(invalid, &sources, &peers).is_err());
+            assert!(rules(invalid, &sources, &peers, None).is_err());
         }
         pf(&["-n", "-a", ANCHOR, "-f", "-"], Some(&text)).unwrap();
+    }
+
+    #[test]
+    fn local_network_rules_follow_the_interface_and_open_nothing_wholesale() {
+        let sources = ["172.19.0.1/30".to_owned()].into();
+        let lan: Lan = (Some("en0".into()), ["192.168.119.0/24".to_owned()].into());
+        let text = rules("utun92", &sources, &BTreeSet::new(), Some(&lan)).unwrap();
+        for line in [
+            "pass out quick on en0 from any to (en0:network) no state\n",
+            "pass out quick on en0 inet from any to (en0:broadcast) no state\n",
+            "block drop out quick on en0 proto { tcp udp } to (en0:network) port 53 no state\n",
+        ] {
+            assert!(text.contains(line), "{line}");
+        }
+        assert!(text.contains("169.254.0.0/16") && text.contains("239.255.255.250") && text.contains("ff02::/16"));
+        // Before the final block, after the core's rule, DNS block before the pass.
+        let block = text.find("block drop out quick all").unwrap();
+        let pass = text.find("pass out quick on en0 from any to (en0:network)").unwrap();
+        assert!(text.find("block drop out quick on en0").unwrap() < pass && pass < block);
+        // No RFC1918 range is opened as such; the physical subnet is not listed either.
+        for wide in ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] {
+            assert!(!text.contains(wide), "{wide}");
+        }
+        assert!(rules("utun92", &sources, &BTreeSet::new(), None).unwrap().find("en0").is_none());
+        // Subnets alone (no interface), and strict validation of both.
+        let fixed: Lan = (None, ["192.168.119.0/24".to_owned()].into());
+        let text = rules("utun92", &sources, &BTreeSet::new(), Some(&fixed)).unwrap();
+        assert!(text.contains("pass out quick inet from any to { 192.168.119.0/24 } no state"));
+        for bad in ["utun5", "lo0", "en0 any", "en0\npass out all", "", "EN0", "en"] {
+            let lan: Lan = (Some(bad.into()), BTreeSet::new());
+            assert!(rules("utun92", &sources, &BTreeSet::new(), Some(&lan)).is_err(), "{bad:?}");
+        }
+        for bad in ["10.0.0.0/8", "0.0.0.0/0", "192.168.1.1", "192.168.1.0/31", "fd00::/8", "x/24"] {
+            let lan: Lan = (None, [bad.to_owned()].into());
+            assert!(rules("utun92", &sources, &BTreeSet::new(), Some(&lan)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn local_network_rules_parse_in_pf() {
+        let sources = ["172.19.0.1/30".to_owned()].into();
+        for lan in [
+            (Some("lo0".to_owned()), BTreeSet::new()),
+            (Some("en0".to_owned()), BTreeSet::new()),
+            (None, ["192.168.119.0/24".to_owned()].into()),
+        ] {
+            let Ok(text) = rules("utun92", &sources, &BTreeSet::new(), Some(&lan)) else { continue };
+            pf(&["-n", "-a", ANCHOR, "-f", "-"], Some(&text)).unwrap();
+        }
     }
 }

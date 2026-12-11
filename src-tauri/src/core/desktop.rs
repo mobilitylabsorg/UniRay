@@ -142,7 +142,12 @@ impl Running {
             let hosts: Vec<_> = runtime.corps.iter().filter_map(|corp| {
                 Some((corp.host.clone()?, corp.engine.bypass.first()?.addr.ip()))
             }).collect();
-            let path = super::kill_switch::prepare(&built.config, peers, &hosts, &state.paths.run_dir).await?;
+            let lan = if settings.kill_switch_lan {
+                tauri::async_runtime::spawn_blocking(crate::uplink::detect).await.ok().flatten().as_ref().map(super::kill_switch::lan_of)
+            } else {
+                None
+            };
+            let path = super::kill_switch::prepare(&built.config, peers, &hosts, lan, &state.paths.run_dir).await?;
             // The list's endpoints for the helper's delay test (see the function).
             super::kill_switch::write_probe_scope(&all_servers, &state.paths.run_dir).map_err(CmdError::io)?;
             Some(path)
@@ -844,8 +849,17 @@ pub async fn measure_delays(
     for batch in servers.chunks(PROBE_BATCH) {
         if let Err(err) = probe_batch(app, batch, &settings, &on_result).await {
             logs::push(app, &format!("[Warning] delay test failed: {}", err.message));
-            for server in batch {
-                on_result(&server.id, -1);
+            // One server whose config the core refuses (an unencrypted vless to a
+            // public address, say) fails the whole batch. Try the servers one by
+            // one so that the valid ones still get their delay.
+            if batch.len() > 1 {
+                for server in batch {
+                    if probe_batch(app, std::slice::from_ref(server), &settings, &on_result).await.is_err() {
+                        on_result(&server.id, -1);
+                    }
+                }
+            } else {
+                on_result(&batch[0].id, -1);
             }
         }
     }

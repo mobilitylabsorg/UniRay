@@ -355,6 +355,8 @@ const en: typeof ru = {
     blockAds: "Block ads and trackers",
     blockAdsHint: "Ads and trackers via geosite",
     killSwitchHint: "Arms on the next TUN connection. After a drop or disconnect, Internet access stays blocked until you turn Kill Switch off.",
+    killSwitchLan: "Allow local network",
+    killSwitchLanHint: "The router, printers, NAS and AirPlay on your own subnet stay reachable under Kill Switch. All other traffic still goes only through the tunnel.",
     killSwitchArmed: "Protection is active. Turn Kill Switch off to restore regular Internet access.",
     interfaceName: "Network interface name",
     interfaceNameHintDesktop: "A neutral name stands out less among interfaces",

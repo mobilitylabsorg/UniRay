@@ -122,6 +122,7 @@ export interface Settings {
   logLevel: string;
   interfaceName: string;
   killSwitch: boolean;
+  killSwitchLan: boolean;
   perApp: { mode: PerAppMode; packages: string[] };
   stealth: boolean;
   stealthRootTun: boolean;
