@@ -518,9 +518,20 @@ fn from_config(source: &Value, settings: &Settings, runtime: &Runtime) -> Result
         if let Some(api_tag) = api_tag {
             rules.retain(|rule| rule["outboundTag"] != api_tag);
         }
-        for rule in rules {
+        for rule in rules.iter_mut() {
             retarget_inbound_tags(rule, &provider_tags, &our_tags);
         }
+    }
+    let tags_of = |protocols: &[&str]| -> Vec<String> {
+        config["outbounds"].as_array().into_iter().flatten()
+            .filter(|outbound| outbound["protocol"].as_str().is_some_and(|protocol| protocols.contains(&protocol)))
+            .filter_map(|outbound| outbound["tag"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let (freedom_tags, block_tags) = (tags_of(&["freedom"]), tags_of(&["blackhole"]));
+    if let Some(rules) = config.pointer_mut("/routing/rules").and_then(Value::as_array_mut) {
+        let quic_direct = direct_quic_before_block(rules, &freedom_tags, &block_tags);
+        *rules = quic_direct;
     }
     config["inbounds"] = ours.into();
 
@@ -542,6 +553,43 @@ fn from_config(source: &Value, settings: &Settings, runtime: &Runtime) -> Result
     apply_corps(&mut config, settings, &runtime.corps, None, &direct);
     apply_observability(&mut config, settings, runtime);
     Ok(Built { config, proxy_tags })
+}
+
+/// Providers often block QUIC with a bare `udp:443 -> block` rule ahead of
+/// their direct rules, meant to push browsers to TCP through the proxy. It
+/// also catches UDP 443 to the sites they send direct, such as the TURN
+/// servers of a video call (Yandex Telemost relays media over UDP 443), which
+/// then falls back to TCP and takes long to connect. The direct rules that
+/// come after such a block are copied in front of it for UDP 443 only, so the
+/// block still applies to everything the provider proxies.
+fn direct_quic_before_block(rules: &[Value], freedom_tags: &[String], block_tags: &[String]) -> Vec<Value> {
+    const SELECTORS: [&str; 7] = ["domain", "ip", "source", "sourcePort", "inboundTag", "protocol", "user"];
+    let tag_in = |rule: &Value, tags: &[String]| rule["outboundTag"].as_str().is_some_and(|tag| tags.iter().any(|t| t == tag));
+    let is_udp = |rule: &Value| rule["network"].as_str().is_some_and(|network| network.split(',').any(|n| n.trim() == "udp"));
+    let is_quic_block = |rule: &Value| {
+        tag_in(rule, block_tags)
+            && is_udp(rule)
+            && rule["port"].as_str().map(str::trim) == Some("443")
+            && SELECTORS.iter().all(|key| rule.get(*key).is_none())
+    };
+    let mut out = Vec::with_capacity(rules.len());
+    for (index, rule) in rules.iter().enumerate() {
+        if is_quic_block(rule) {
+            for later in &rules[index + 1..] {
+                let by_target = later.get("domain").is_some() || later.get("ip").is_some();
+                let unrestricted = later.get("port").is_none() && later.get("protocol").is_none()
+                    && later["network"].as_str().is_none_or(|_| is_udp(later));
+                if tag_in(later, freedom_tags) && by_target && unrestricted {
+                    let mut copy = later.clone();
+                    copy["network"] = json!("udp");
+                    copy["port"] = json!("443");
+                    out.push(copy);
+                }
+            }
+        }
+        out.push(rule.clone());
+    }
+    out
 }
 
 fn free_outbound_tag(outbounds: &[Value], preferred: &str) -> String {
