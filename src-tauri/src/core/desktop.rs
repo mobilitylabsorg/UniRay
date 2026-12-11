@@ -853,8 +853,17 @@ pub async fn measure_delays(
     for batch in servers.chunks(PROBE_BATCH) {
         if let Err(err) = probe_batch(app, batch, &settings, &on_result).await {
             logs::push(app, &format!("[Warning] delay test failed: {}", err.message));
-            for server in batch {
-                on_result(&server.id, -1);
+            // One server whose config the core refuses (an unencrypted vless to a
+            // public address, say) fails the whole batch. Try the servers one by
+            // one so that the valid ones still get their delay.
+            if batch.len() > 1 {
+                for server in batch {
+                    if probe_batch(app, std::slice::from_ref(server), &settings, &on_result).await.is_err() {
+                        on_result(&server.id, -1);
+                    }
+                }
+            } else {
+                on_result(&batch[0].id, -1);
             }
         }
     }
