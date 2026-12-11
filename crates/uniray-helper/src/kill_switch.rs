@@ -145,7 +145,30 @@ fn lan_rules(lan: &Lan) -> io::Result<String> {
         "pass out quick on {interface} inet from any to {{ 169.254.0.0/16, 224.0.0.0/24, 239.255.255.250, 255.255.255.255 }} no state\n"
     ));
     out.push_str(&format!("pass out quick on {interface} inet6 from any to {{ fe80::/10, ff02::/16 }} no state\n"));
+    out.push_str(&vm_bridge_rules(interface));
     Ok(out)
+}
+
+/// Host-side interfaces of local virtual machines and the Thunderbolt bridge:
+/// tart, UTM, Docker Desktop and other Virtualization.framework VMs
+/// (bridge100+), VMware Fusion (vmnet), Parallels (vnic). PF takes rules for
+/// an interface that does not exist yet, and `(if:network)` follows it once
+/// it appears, so a VM started after the Kill Switch is reachable too.
+const VM_BRIDGES: [&str; 13] = [
+    "bridge0", "bridge100", "bridge101", "bridge102", "bridge103",
+    "vmnet1", "vmnet2", "vmnet3", "vmnet8", "vnic0", "vnic1", "vnic2", "vnic3",
+];
+
+/// Only the bridge's own subnet, as for the uplink; DNS to it stays closed.
+fn vm_bridge_rules(uplink: &str) -> String {
+    let mut out = String::new();
+    for bridge in VM_BRIDGES.iter().filter(|bridge| **bridge != uplink) {
+        out.push_str(&format!(
+            "block drop out quick on {bridge} proto {{ tcp udp }} to ({bridge}:network) port 53 no state\n\
+             pass out quick on {bridge} from any to ({bridge}:network) no state\n"
+        ));
+    }
+    out
 }
 
 const LAN_DISCOVERY_ANY: &str = concat!(
@@ -858,6 +881,11 @@ mod tests {
             assert!(!text.contains(wide), "{wide}");
         }
         assert!(rules("utun92", &sources, &BTreeSet::new(), None).unwrap().find("en0").is_none());
+        // Local VMs' bridges are open to their own subnet only.
+        assert!(text.contains("pass out quick on bridge100 from any to (bridge100:network) no state\n"));
+        assert!(text.contains("pass out quick on vmnet8 from any to (vmnet8:network) no state\n"));
+        assert!(text.find("block drop out quick on bridge100").unwrap() < text.find("pass out quick on bridge100").unwrap());
+        assert!(!rules("utun92", &sources, &BTreeSet::new(), None).unwrap().contains("bridge100"));
         // Subnets alone (no interface), and strict validation of both.
         let fixed: Lan = (None, ["192.168.119.0/24".to_owned()].into());
         let text = rules("utun92", &sources, &BTreeSet::new(), Some(&fixed)).unwrap();
