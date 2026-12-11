@@ -472,7 +472,7 @@ class VpnPlugin(private val activity: Activity) : Plugin(activity) {
     thread {
       val delay =
         try {
-          Engine.probe(activity, args.mode, args.config, args.url, args.timeout)
+          Engine.probe(activity, args.mode, args.config, args.url, args.timeout, VpnState.isRunning(activity))
         } catch (e: Exception) {
           -1L
         }

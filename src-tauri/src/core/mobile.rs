@@ -733,13 +733,10 @@ pub async fn measure_delays(
     let (servers, engine_servers): (Vec<Server>, Vec<Server>) =
         servers.into_iter().partition(|server| server.source.is_xray());
 
-    if is_disconnected {
-        super::probe_engines(app, &engine_servers, &on_result).await;
-    } else {
-        for server in &engine_servers {
-            on_result(&server.id, -1);
-        }
-    }
+    // The engine probes go by the real network too while the VPN is up: the
+    // plugin relays the engine's server traffic around the tunnel (see
+    // ProbeRelay.kt), so a connected test is as honest as a disconnected one.
+    super::probe_engines(app, &engine_servers, &on_result).await;
 
     // Like the desktop: one throwaway core per batch, with a SOCKS inbound for
     // each server, so the plugin can warm up and time several requests over
