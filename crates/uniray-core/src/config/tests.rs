@@ -952,3 +952,23 @@ fn the_tun_drops_local_discovery_for_every_profile() {
     let config = build(&parse_link(VLESS).unwrap(), &Settings::default(), &proxy_runtime()).unwrap().config;
     assert!(discovery(config["routing"]["rules"].as_array().unwrap()).is_empty());
 }
+
+#[test]
+fn a_provider_quic_block_spares_its_direct_destinations() {
+    let rules = vec![
+        json!({ "network": "udp", "port": "443", "outboundTag": "block", "type": "field" }),
+        json!({ "domain": ["geosite:category-ru"], "outboundTag": "direct", "type": "field" }),
+        json!({ "ip": ["geoip:ru"], "outboundTag": "direct", "type": "field" }),
+        json!({ "ip": ["1.2.3.4"], "port": "80", "outboundTag": "direct" }),
+        json!({ "domain": ["example.com"], "outboundTag": "proxy" }),
+    ];
+    let out = super::direct_quic_before_block(&rules, &["direct".into()], &["block".into()]);
+    assert_eq!(out.len(), 7);
+    assert_eq!(out[0], json!({ "domain": ["geosite:category-ru"], "network": "udp", "port": "443", "outboundTag": "direct", "type": "field" }));
+    assert_eq!(out[1], json!({ "ip": ["geoip:ru"], "network": "udp", "port": "443", "outboundTag": "direct", "type": "field" }));
+    assert_eq!(out[2], rules[0]);
+    assert_eq!(&out[3..], &rules[1..]);
+    // A block with its own targets is the provider's choice and stays alone.
+    let targeted = vec![json!({ "ip": ["9.9.9.9"], "network": "udp", "port": "443", "outboundTag": "block" }), rules[2].clone()];
+    assert_eq!(super::direct_quic_before_block(&targeted, &["direct".into()], &["block".into()]), targeted);
+}
