@@ -109,6 +109,8 @@ pub fn run() {
             let device = device::detect(&mut store, &app.package_info().version.to_string());
             #[cfg(desktop)]
             let mixed_port = store.data.settings.mixed_port;
+            #[cfg(all(desktop, unix))]
+            let stale_run_dir = data_dir.join("run");
             let paths = Paths {
                 run_dir: data_dir.join("run"),
                 #[cfg(desktop)]
@@ -143,6 +145,10 @@ pub fn run() {
                 }
                 sysproxy::init(&data_dir);
                 tauri::async_runtime::spawn(sysproxy::reset_if_stale(mixed_port));
+                // A core the last run left behind (the app was killed) would
+                // go on proxying and hold the port.
+                #[cfg(unix)]
+                tauri::async_runtime::spawn(async move { core::reap_stale_core(&stale_run_dir).await });
             }
             #[cfg(desktop)]
             subscriptions::spawn_auto_update(handle);
@@ -240,6 +246,13 @@ pub fn run() {
             #[cfg(desktop)]
             if let RunEvent::Exit = event {
                 tauri::async_runtime::block_on(core::disconnect(app));
+            }
+            // The window is only hidden when closed. On macOS a click on the
+            // Dock icon, or opening the app again, comes as Reopen: without
+            // this the hidden window has no way back but the tray.
+            #[cfg(target_os = "macos")]
+            if let RunEvent::Reopen { .. } = event {
+                tray::show_main_window(app);
             }
             #[cfg(mobile)]
             let _ = (app, event);
