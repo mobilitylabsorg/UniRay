@@ -124,6 +124,14 @@ export const useAppStore = defineStore("app", () => {
         logs.value.splice(0, logs.value.length - MAX_LOG_LINES);
       }
     });
+    await events.logRenamed((line) => {
+      for (let index = logs.value.length - 1; index >= 0; index--) {
+        if (logs.value[index].id === line.id) {
+          logs.value[index] = line;
+          break;
+        }
+      }
+    });
     await events.updateAvailable((info) => (update.value = info));
     apply(await api.getState());
     logs.value = await api.getLogs();
