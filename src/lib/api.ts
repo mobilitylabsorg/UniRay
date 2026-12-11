@@ -215,7 +215,12 @@ export interface CorpPushed {
 export type OtpMode = "off" | "code" | "append" | "challenge";
 
 /** What runs the corporate network. */
-export type CorpKind = "openVpn" | "checkPoint";
+export type CorpKind = "openVpn" | "checkPoint" | "wireGuard";
+
+/** How the UI names a corporate network's kind. */
+export function corpKindName(kind: CorpKind): string {
+  return kind === "checkPoint" ? "Check Point" : kind === "wireGuard" ? "WireGuard" : "OpenVPN";
+}
 
 /** The corporate network next to the VPN (src-tauri/src/corp.rs). */
 export interface CorpNetwork {

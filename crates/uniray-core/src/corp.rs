@@ -33,6 +33,10 @@ pub enum CorpKind {
     /// A Check Point gateway (Remote Access VPN, IPsec): [`CorpNetwork::gateway`],
     /// with [`CorpNetwork::cert`] and the user name and password.
     CheckPoint,
+    /// A WireGuard or AmneziaWG `.conf` in [`CorpNetwork::profile`], run by the
+    /// engine itself (`awg`, as a WireGuard server is). Its peers'
+    /// `AllowedIPs` and its `DNS` are what an OpenVPN server would push.
+    WireGuard,
 }
 
 /// The corporate network the user imported, see the module docs.
@@ -307,8 +311,40 @@ impl CorpNetwork {
         match self.kind {
             CorpKind::OpenVpn => profile_info(&self.profile),
             CorpKind::CheckPoint => gateway_info(&self.gateway),
+            CorpKind::WireGuard => wireguard_info(&self.profile),
         }
     }
+}
+
+/// Where a WireGuard `.conf` connects: its first peer's endpoint, over UDP.
+pub fn wireguard_info(profile: &str) -> Result<ProfileInfo> {
+    let (config, _, _) = crate::wireguard::parse_conf(profile)?;
+    let (host, port) = config.endpoint()?;
+    Ok(ProfileInfo { host, port, proto: "udp", needs_credentials: false, static_challenge: None })
+}
+
+/// What a WireGuard `.conf` gives the way an OpenVPN server pushes it: the
+/// peers' `AllowedIPs` and the `DNS` servers (search domains are not kept).
+pub fn wireguard_pushed(profile: &str) -> Result<Pushed> {
+    let (config, _, _) = crate::wireguard::parse_conf(profile)?;
+    let mut pushed = Pushed::default();
+    for route in config.peers.iter().flat_map(|peer| &peer.allowed_ips) {
+        if !pushed.routes.contains(route) {
+            pushed.routes.push(route.clone());
+        }
+    }
+    pushed.dns = config.dns.iter().filter(|dns| dns.parse::<IpAddr>().is_ok()).cloned().collect();
+    Ok(pushed)
+}
+
+/// A WireGuard profile among the files the user picked: the file's name
+/// (without extension, or the `# Name =` of the `.conf`) and its text.
+pub fn wireguard_profile(files: &[(String, String)]) -> Option<(String, String)> {
+    files.iter().find_map(|(file, text)| {
+        let (_, name, _) = crate::wireguard::parse_conf(text).ok()?;
+        let stem = Path::new(file).file_stem().and_then(|stem| stem.to_str()).unwrap_or(file);
+        Some((name.unwrap_or_else(|| stem.to_owned()), text.clone()))
+    })
 }
 
 /// Puts a profile together from what the user picked: the profile (`.ovpn`,
@@ -413,6 +449,10 @@ pub fn prepare_at(corp: &CorpNetwork, port: u16, ipv6: bool, binary: &Path, way:
             let (engine, bypass) = prepare_cp(corp, binary, cached_ip)?;
             ("cp", engine, bypass, None)
         }
+        CorpKind::WireGuard => {
+            let (engine, bypass, front) = prepare_wireguard(corp, ipv6, way, cached_ip)?;
+            ("awg", engine, bypass, front)
+        }
     };
     // Reached by name straight, not through a front (resolved at its far end).
     let host = corp.info()?.host;
@@ -470,6 +510,40 @@ fn prepare_ovpn(corp: &CorpNetwork, ipv6: bool, binary: &Path, way: Way, cached_
     Ok((engine, bypass, front))
 }
 
+/// The engine's `awg` section, the bypass rules (each peer's endpoint, UDP)
+/// and the front. Through a front there is one way to the server, so one
+/// peer.
+fn prepare_wireguard(corp: &CorpNetwork, ipv6: bool, way: Way, cached_ip: Option<IpAddr>) -> Result<(Value, Vec<Bypass>, Option<config::CorpFront>)> {
+    let (wireguard, _, _) = crate::wireguard::parse_conf(&corp.profile)?;
+    let (host, port) = wireguard.endpoint()?;
+    let (endpoints, front, bypass) = match way {
+        Way::Direct => {
+            let endpoints = match cached_ip {
+                Some(ip) if wireguard.peers.len() == 1 => vec![SocketAddr::new(ip, port)],
+                _ => wireguard.resolve_endpoints(ipv6)?,
+            };
+            let bypass = endpoints.iter().map(|addr| Bypass { addr: *addr, network: "udp" }).collect();
+            (endpoints, None, bypass)
+        }
+        Way::Front { port: front_port, outbound } => {
+            if wireguard.peers.len() != 1 {
+                return Err(Error::InvalidConfig("through a server, a WireGuard network takes one [Peer]".into()));
+            }
+            let front = config::CorpFront { port: front_port, host, remote_port: port, network: "udp", outbound };
+            (vec![SocketAddr::from(([127, 0, 0, 1], front_port))], Some(front), Vec::new())
+        }
+    };
+    let engine = json!({
+        "awg": {
+            "uapi": wireguard.to_uapi(&endpoints)?,
+            "addresses": wireguard.addresses,
+            "dns": wireguard.dns.iter().filter(|dns| dns.parse::<IpAddr>().is_ok()).collect::<Vec<_>>(),
+            "mtu": wireguard.mtu.unwrap_or(1280),
+        },
+    });
+    Ok((engine, bypass, front))
+}
+
 /// The engine's `cp` section and the bypass rules: the gateway, resolved to
 /// its IPv4 address (snx-rs speaks IPv4 to it), on its HTTPS port and on IKE
 /// and NAT-T (UDP 500, 4500).
@@ -517,7 +591,12 @@ fn routing(
     front: Option<config::CorpFront>,
     host: Option<String>,
 ) -> Result<CorpRun> {
-    let pushed = if corp.use_pushed { corp.learned.clone() } else { Pushed::default() };
+    let pushed = match corp.kind {
+        _ if !corp.use_pushed => Pushed::default(),
+        // What the `.conf` says, read now: there is no server to push it.
+        CorpKind::WireGuard => wireguard_pushed(&corp.profile)?,
+        _ => corp.learned.clone(),
+    };
     let mut routes: Vec<String> = Vec::new();
     let own = corp.routes.iter().map(|route| (true, route));
     for (own, route) in own.chain(pushed.routes.iter().map(|route| (false, route))) {
@@ -723,6 +802,36 @@ mod tests {
         // Typed for one run, never written to the store.
         let stored = serde_json::to_value(CorpNetwork { otp_code: "123456".into(), ..corp }).unwrap();
         assert!(stored.get("otpCode").is_none());
+    }
+
+    #[test]
+    fn prepare_wireguard_takes_the_conf_networks() {
+        let profile = "[Interface]\nPrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=\nAddress = 10.66.0.2/32\nDNS = 10.66.0.1, corp.example\n\n[Peer]\nPublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=\nEndpoint = 203.0.113.9:51820\nAllowedIPs = 10.66.0.0/16, 0.0.0.0/0\n";
+        let corp = CorpNetwork { kind: CorpKind::WireGuard, profile: profile.into(), use_pushed: true, ..Default::default() };
+        let info = corp.info().unwrap();
+        assert_eq!((info.host.as_str(), info.port, info.proto, info.needs_credentials), ("203.0.113.9", 51820, "udp", false));
+        let pushed = wireguard_pushed(profile).unwrap();
+        assert_eq!((pushed.routes, pushed.dns), (vec!["10.66.0.0/16".to_owned(), "0.0.0.0/0".to_owned()], vec!["10.66.0.1".to_owned()]));
+
+        let run = prepare(&corp, 40200, false, Path::new("x"), Way::Direct).unwrap();
+        assert_eq!(run.engine.mode, "awg");
+        // The default route of AllowedIPs is the server's wish, not taken.
+        assert_eq!(run.runtime.routes, ["10.66.0.0/16"]);
+        assert_eq!(run.runtime.dns, ["10.66.0.1".parse::<IpAddr>().unwrap()]);
+        assert_eq!(run.runtime.engine.bypass, [Bypass { addr: "203.0.113.9:51820".parse().unwrap(), network: "udp" }]);
+        let engine: Value = serde_json::from_slice(&run.engine.config_for(&crate::engine::Peers::Pids(vec![]), false)).unwrap();
+        assert!(engine["awg"]["uapi"].as_str().unwrap().contains("endpoint=203.0.113.9:51820"));
+        assert_eq!(engine["corp"], json!(corp.id));
+
+        let run = prepare(&corp, 40200, false, Path::new("x"), Way::Front { port: 40300, outbound: None }).unwrap();
+        let front = run.runtime.front.unwrap();
+        assert_eq!((front.port, front.host.as_str(), front.remote_port, front.network), (40300, "203.0.113.9", 51820, "udp"));
+        let engine: Value = serde_json::from_slice(&run.engine.config_for(&crate::engine::Peers::Pids(vec![]), false)).unwrap();
+        assert!(engine["awg"]["uapi"].as_str().unwrap().contains("endpoint=127.0.0.1:40300"));
+
+        let own_only = CorpNetwork { use_pushed: false, routes: vec!["10.66.1.0/24".into()], ..corp };
+        let run = prepare(&own_only, 40200, false, Path::new("x"), Way::Direct).unwrap();
+        assert_eq!((run.runtime.routes.as_slice(), run.runtime.dns.is_empty()), (["10.66.1.0/24".to_owned()].as_slice(), true));
     }
 
     #[test]

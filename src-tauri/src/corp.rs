@@ -95,10 +95,12 @@ pub fn available(app: &AppHandle) -> bool {
 
 /// What this build can run the corporate network with.
 pub fn kinds(app: &AppHandle) -> Vec<CorpKind> {
-    [CorpKind::OpenVpn, CorpKind::CheckPoint].into_iter().filter(|kind| binary(app, *kind).is_some()).collect()
+    [CorpKind::OpenVpn, CorpKind::CheckPoint, CorpKind::WireGuard].into_iter().filter(|kind| binary(app, *kind).is_some()).collect()
 }
 
-/// The program the engine runs for `kind`, when this build has it.
+/// The program the engine runs for `kind`, when this build has it. WireGuard
+/// runs in the engine itself, which every build has: its "program" is the
+/// engine.
 pub fn binary(app: &AppHandle, kind: CorpKind) -> Option<std::path::PathBuf> {
     #[cfg(desktop)]
     {
@@ -106,6 +108,7 @@ pub fn binary(app: &AppHandle, kind: CorpKind) -> Option<std::path::PathBuf> {
         let path = match kind {
             CorpKind::OpenVpn => &paths.ovpn,
             CorpKind::CheckPoint => &paths.cp,
+            CorpKind::WireGuard => &paths.engine,
         };
         path.is_file().then(|| path.clone())
     }
@@ -117,6 +120,7 @@ pub fn binary(app: &AppHandle, kind: CorpKind) -> Option<std::path::PathBuf> {
         let name = match kind {
             CorpKind::OpenVpn => "libuniray_ovpn.so",
             CorpKind::CheckPoint => "libuniray_cp.so",
+            CorpKind::WireGuard => "libuniray_engine.so",
         };
         MOBILE_KINDS.lock().unwrap().contains(&kind).then(|| std::path::PathBuf::from(name))
     }
@@ -142,6 +146,9 @@ fn find<'a>(corps: &'a mut [CorpNetwork], id: &str) -> CmdResult<&'a mut CorpNet
 /// again.
 #[tauri::command]
 pub async fn corp_import(app: AppHandle, files: Vec<(String, String)>, id: Option<String>) -> CmdResult<()> {
+    if let Some((name, profile)) = corp::wireguard_profile(&files) {
+        return import_wireguard(&app, name, profile, id).await;
+    }
     let (name, profile) = corp::assemble(&files)?;
     let state = app.state::<App>();
     state
@@ -166,6 +173,38 @@ pub async fn corp_import(app: AppHandle, files: Vec<(String, String)>, id: Optio
     emit_state(&app);
     match &id {
         Some(id) if is_live(&app, id) => core::reconnect_if_connected(&app).await,
+        _ => Ok(()),
+    }
+}
+
+/// A WireGuard `.conf` as a new network, or in place of network `id`'s
+/// profile: the user's own routes and settings stay when it is the same
+/// server again.
+async fn import_wireguard(app: &AppHandle, name: String, profile: String, id: Option<String>) -> CmdResult<()> {
+    let info = corp::wireguard_info(&profile)?;
+    let learned = corp::wireguard_pushed(&profile)?;
+    let state = app.state::<App>();
+    state
+        .update(|store| -> CmdResult<()> {
+            let fresh = || CorpNetwork { id: uniray_core::model::new_id(), kind: CorpKind::WireGuard, use_pushed: true, ..Default::default() };
+            let previous = match &id {
+                Some(id) => find(&mut store.data.corps, id)?.clone(),
+                None => fresh(),
+            };
+            let same_server = previous.kind == CorpKind::WireGuard
+                && previous.info().ok().map(|known| (known.host, known.port)) == Some((info.host.clone(), info.port));
+            let kept = if same_server { previous.clone() } else { CorpNetwork { id: previous.id.clone(), ..fresh() } };
+            let next = CorpNetwork { name, profile, enabled: true, learned, ..kept };
+            match &id {
+                Some(id) => *find(&mut store.data.corps, id)? = next,
+                None => store.data.corps.push(next),
+            }
+            Ok(())
+        })
+        .map_err(CmdError::io)??;
+    emit_state(app);
+    match &id {
+        Some(id) if is_live(app, id) => core::reconnect_if_connected(app).await,
         _ => Ok(()),
     }
 }
@@ -562,6 +601,8 @@ pub fn on_log(app: &AppHandle, text: &str) {
 
     let Some(pushed) = Pushed::from_log(text) else { return };
     let relearned = state.update(|store| match store.data.corps.iter_mut().find(|corp| corp.id == id) {
+        // A WireGuard network's are in its `.conf`, learned at import.
+        Some(corp) if corp.kind == CorpKind::WireGuard => false,
         Some(corp) if corp.learned != pushed => {
             corp.learned = pushed;
             corp.use_pushed

@@ -371,7 +371,7 @@ pub(crate) async fn prepare_corps(app: &AppHandle, server: Option<&Server>, sett
         let name = corp.name.clone();
         #[cfg(any(target_os = "macos", windows))]
         let cached_ip = if settings.kill_switch && kill_switch::armed() && matches!(way, Way::Direct) {
-            let allow_v6 = ipv6 && corp.kind == uniray_core::corp::CorpKind::OpenVpn;
+            let allow_v6 = ipv6 && corp.kind != uniray_core::corp::CorpKind::CheckPoint;
             corp.info().ok().and_then(|info| kill_switch::cached_ip(&state.paths.run_dir, &info.host, allow_v6))
         } else {
             None
