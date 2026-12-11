@@ -126,10 +126,11 @@ impl Running {
             corps: corp_runs.iter().map(|run| run.runtime.clone()).collect(),
         };
         let all_servers = state.store.lock().unwrap().data.servers.clone();
-        let built = match server {
+        let mut built = match server {
             Some(server) => config::build_with_nodes(server, &all_servers, settings, &runtime)?,
             None => config::build_direct(settings, &runtime),
         };
+        logs::sniff_domains(&mut built.config, tun, &settings.log_level);
         let config_path = state.paths.run_dir.join("config.json");
         let config_bytes = serde_json::to_vec(&built.config).map_err(|err| CmdError::core(err.to_string()))?;
         write_private(&config_path, &config_bytes).map_err(CmdError::io)?;
@@ -745,8 +746,9 @@ fn forward_output(app: &AppHandle, stream: Option<impl AsyncRead + Unpin + Send 
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let mut lines = BufReader::new(stream).lines();
+        let mut sniffed = uniray_core::sniffed::Sniffed::default();
         while let Ok(Some(line)) = lines.next_line().await {
-            logs::push(&app, &line);
+            logs::feed(&app, &mut sniffed, &line);
         }
     });
 }
