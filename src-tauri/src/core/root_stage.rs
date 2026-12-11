@@ -8,7 +8,7 @@
 //! records their SHA-256 digests from the bytes it staged; `pkexec` runs a
 //! fixed `sh` script that, as root, copies the files into a directory only
 //! root can write to, checks the digests of those root-owned copies, and only
-//! then executes the helper from there. A file swapped at any moment fails the
+//! then runs the helper from there and removes the copies when it is done. A file swapped at any moment fails the
 //! check or is never looked at again.
 
 use std::fmt::Write as _;
@@ -34,7 +34,15 @@ if ! printf '%s\n' "$M" | while read -r sum rel mode; do printf '%s  %s\n' "$sum
   rm -rf -- "$D"
   exit 1
 fi
-exec "$D/$H" "$@"
+# Not exec'd: the copies (the configs hold the server's credentials) are
+# removed once the helper is done. Its stdin, the app's stop signal, stays.
+"$D/$H" "$@" <&0 &
+p=$!
+trap 'kill -TERM "$p" 2>/dev/null' TERM INT HUP
+wait "$p" && rc=0 || rc=$?
+while kill -0 "$p" 2>/dev/null; do wait "$p" && rc=0 || rc=$?; done
+rm -rf -- "$D"
+exit "$rc"
 "#;
 
 /// One file for root: where it comes from, its name inside the directory
@@ -128,18 +136,17 @@ mod tests {
     #[test]
     fn root_runs_its_own_verified_copy() {
         let base = temp("ok");
-        std::fs::write(base.join("helper"), "#!/bin/sh\necho \"ran $0 $*\"\n").unwrap();
+        std::fs::write(base.join("helper"), "#!/bin/sh\necho \"ran $0 $*\"\ncat \"$(dirname \"$0\")/assets/geoip.dat\"\nexit 3\n").unwrap();
         let stage_dir = base.join("stage");
         let staged = stage(&stage_dir, &items(&base.join("helper"))).unwrap();
         let root = base.join("root");
         let out = run(&root, &stage_dir, &staged.manifest);
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), format!("ran {}/uniray-helper first second", root.display()));
-        assert_eq!(std::fs::read(root.join("assets/geoip.dat")).unwrap(), b"ip");
-        // Later changes to the staging directory do not reach the copy.
+        // The helper's own status comes through, and its copies are gone after it.
+        assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("ran {}/uniray-helper first second\nip", root.display()));
+        assert!(!root.exists(), "the copies are removed when the helper is done");
+        // The same directory again, as on the next connect, after a swap.
         std::fs::write(stage_dir.join("uniray-helper"), "evil").unwrap();
-        assert!(std::fs::read_to_string(root.join("uniray-helper")).unwrap().contains("ran"));
-        // The same directory again, as on the next connect.
         let again = run(&root, &stage_dir, &staged.manifest);
         assert!(!again.status.success(), "the swapped helper must be refused");
         std::fs::remove_dir_all(&base).unwrap();

@@ -473,9 +473,9 @@ fn root_launch(
     for binary in &binaries {
         items.push(Item { rel: name_of(binary)?, source: Source::Path(binary), mode: 0o755 });
     }
-    items.push(Item { rel: name_of(config_path)?, source: Source::Bytes(&xray_config), mode: 0o644 });
+    items.push(Item { rel: name_of(config_path)?, source: Source::Bytes(&xray_config), mode: 0o600 });
     for (rel, bytes) in &config_bytes {
-        items.push(Item { rel: rel.clone(), source: Source::Bytes(bytes), mode: 0o644 });
+        items.push(Item { rel: rel.clone(), source: Source::Bytes(bytes), mode: 0o600 });
     }
     let asset_files: Vec<(String, PathBuf)> = std::fs::read_dir(&paths.assets)
         .map_err(CmdError::io)?
