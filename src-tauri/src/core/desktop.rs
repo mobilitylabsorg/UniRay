@@ -141,7 +141,12 @@ impl Running {
             let hosts: Vec<_> = runtime.corps.iter().filter_map(|corp| {
                 Some((corp.host.clone()?, corp.engine.bypass.first()?.addr.ip()))
             }).collect();
-            let path = super::kill_switch::prepare(&built.config, peers, &hosts, &state.paths.run_dir).await?;
+            let lan = if settings.kill_switch_lan {
+                tauri::async_runtime::spawn_blocking(crate::uplink::detect).await.ok().flatten().as_ref().map(super::kill_switch::lan_of)
+            } else {
+                None
+            };
+            let path = super::kill_switch::prepare(&built.config, peers, &hosts, lan, &state.paths.run_dir).await?;
             // The list's endpoints for the helper's delay test (see the function).
             super::kill_switch::write_probe_scope(&all_servers, &state.paths.run_dir).map_err(CmdError::io)?;
             Some(path)

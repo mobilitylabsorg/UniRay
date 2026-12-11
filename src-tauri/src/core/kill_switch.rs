@@ -219,10 +219,29 @@ pub(super) async fn remember(hosts: &[(String, u16)], dir: &Path, prune: bool) {
     }
 }
 
+/// What the Kill Switch leaves open on the local network (the policy file's
+/// fourth element): the uplink interface (macOS follows its subnet with PF's
+/// own `(if:network)`) and its directly-connected IPv4 subnets as a fallback
+/// and for Windows, which has no such thing.
+pub type Lan = (Option<String>, BTreeSet<String>);
+
+/// The uplink's own subnet, never anything wider than `/16`: a router that
+/// reports `10.0.0.0/8` must not open the corporate ranges through the LAN.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub fn lan_of(uplink: &crate::uplink::Uplink) -> Lan {
+    let subnet = uplink.address.zip(uplink.prefix).filter(|(_, prefix)| (16..=30).contains(prefix)).map(|(address, prefix)| {
+        let net = std::net::Ipv4Addr::from(u32::from(address) & (u32::MAX << (32 - prefix)));
+        format!("{net}/{prefix}")
+    });
+    let interface = cfg!(target_os = "macos").then(|| uplink.name.clone());
+    (interface, subnet.into_iter().collect())
+}
+
 pub async fn prepare(
     config: &Value,
     mut peers: BTreeSet<SocketAddr>,
     corporate_hosts: &[(String, IpAddr)],
+    lan: Option<Lan>,
     dir: &Path,
 ) -> CmdResult<PathBuf> {
     let tun = config["inbounds"]
@@ -308,7 +327,7 @@ pub async fn prepare(
     let path = dir.join("kill-switch.json");
     write_private(
         &path,
-        &serde_json::to_vec(&(interface, sources, peers)).map_err(|e| CmdError::io(e.into()))?,
+        &serde_json::to_vec(&(interface, sources, peers, lan)).map_err(|e| CmdError::io(e.into()))?,
     )
     .map_err(CmdError::io)?;
     Ok(path)
@@ -385,17 +404,35 @@ mod tests {
             &config,
             engines,
             &[("vpn-a.test".into(), "203.0.113.4".parse().unwrap())],
+            None,
             &dir,
         )
         .await
         .unwrap();
-        let (_, _, peers): (String, BTreeSet<String>, BTreeSet<SocketAddr>) =
+        let (_, _, peers, lan): (String, BTreeSet<String>, BTreeSet<SocketAddr>, Option<Lan>) =
             serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         for peer in ["203.0.113.4:1194", "198.51.100.7:1194", "192.0.2.5:443"] {
             assert!(peers.contains(&peer.parse().unwrap()), "{peer}");
         }
         assert!(peers.iter().all(|peer| !peer.ip().is_loopback()));
+        assert_eq!(lan, None);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_lan_is_the_uplinks_own_narrow_subnet() {
+        let uplink = |address: &str, prefix| crate::uplink::Uplink {
+            name: "en0".into(),
+            kind: "wifi",
+            address: address.parse().ok(),
+            prefix: Some(prefix),
+        };
+        let (interface, subnets) = lan_of(&uplink("192.168.119.37", 24));
+        assert_eq!(interface.is_some(), cfg!(target_os = "macos"));
+        assert_eq!(subnets, ["192.168.119.0/24".to_owned()].into());
+        // Too wide (could swallow the corporate ranges) or a host route: nothing.
+        assert!(lan_of(&uplink("10.4.5.6", 8)).1.is_empty());
+        assert!(lan_of(&uplink("10.4.5.6", 32)).1.is_empty());
     }
 
     #[test]
@@ -436,13 +473,15 @@ mod tests {
             &config,
             engine,
             &[("intranet.test".into(), "192.0.2.3".parse().unwrap())],
+            Some((Some("en0".into()), ["192.168.119.0/24".to_owned()].into())),
             &dir,
         )
         .await
         .unwrap();
-        let (interface, sources, peers): (String, BTreeSet<String>, BTreeSet<SocketAddr>) =
+        let (interface, sources, peers, lan): (String, BTreeSet<String>, BTreeSet<SocketAddr>, Option<Lan>) =
             serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(interface, "utun9");
+        assert_eq!(lan, Some((Some("en0".into()), ["192.168.119.0/24".to_owned()].into())));
         assert_eq!(
             cached_ip(&dir, "intranet.test", false),
             Some("192.0.2.3".parse().unwrap())

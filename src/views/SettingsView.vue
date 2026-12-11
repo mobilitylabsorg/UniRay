@@ -499,10 +499,14 @@ const proxyAddress = computed(() => `socks5://127.0.0.1:${store.settings?.mixedP
               </span>
             </button>
           </div>
-          <div v-if="store.snapshot?.platform === 'macos' || store.snapshot?.platform === 'windows'" class="card mt-2">
+          <div v-if="store.snapshot?.platform === 'macos' || store.snapshot?.platform === 'windows'" class="card divide-y divide-line mt-2">
             <SettingRow v-slot="{ id }" label="Kill Switch" :hint="t(store.snapshot.killSwitchArmed ? 'settings.killSwitchArmed' : 'settings.killSwitchHint')">
               <ToggleSwitch :id="id" label="Kill Switch" :model-value="store.settings.killSwitch || store.snapshot.killSwitchArmed"
                 @update:model-value="(on: boolean) => store.run(() => api.setKillSwitch(on))" />
+            </SettingRow>
+            <SettingRow v-slot="{ id }" :label="t('settings.killSwitchLan')" :hint="t('settings.killSwitchLanHint')">
+              <ToggleSwitch :id="id" :label="t('settings.killSwitchLan')" :model-value="store.settings.killSwitchLan"
+                @update:model-value="(killSwitchLan: boolean) => save({ killSwitchLan })" />
             </SettingRow>
           </div>
         </section>
