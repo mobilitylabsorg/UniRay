@@ -528,6 +528,42 @@ pub async fn switch(app: &AppHandle, id: &str, on: bool) -> CmdResult<()> {
     }
 }
 
+/// Where the engine of network `id` looks for a reconnect request.
+pub(crate) fn reconnect_file(app: &AppHandle, id: &str) -> std::path::PathBuf {
+    // Ids are the app's own (`new_id`), but a file name takes no path.
+    let id: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    app.state::<App>().paths.run_dir.join(format!("corp-{id}.reconnect"))
+}
+
+/// Starts a new session of network `id`'s tunnel, the VPN and the other
+/// networks untouched: the engine takes the request from a file (it may run
+/// as root under the helper). A network that asks for a typed one-time code
+/// gets one first.
+#[tauri::command]
+pub async fn corp_reconnect(app: AppHandle, id: String) -> CmdResult<()> {
+    let corp = {
+        let state = app.state::<App>();
+        let live = state.connection.lock().unwrap().corps.contains_key(&id);
+        if !live || state.connection.lock().unwrap().status != core::Status::Connected {
+            return Err(CmdError::new("notConnected", "this corporate network is not connected"));
+        }
+        let store = state.store.lock().unwrap();
+        store.data.corps.iter().find(|corp| corp.id == id).cloned().ok_or_else(|| CmdError::new("notFound", "no such corporate network"))?
+    };
+    let code = if corp.asks_otp() { ask_otp(&app, &corp).await? } else { String::new() };
+    crate::state::write_private(&reconnect_file(&app, &id), code.as_bytes()).map_err(CmdError::io)?;
+    {
+        let state = app.state::<App>();
+        let mut connection = state.connection.lock().unwrap();
+        if let Some(status) = connection.corps.get_mut(&id) {
+            *status = CorpStatus { state: CorpState::Connecting, ..Default::default() };
+        }
+    }
+    emit_state(&app);
+    logs::push(&app, &format!("[Info] corp: {}: reconnecting", corp.name));
+    Ok(())
+}
+
 /// Whether the main switch brings network `id` up with the VPN.
 #[tauri::command]
 pub fn corp_with_vpn(app: AppHandle, id: String, on: bool) -> CmdResult<()> {

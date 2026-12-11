@@ -97,6 +97,9 @@ onMounted(async () => {
   <div v-else-if="!panel" class="flex h-full" :class="store.isTv ? '' : 'flex-col nav:flex-row'">
     <BottomNav v-if="store.isTv" variant="sidebar" />
     <div v-else class="flex shrink-0 max-nav:hidden"><BottomNav variant="sidebar" /></div>
+    <!-- The status bar over a phone's page is transparent: what scrolls
+         under it would show through its clock and icons. -->
+    <div class="pointer-events-none fixed inset-x-0 top-0 z-40 h-[env(safe-area-inset-top)] bg-bg" aria-hidden="true" />
     <main class="min-h-0 flex-1 overflow-y-auto pt-[env(safe-area-inset-top)] [container-type:size]">
       <RouterView v-if="store.snapshot" v-slot="{ Component }">
         <Transition name="page" mode="out-in" @after-enter="focusPage">

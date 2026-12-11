@@ -33,6 +33,13 @@ type typedCode struct {
 	code string
 }
 
+// set gives it a new code, typed for a reconnect.
+func (c *typedCode) set(code string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.code = code
+}
+
 func (c *typedCode) login(<-chan struct{}) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

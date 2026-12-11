@@ -7,6 +7,7 @@ import { useI18n } from "vue-i18n";
 
 import AppIcon from "./AppIcon.vue";
 import CorpPowerButton from "./CorpPowerButton.vue";
+import CorpReconnectButton from "./CorpReconnectButton.vue";
 import ToggleSwitch from "./ToggleSwitch.vue";
 import { api, type CorpNetwork, type CorpVia, type OtpMode } from "../lib/api";
 import { useAppStore } from "../stores/app";
@@ -267,8 +268,9 @@ onBeforeUnmount(() => clearInterval(otpTimer));
           </span>
         </div>
       </div>
+      <CorpReconnectButton :id="corp.id" :name="corp.name" :status="status" />
       <button v-if="!isCheckPoint" class="icon-btn" :aria-label="t('corp.replace')" :title="t('corp.replace')" @click="fileInput?.click()">
-        <AppIcon name="refresh" :size="16" />
+        <AppIcon name="file" :size="16" />
       </button>
       <button class="icon-btn" :aria-label="t('common.delete')" :title="t('common.delete')" @click="remove">
         <AppIcon name="trash" :size="16" />

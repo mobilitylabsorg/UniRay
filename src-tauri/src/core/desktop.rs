@@ -258,7 +258,7 @@ impl Running {
         for entry in std::fs::read_dir(run_dir).into_iter().flatten().flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with("engine-") && name.ends_with(".json") {
+            if (name.starts_with("engine-") && name.ends_with(".json")) || (name.starts_with("corp-") && name.ends_with(".reconnect")) {
                 let _ = std::fs::remove_file(entry.path());
             }
         }

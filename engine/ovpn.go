@@ -97,6 +97,11 @@ type ovpnUpstream struct {
 	once    sync.Once
 	closing atomic.Bool
 	done    chan struct{}
+
+	// Reconnect's request: ends the session there is, or the wait after a
+	// refusal or between retries, for a new session at once.
+	restart    chan struct{}
+	restarting atomic.Bool
 }
 
 // tunnelChild is the program behind a corporate tunnel: uniray-ovpn, or
@@ -166,7 +171,7 @@ func startOVPN(config *OVPNConfig, dir string) (Upstream, error) {
 
 // startTunnel keeps sessions of `child` up, see ovpnUpstream.
 func startTunnel(child tunnelChild) *ovpnUpstream {
-	u := &ovpnUpstream{child: child, changed: make(chan struct{}), stop: make(chan struct{}), done: make(chan struct{})}
+	u := &ovpnUpstream{child: child, changed: make(chan struct{}), stop: make(chan struct{}), done: make(chan struct{}), restart: make(chan struct{}, 1)}
 	go u.run()
 	return u
 }
@@ -176,6 +181,7 @@ func (u *ovpnUpstream) run() {
 	retry := ovpnRetryMin
 	for !u.closing.Load() {
 		started := time.Now()
+		u.restarting.Store(false)
 		err := u.session("")
 		var challenge *ovpnChallenge
 		if errors.As(err, &challenge) && !u.closing.Load() {
@@ -191,22 +197,57 @@ func (u *ovpnUpstream) run() {
 		if u.closing.Load() {
 			return
 		}
+		if u.restarting.Load() {
+			// Ended for Reconnect: a new session now, not a failure.
+			retry = ovpnRetryMin
+			continue
+		}
 		var refused *ovpnRefused
 		if errors.As(err, &refused) {
 			logf("Error", "%s: down %s", corpLabel, refused.message)
 			u.update(func() { u.failure = errors.New(u.child.label + ": " + refused.message) })
-			return
+			// Starting again would get the same answer: only Reconnect does.
+			if !u.wait(nil) {
+				return
+			}
+			retry = ovpnRetryMin
+			continue
 		}
 		if time.Since(started) > ovpnRetryMax {
 			retry = ovpnRetryMin
 		}
 		logf("Warning", "%s: down %v; again in %v", corpLabel, err, retry)
-		select {
-		case <-u.stop:
+		if !u.wait(time.After(retry)) {
 			return
-		case <-time.After(retry):
 		}
 		retry = min(retry*2, ovpnRetryMax)
+	}
+}
+
+// wait until `timer` fires (never when nil) or Reconnect asks; false when
+// the upstream closes first.
+func (u *ovpnUpstream) wait(timer <-chan time.Time) bool {
+	select {
+	case <-u.stop:
+		return false
+	case <-u.restart:
+		return true
+	case <-timer:
+		return true
+	}
+}
+
+// Reconnect ends the session and starts a new one at once, also after the
+// server refused one. `code`, when given, is the one-time code typed for
+// it (see typedCode).
+func (u *ovpnUpstream) Reconnect(code string) {
+	if typed, ok := u.child.otp.(*typedCode); ok && code != "" {
+		typed.set(code)
+	}
+	u.restarting.Store(true)
+	select {
+	case u.restart <- struct{}{}:
+	default:
 	}
 }
 
@@ -258,6 +299,7 @@ func (u *ovpnUpstream) session(cookie string) error {
 		select {
 		case <-u.stop:
 		case <-stopped:
+		case <-u.restart:
 		}
 		stdin.Close()
 		// Bounded, whatever the child is doing: it asked to stop by closing

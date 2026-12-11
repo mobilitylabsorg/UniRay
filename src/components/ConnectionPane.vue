@@ -16,6 +16,7 @@ import ServerTitle from "./ServerTitle.vue";
 import ServiceCheckModal from "./ServiceCheckModal.vue";
 import SpeedTestModal from "./SpeedTestModal.vue";
 import CorpPowerButton from "./CorpPowerButton.vue";
+import CorpReconnectButton from "./CorpReconnectButton.vue";
 import MascotImage from "./MascotImage.vue";
 import TrafficChart from "./TrafficChart.vue";
 
@@ -193,6 +194,7 @@ const MODES: { value: Mode; label: string }[] = [
                 <template v-else>{{ corp.kind }}<template v-if="corp.withVpn"> · {{ t("corp.withVpnShort") }}</template></template>
               </div>
             </RouterLink>
+            <CorpReconnectButton :id="corp.id" :name="corp.name" :status="corp.status" />
             <CorpPowerButton :id="corp.id" :name="corp.name" :status="corp.status" />
           </div>
         </div>

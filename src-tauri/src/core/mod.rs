@@ -378,9 +378,11 @@ pub(crate) async fn prepare_corps(app: &AppHandle, server: Option<&Server>, sett
         };
         #[cfg(not(any(target_os = "macos", windows)))]
         let cached_ip = None;
-        let run = blocking_within(PREPARE_TIMEOUT, move || uniray_core::corp::prepare_at(&corp, port, ipv6, &binary, way, cached_ip))
+        let reconnect_file = crate::corp::reconnect_file(app, &corp.id);
+        let mut run = blocking_within(PREPARE_TIMEOUT, move || uniray_core::corp::prepare_at(&corp, port, ipv6, &binary, way, cached_ip))
             .await?
             .map_err(|err| CmdError::new("corpVia", format!("{name}: {err}")))?;
+        run.engine.set_reconnect_file(&reconnect_file);
         // Two networks on the same addresses cannot both be right: say so,
         // rather than leave "the second one does not work" to be guessed.
         for (earlier, earlier_name) in runs.iter().zip(&names) {

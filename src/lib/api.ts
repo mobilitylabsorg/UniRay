@@ -441,6 +441,8 @@ export const api = {
   /** Turns a corporate network on or off now; with nothing running it comes
    * up alone, without the VPN. */
   corpSwitch: (id: string, on: boolean) => invoke<void>("corp_switch", { id, on }),
+  /** A new session of a connected network's tunnel, the VPN untouched. */
+  corpReconnect: (id: string) => invoke<void>("corp_reconnect", { id }),
   /** Whether the main switch brings the network up with the VPN. */
   corpWithVpn: (id: string, on: boolean) => invoke<void>("corp_with_vpn", { id, on }),
   /** The current one-time code, to compare with the authenticator. */

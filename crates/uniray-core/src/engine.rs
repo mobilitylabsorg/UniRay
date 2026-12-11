@@ -157,6 +157,12 @@ impl EngineRun {
         }
     }
 
+    /// Where a corporate tunnel's engine looks for the app's reconnect
+    /// request (engine/main.go, `Config.ReconnectFile`).
+    pub fn set_reconnect_file(&mut self, path: &Path) {
+        self.config["reconnectFile"] = path.to_string_lossy().into_owned().into();
+    }
+
     /// The engine's config file, telling it who may connect. A `detached`
     /// engine keeps running when its stdin closes (it is stopped by a kill).
     pub fn config_for(&self, peers: &Peers, detached: bool) -> Vec<u8> {

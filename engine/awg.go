@@ -121,6 +121,20 @@ func (t *awgTunnel) Close() error {
 	return nil
 }
 
+// Reconnect takes the device down and up: a new handshake with every peer
+// on the next packet. WireGuard has no one-time code.
+func (t *awgTunnel) Reconnect(string) {
+	if err := t.device.Down(); err != nil {
+		logf("Warning", "%s: down for the reconnect: %v", corpLabel, err)
+	}
+	if err := t.device.Up(); err != nil {
+		logf("Error", "%s: down %v", corpLabel, err)
+		return
+	}
+	logf("Info", "%s: up {}", corpLabel)
+	go t.reportHandshakes()
+}
+
 // reportHandshakes logs the first handshake, so the log tells a tunnel
 // that came up from one that never did.
 func (t *awgTunnel) reportHandshakes() {

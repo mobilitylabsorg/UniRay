@@ -127,8 +127,15 @@ const mascotLook = computed(() => mascotState(store.status, error.value !== null
 .compact .power {
   border-width: 0.4375rem;
 }
-.power:hover:not(:disabled) {
-  color: var(--color-accent);
+/* Only with a real pointer: a touch leaves :hover stuck on the button, and on
+   the accent of a connected one the icon would vanish. */
+@media (hover: hover) {
+  .power:hover:not(:disabled) {
+    color: var(--color-accent);
+  }
+  .on .power:hover:not(:disabled) {
+    color: var(--color-accent-ink);
+  }
 }
 .power:active:not(:disabled) {
   transform: scale(0.96);
