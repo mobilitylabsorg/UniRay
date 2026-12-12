@@ -17,6 +17,8 @@ mod mobile;
 
 #[cfg(desktop)]
 pub use desktop::{measure_delays, system_dns, Running};
+#[cfg(all(desktop, unix))]
+pub(crate) use desktop::reap_stale_core;
 #[cfg(mobile)]
 pub use mobile::{
     init_device, lan_address, list_apps, measure_delays, network_info, plugin, privilege_state, request_shizuku, set_keep_awake, system_colors,
@@ -339,7 +341,10 @@ pub(crate) async fn prepare_corps(app: &AppHandle, server: Option<&Server>, sett
     let mut runs: Vec<CorpRun> = Vec::new();
     let mut names: Vec<String> = Vec::new();
     let mut taken = vec![settings.mixed_port];
-    for (corp, front) in corps {
+    for (mut corp, front) in corps {
+        if corp.asks_otp() {
+            corp.otp_code = crate::corp::ask_otp(app, &corp).await?;
+        }
         let named = |message: String| CmdError::new("corpVia", format!("{}: {message}", corp.name));
         let Some(binary) = crate::corp::binary(app, corp.kind) else {
             return Err(named("this build cannot run this corporate network".into()));
@@ -369,7 +374,7 @@ pub(crate) async fn prepare_corps(app: &AppHandle, server: Option<&Server>, sett
         let name = corp.name.clone();
         #[cfg(any(target_os = "macos", windows))]
         let cached_ip = if settings.kill_switch && kill_switch::armed() && matches!(way, Way::Direct) {
-            let allow_v6 = ipv6 && corp.kind == uniray_core::corp::CorpKind::OpenVpn;
+            let allow_v6 = ipv6 && corp.kind != uniray_core::corp::CorpKind::CheckPoint;
             corp.info().ok().and_then(|info| kill_switch::cached_ip(&state.paths.run_dir, &info.host, allow_v6))
         } else {
             None

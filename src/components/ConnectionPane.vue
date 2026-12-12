@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { RouterLink } from "vue-router";
 
-import type { Mode } from "../lib/api";
+import { corpKindName, type Mode } from "../lib/api";
 import { formatDuration, formatSpeed } from "../lib/format";
 import { mascotState, resolveMascot } from "../lib/mascot";
 import { dark } from "../lib/theme";
@@ -98,7 +98,7 @@ const corps = computed(() => {
     name: network.name,
     withVpn: network.enabled,
     status: running[network.id] ?? null,
-    kind: network.kind === "checkPoint" ? "Check Point" : "OpenVPN",
+    kind: corpKindName(network.kind),
   }));
 });
 

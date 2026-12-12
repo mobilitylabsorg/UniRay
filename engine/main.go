@@ -108,6 +108,13 @@ func main() {
 			fatalf("the config has no awg section")
 		}
 		upstream, err = startAWG(config.AWG)
+		if err == nil && config.Corp != "" {
+			// WireGuard has no session to wait for: the tunnel is there once the
+			// device is up, and the first packet makes the handshake. The app
+			// takes its networks from the .conf, so only the address is told.
+			report, _ := json.Marshal(map[string][]string{"addresses": config.AWG.Addresses})
+			logf("Info", "%s: up %s", corpLabel, report)
+		}
 	case "naive":
 		if config.Naive == nil {
 			fatalf("the config has no naive section")

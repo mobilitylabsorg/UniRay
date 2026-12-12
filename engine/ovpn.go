@@ -48,6 +48,11 @@ type OVPNConfig struct {
 	// static-challenge. A server's dynamic challenge gets the code in any mode.
 	OTPSecret string `json:"otpSecret"`
 	OTPMode   string `json:"otpMode"`
+	// Without OTPSecret: the code the user typed for this run, used as
+	// OTPMode says for the first login only. A later login that asks for a
+	// code again (no auth-token from the server) is refused: the user types
+	// a new one when connecting again.
+	OTPCode string `json:"otpCode"`
 }
 
 // OVPNSettings is what the server pushed: the tunnel's address and MTU, and
@@ -102,7 +107,7 @@ type tunnelChild struct {
 	// The tunnel's protocol, for errors the user sees.
 	label string
 	// Set for an OpenVPN session that may ask for a fresh login code.
-	otp *totp
+	otp otpSource
 	// A new session on channel, optionally answering a CRV1 challenge.
 	command func(channel *ovpnChannel, cookie string) (cmd *exec.Cmd, input string, cleanup func(), err error)
 }
@@ -118,16 +123,21 @@ func startOVPN(config *OVPNConfig, dir string) (Upstream, error) {
 	if config.Binary == "" || config.Profile == "" {
 		return nil, errors.New("the config has no uniray-ovpn binary or profile")
 	}
-	if strings.ContainsAny(config.Username+config.Password, "\r\n") {
+	if strings.ContainsAny(config.Username+config.Password+config.OTPCode, "\r\n") {
 		return nil, errors.New("an OpenVPN credential contains a line break")
 	}
-	var otp *totp
-	if config.OTPSecret != "" && config.OTPMode != "" {
-		var err error
-		if otp, err = parseTOTP(config.OTPSecret); err != nil {
+	var otp otpSource
+	switch {
+	case config.OTPMode == "":
+	case config.OTPSecret != "":
+		generator, err := parseTOTP(config.OTPSecret)
+		if err != nil {
 			return nil, err
 		}
-		otp.remember(dir)
+		generator.remember(dir)
+		otp = generator
+	case config.OTPCode != "":
+		otp = &typedCode{code: config.OTPCode}
 	}
 	child := tunnelChild{name: "uniray-ovpn", label: "OpenVPN", otp: otp, command: func(channel *ovpnChannel, cookie string) (*exec.Cmd, string, func(), error) {
 		// uniray-ovpn removes the profile once read; cleanup, if it never does.
@@ -323,7 +333,10 @@ func (u *ovpnUpstream) follow(stdout io.Reader, packets ovpnPackets, stdin io.Wr
 			if u.child.otp == nil {
 				refused = &ovpnRefused{"no one-time code is configured"}
 				stdin.Close()
-			} else if code := u.child.otp.next(u.stop); code != "" {
+			} else if code, err := u.child.otp.login(u.stop); err != nil {
+				refused = &ovpnRefused{err.Error()}
+				stdin.Close()
+			} else if code != "" {
 				fmt.Fprintln(stdin, code)
 			}
 		case "challenge":

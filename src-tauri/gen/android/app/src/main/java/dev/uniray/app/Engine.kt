@@ -55,6 +55,8 @@ object Engine {
     return listOfNotNull(
       "openVpn".takeIf { File(libs, "libuniray_ovpn.so").exists() },
       "checkPoint".takeIf { File(libs, "libuniray_cp.so").exists() },
+      // WireGuard runs in the engine itself, which every APK carries.
+      "wireGuard".takeIf { File(libs, "libuniray_engine.so").exists() },
     )
   }
 

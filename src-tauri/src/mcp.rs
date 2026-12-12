@@ -281,7 +281,7 @@ fn status(app: &AppHandle) -> Value {
             json!({
                 "id": corp.id,
                 "name": corp.name,
-                "kind": match corp.kind { uniray_core::corp::CorpKind::OpenVpn => "OpenVPN", uniray_core::corp::CorpKind::CheckPoint => "Check Point" },
+                "kind": match corp.kind { uniray_core::corp::CorpKind::OpenVpn => "OpenVPN", uniray_core::corp::CorpKind::CheckPoint => "Check Point", uniray_core::corp::CorpKind::WireGuard => "WireGuard" },
                 "connected": tunnel.is_some(),
                 "withVpn": corp.enabled,
                 "tunnel": tunnel.map(|tunnel| json!({ "state": tunnel.state, "address": tunnel.address, "error": tunnel.error })),

@@ -106,6 +106,10 @@ impl Running {
             return Err(CmdError::new("unsupported", "TUN mode is not available on this platform yet"));
         }
         let mixed_port = settings.mixed_port;
+        // A core left by a run that never stopped it (the app was killed)
+        // still holds the port; it is ours to stop, not "another program".
+        #[cfg(unix)]
+        reap_stale_core(&state.paths.run_dir).await;
         if !port_is_free(mixed_port) {
             return Err(CmdError::new("portBusy", format!("port {mixed_port} is already in use")));
         }
@@ -255,6 +259,7 @@ impl Running {
         }
         let run_dir = &app.state::<App>().paths.run_dir;
         let _ = std::fs::remove_file(run_dir.join("config.json"));
+        let _ = std::fs::remove_file(run_dir.join(XRAY_PID_FILE));
         // An engine removes its config once read; not if it never started.
         for entry in std::fs::read_dir(run_dir).into_iter().flatten().flatten() {
             let name = entry.file_name();
@@ -275,6 +280,14 @@ pub async fn system_dns() -> Vec<String> {
 #[cfg(unix)]
 fn read_system_dns() -> Vec<String> {
     use crate::network::{provider_dns, resolv_conf_servers};
+    // While a TUN run is up (and after one that could not put the DNS back)
+    // the services' DNS is the tunnel's address, and /etc/resolv.conf with
+    // it: reconnecting would take that for the network's. What DHCP gave the
+    // physical interface stays the network's own.
+    #[cfg(target_os = "macos")]
+    if let Some(server) = dhcp_dns() {
+        return vec![server];
+    }
     // With systemd-resolved /etc/resolv.conf names only its local stub; the
     // network's servers are in the other file. macOS keeps /etc/resolv.conf
     // current itself.
@@ -287,6 +300,19 @@ fn read_system_dns() -> Vec<String> {
         }
     }
     Vec::new()
+}
+
+/// The DNS server DHCP gave the physical interface (`ipconfig getoption`
+/// names the first), whatever the network service is set to now.
+#[cfg(target_os = "macos")]
+fn dhcp_dns() -> Option<String> {
+    let uplink = crate::uplink::detect()?;
+    let output = std::process::Command::new("/usr/sbin/ipconfig")
+        .args(["getoption", &uplink.name, "domain_name_server"])
+        .output()
+        .ok()?;
+    let servers = String::from_utf8_lossy(&output.stdout).split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+    crate::network::provider_dns(&servers).map(|ip| ip.to_string())
 }
 
 /// Whether a new interface may have an IPv6 address: on Linux not where
@@ -397,6 +423,12 @@ async fn launch(
 
     let command = xray_command(&state.paths.xray, config_path, &state.paths.assets);
     let (stop, supervisor, exited, xray_pid) = spawn_supervised(app, command, Some(generation))?;
+    // Remembered so that the next start can stop it if this run never does:
+    // on macOS nothing takes the core down with a killed app.
+    #[cfg(unix)]
+    if let Some(pid) = xray_pid {
+        let _ = write_private(&state.paths.run_dir.join(XRAY_PID_FILE), pid.to_string().as_bytes());
+    }
     // Started after Xray, so that their configs name Xray's process. Xray
     // only connects to them for traffic, which waits for `wait_ready`.
     let mut children = Vec::new();
@@ -809,6 +841,47 @@ async fn tun_readiness_waits_for_dns_even_when_local_ports_are_open() {
     std::fs::remove_file(log).unwrap();
     assert!(without_dns.is_err());
     assert!(with_dns.is_ok());
+}
+
+/// The proxy-mode core's pid, in the run directory while it runs.
+const XRAY_PID_FILE: &str = "xray.pid";
+
+/// Stops the core a previous run left behind, if it is still there.
+///
+/// Only a process that is still our `uniray-xray` is signalled: the pid may
+/// have been reused since.
+#[cfg(unix)]
+pub(crate) async fn reap_stale_core(run_dir: &Path) {
+    let path = run_dir.join(XRAY_PID_FILE);
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let _ = std::fs::remove_file(&path);
+    let Ok(pid) = text.trim().parse::<libc::pid_t>() else { return };
+    if pid <= 1 || !is_our_core(pid).await {
+        return;
+    }
+    // SAFETY: plain signals to a process checked to be our own core.
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // SAFETY: signal 0 only checks that the process exists.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return;
+        }
+    }
+    // SAFETY: as above.
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+}
+
+/// Whether `pid` runs a binary named `uniray-xray`.
+#[cfg(unix)]
+async fn is_our_core(pid: libc::pid_t) -> bool {
+    let Ok(output) = Command::new("ps").args(["-p", &pid.to_string(), "-o", "comm="]).output().await else {
+        return false;
+    };
+    let comm = String::from_utf8_lossy(&output.stdout);
+    let comm = comm.trim();
+    output.status.success() && Path::new(comm).file_name().is_some_and(|name| name == "uniray-xray")
 }
 
 fn port_is_free(port: u16) -> bool {

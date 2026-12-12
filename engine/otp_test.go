@@ -53,3 +53,13 @@ func TestTOTPPeriodKeptBetweenRuns(t *testing.T) {
 		t.Error("waited longer than a period")
 	}
 }
+
+func TestTypedCodeServesOneLogin(t *testing.T) {
+	code := &typedCode{code: "123456"}
+	if got, err := code.login(nil); err != nil || got != "123456" {
+		t.Fatalf("first login: %q, %v", got, err)
+	}
+	if got, err := code.login(nil); err == nil || got != "" {
+		t.Fatalf("second login: %q, %v; want an error", got, err)
+	}
+}

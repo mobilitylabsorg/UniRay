@@ -5,7 +5,7 @@
 //! with an engine of its own.
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use uniray_core::corp::{self, CorpKind, CorpNetwork, OtpMode, ProfileInfo, Pushed, Via};
 
 use crate::app::{emit_state, App};
@@ -95,10 +95,12 @@ pub fn available(app: &AppHandle) -> bool {
 
 /// What this build can run the corporate network with.
 pub fn kinds(app: &AppHandle) -> Vec<CorpKind> {
-    [CorpKind::OpenVpn, CorpKind::CheckPoint].into_iter().filter(|kind| binary(app, *kind).is_some()).collect()
+    [CorpKind::OpenVpn, CorpKind::CheckPoint, CorpKind::WireGuard].into_iter().filter(|kind| binary(app, *kind).is_some()).collect()
 }
 
-/// The program the engine runs for `kind`, when this build has it.
+/// The program the engine runs for `kind`, when this build has it. WireGuard
+/// runs in the engine itself, which every build has: its "program" is the
+/// engine.
 pub fn binary(app: &AppHandle, kind: CorpKind) -> Option<std::path::PathBuf> {
     #[cfg(desktop)]
     {
@@ -106,6 +108,7 @@ pub fn binary(app: &AppHandle, kind: CorpKind) -> Option<std::path::PathBuf> {
         let path = match kind {
             CorpKind::OpenVpn => &paths.ovpn,
             CorpKind::CheckPoint => &paths.cp,
+            CorpKind::WireGuard => &paths.engine,
         };
         path.is_file().then(|| path.clone())
     }
@@ -117,6 +120,7 @@ pub fn binary(app: &AppHandle, kind: CorpKind) -> Option<std::path::PathBuf> {
         let name = match kind {
             CorpKind::OpenVpn => "libuniray_ovpn.so",
             CorpKind::CheckPoint => "libuniray_cp.so",
+            CorpKind::WireGuard => "libuniray_engine.so",
         };
         MOBILE_KINDS.lock().unwrap().contains(&kind).then(|| std::path::PathBuf::from(name))
     }
@@ -142,6 +146,9 @@ fn find<'a>(corps: &'a mut [CorpNetwork], id: &str) -> CmdResult<&'a mut CorpNet
 /// again.
 #[tauri::command]
 pub async fn corp_import(app: AppHandle, files: Vec<(String, String)>, id: Option<String>) -> CmdResult<()> {
+    if let Some((name, profile)) = corp::wireguard_profile(&files) {
+        return import_wireguard(&app, name, profile, id).await;
+    }
     let (name, profile) = corp::assemble(&files)?;
     let state = app.state::<App>();
     state
@@ -166,6 +173,38 @@ pub async fn corp_import(app: AppHandle, files: Vec<(String, String)>, id: Optio
     emit_state(&app);
     match &id {
         Some(id) if is_live(&app, id) => core::reconnect_if_connected(&app).await,
+        _ => Ok(()),
+    }
+}
+
+/// A WireGuard `.conf` as a new network, or in place of network `id`'s
+/// profile: the user's own routes and settings stay when it is the same
+/// server again.
+async fn import_wireguard(app: &AppHandle, name: String, profile: String, id: Option<String>) -> CmdResult<()> {
+    let info = corp::wireguard_info(&profile)?;
+    let learned = corp::wireguard_pushed(&profile)?;
+    let state = app.state::<App>();
+    state
+        .update(|store| -> CmdResult<()> {
+            let fresh = || CorpNetwork { id: uniray_core::model::new_id(), kind: CorpKind::WireGuard, use_pushed: true, ..Default::default() };
+            let previous = match &id {
+                Some(id) => find(&mut store.data.corps, id)?.clone(),
+                None => fresh(),
+            };
+            let same_server = previous.kind == CorpKind::WireGuard
+                && previous.info().ok().map(|known| (known.host, known.port)) == Some((info.host.clone(), info.port));
+            let kept = if same_server { previous.clone() } else { CorpNetwork { id: previous.id.clone(), ..fresh() } };
+            let next = CorpNetwork { name, profile, enabled: true, learned, ..kept };
+            match &id {
+                Some(id) => *find(&mut store.data.corps, id)? = next,
+                None => store.data.corps.push(next),
+            }
+            Ok(())
+        })
+        .map_err(CmdError::io)??;
+    emit_state(app);
+    match &id {
+        Some(id) if is_live(app, id) => core::reconnect_if_connected(app).await,
         _ => Ok(()),
     }
 }
@@ -314,6 +353,64 @@ pub fn corp_otp_code(app: AppHandle, id: String) -> CmdResult<Option<OtpCode>> {
     Ok(Some(OtpCode { code, remaining }))
 }
 
+/// How long a connection waits for the user to type a one-time code.
+const OTP_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// The connections waiting for a typed code, by network id.
+static OTP_ASKED: std::sync::Mutex<Vec<(String, tokio::sync::oneshot::Sender<Option<String>>)>> = std::sync::Mutex::new(Vec::new());
+
+/// What the window is told to ask for (`corp-otp`).
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OtpRequest {
+    id: String,
+    name: String,
+}
+
+/// The one-time code for network `corp`, typed by the user: the window is
+/// brought forward and asked (`corp-otp`), and the connection waits for
+/// [`corp_otp_answer`].
+pub(crate) async fn ask_otp(app: &AppHandle, corp: &CorpNetwork) -> CmdResult<String> {
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    {
+        let mut asked = OTP_ASKED.lock().unwrap();
+        // A newer question replaces one still open for the same network.
+        asked.retain(|(id, _)| *id != corp.id);
+        asked.push((corp.id.clone(), answer));
+    }
+    #[cfg(desktop)]
+    crate::tray::show_main_window(app);
+    let _ = app.emit("corp-otp", OtpRequest { id: corp.id.clone(), name: corp.name.clone() });
+    logs::push(app, &format!("[Info] corp: {}: waiting for the one-time code", corp.name));
+    let code = tokio::time::timeout(OTP_WAIT, answered).await;
+    OTP_ASKED.lock().unwrap().retain(|(id, answer)| *id != corp.id || !answer.is_closed());
+    match code {
+        Ok(Ok(Some(code))) => Ok(code),
+        Ok(_) => Err(CmdError::new("otpCancelled", format!("{}: no one-time code entered", corp.name))),
+        Err(_) => Err(CmdError::new("otpCancelled", format!("{}: the one-time code was not entered in time", corp.name))),
+    }
+}
+
+/// The user's answer to `corp-otp` for network `id`: the code, or `None`
+/// to give up connecting.
+#[tauri::command]
+pub fn corp_otp_answer(id: String, code: Option<String>) -> CmdResult<()> {
+    let code = code.map(|code| code.split_whitespace().collect::<String>());
+    if code.as_deref().is_some_and(|code| code.is_empty() || code.len() > 64) {
+        return Err(CmdError::new("invalidSettings", "enter the one-time code"));
+    }
+    let answer = {
+        let mut asked = OTP_ASKED.lock().unwrap();
+        let at = asked.iter().position(|(asked_id, _)| *asked_id == id);
+        at.map(|at| asked.remove(at).1)
+    };
+    let Some(answer) = answer else {
+        return Err(CmdError::new("notFound", "the connection no longer waits for this code"));
+    };
+    let _ = answer.send(code);
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn corp_save(app: AppHandle, update: CorpUpdate) -> CmdResult<()> {
     let clean = |items: Vec<String>| -> Vec<String> {
@@ -366,9 +463,6 @@ pub async fn corp_save(app: AppHandle, update: CorpUpdate) -> CmdResult<()> {
                 }
                 if let Some(secret) = update.otp_secret {
                     corp.otp_secret = secret.trim().to_owned();
-                }
-                if corp.otp_mode != OtpMode::Off && corp.otp_secret.is_empty() {
-                    return Err(CmdError::new("invalidSettings", "a one-time code needs its key"));
                 }
             }
             if corp.kind == CorpKind::CheckPoint {
@@ -507,6 +601,8 @@ pub fn on_log(app: &AppHandle, text: &str) {
 
     let Some(pushed) = Pushed::from_log(text) else { return };
     let relearned = state.update(|store| match store.data.corps.iter_mut().find(|corp| corp.id == id) {
+        // A WireGuard network's are in its `.conf`, learned at import.
+        Some(corp) if corp.kind == CorpKind::WireGuard => false,
         Some(corp) if corp.learned != pushed => {
             corp.learned = pushed;
             corp.use_pushed

@@ -103,7 +103,7 @@ async function addCheckPoint() {
     <p v-if="corps.length === 0" class="mb-3 text-sm text-muted">{{ t("corp.intro") }}</p>
     <template v-if="!setupOpen">
       <div class="flex flex-wrap gap-2">
-        <button v-if="kinds.includes('openVpn')" class="btn btn-quiet" :disabled="importing" @click="fileInput?.click()">
+        <button v-if="kinds.includes('openVpn') || kinds.includes('wireGuard')" class="btn btn-quiet" :disabled="importing" @click="fileInput?.click()">
           <AppIcon name="file" :size="18" />{{ t("corp.import") }}
         </button>
         <button v-if="kinds.includes('checkPoint')" class="btn btn-quiet" @click="openSetup">
@@ -111,7 +111,8 @@ async function addCheckPoint() {
         </button>
       </div>
       <p class="mt-2 text-xs text-muted">
-        <template v-if="kinds.includes('openVpn')">{{ t("corp.importHint") }}. </template>{{ t("corp.manyHint") }}
+        <template v-if="kinds.includes('openVpn')">{{ t("corp.importHint") }}. </template>
+        <template v-if="kinds.includes('wireGuard')">{{ t("corp.importWireGuardHint") }}. </template>{{ t("corp.manyHint") }}
       </p>
     </template>
     <form v-else class="grid gap-2" @submit.prevent="addCheckPoint">

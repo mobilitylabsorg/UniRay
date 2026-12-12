@@ -3,6 +3,7 @@ import { computed } from "vue";
 import { useI18n } from "vue-i18n";
 
 import CorpSwitch from "./CorpSwitch.vue";
+import { corpKindName } from "../lib/api";
 import { useAppStore } from "../stores/app";
 
 /** The work networks, one switch each: the card of the connection screen. The
@@ -15,7 +16,7 @@ const corps = computed(() => {
   return (store.snapshot?.corps ?? []).map((corp) => {
     const status = running[corp.id] ?? null;
     const routes = corp.routes.length ? corp.routes : corp.learned.routes;
-    const kind = corp.kind === "checkPoint" ? "Check Point" : "OpenVPN";
+    const kind = corpKindName(corp.kind);
     const state = status ? t(`corp.state.${status.state}`) : t("corp.switchOff");
     return { id: corp.id, name: corp.name, status, text: [routes[0] ?? kind, state].join(" · ") };
   });

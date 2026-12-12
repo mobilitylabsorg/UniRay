@@ -216,7 +216,12 @@ export interface CorpPushed {
 export type OtpMode = "off" | "code" | "append" | "challenge";
 
 /** What runs the corporate network. */
-export type CorpKind = "openVpn" | "checkPoint";
+export type CorpKind = "openVpn" | "checkPoint" | "wireGuard";
+
+/** How the UI names a corporate network's kind. */
+export function corpKindName(kind: CorpKind): string {
+  return kind === "checkPoint" ? "Check Point" : kind === "wireGuard" ? "WireGuard" : "OpenVPN";
+}
 
 /** The corporate network next to the VPN (src-tauri/src/corp.rs). */
 export interface CorpNetwork {
@@ -440,6 +445,8 @@ export const api = {
   /** Whether the main switch brings the network up with the VPN. */
   corpWithVpn: (id: string, on: boolean) => invoke<void>("corp_with_vpn", { id, on }),
   /** The current one-time code, to compare with the authenticator. */
+  /** The code typed for a connection waiting on `events.corpOtp`; `null` gives up. */
+  corpOtpAnswer: (id: string, code: string | null) => invoke<void>("corp_otp_answer", { id, code }),
   corpOtpCode: (id: string) => invoke<{ code: string; remaining: number } | null>("corp_otp_code", { id }),
   connect: () => invoke<void>("connect"),
   disconnect: () => invoke<void>("disconnect"),
@@ -504,6 +511,9 @@ export const events = {
   /** Auto-failover switched the server, went back, stopped or found nothing. */
   failover: (handler: (notice: FailoverNotice) => void): Promise<UnlistenFn> =>
     listen<FailoverNotice>("failover", (event) => handler(event.payload)),
+  /** A connection waits for the one-time code of an OpenVPN network without a key. */
+  corpOtp: (handler: (request: { id: string; name: string }) => void): Promise<UnlistenFn> =>
+    listen<{ id: string; name: string }>("corp-otp", (event) => handler(event.payload)),
   /** A uniray:// link arrived; take it with `api.takeDeepLinks`. */
   deepLink: (handler: () => void): Promise<UnlistenFn> => listen("deep-link", () => handler()),
   /** A background check found a new version. */
