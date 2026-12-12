@@ -2,6 +2,7 @@
 import { computed } from "vue";
 import { useI18n } from "vue-i18n";
 
+import CorpReconnectButton from "./CorpReconnectButton.vue";
 import CorpSwitch from "./CorpSwitch.vue";
 import { corpKindName } from "../lib/api";
 import { useAppStore } from "../stores/app";
@@ -39,6 +40,7 @@ const corps = computed(() => {
           <span class="name">{{ corp.name }}</span>
           <span class="text">{{ corp.text }}</span>
         </RouterLink>
+        <CorpReconnectButton :id="corp.id" :name="corp.name" :status="corp.status" />
         <CorpSwitch :id="corp.id" :name="corp.name" :status="corp.status" />
       </li>
     </ul>

@@ -4,6 +4,7 @@ import { useI18n } from "vue-i18n";
 
 import AppIcon from "../components/AppIcon.vue";
 import CorpPowerButton from "../components/CorpPowerButton.vue";
+import CorpReconnectButton from "../components/CorpReconnectButton.vue";
 import MascotImage from "../components/MascotImage.vue";
 import ToggleSwitch from "../components/ToggleSwitch.vue";
 import { api } from "../lib/api";
@@ -87,6 +88,7 @@ watch([() => corps.value.length, error, () => store.snapshot !== null], fit);
             <template v-else>{{ t("panel.corpOff") }}</template>
           </div>
         </div>
+        <CorpReconnectButton :id="corp.id" :name="corp.name" :status="corp.status" />
         <CorpPowerButton :id="corp.id" :name="corp.name" :status="corp.status" />
       </li>
     </ul>

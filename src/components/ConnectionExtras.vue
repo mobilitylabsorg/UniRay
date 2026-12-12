@@ -12,7 +12,10 @@ import SpeedTestModal from "./SpeedTestModal.vue";
 import TrafficChart from "./TrafficChart.vue";
 
 /** What else the connection has: the traffic of the last minute, the check,
- * the mode and the two tools. Under the power card and the routes. */
+ * the mode and the two tools. Under the power card and the routes. `only`
+ * splits it where a layout puts the check elsewhere (a phone: right under
+ * the routes). */
+const props = defineProps<{ only?: "check" | "rest" }>();
 const store = useAppStore();
 const { t } = useI18n();
 
@@ -29,41 +32,43 @@ const MODES = computed<{ value: Mode; label: string }[]>(() => [
 </script>
 
 <template>
-  <div class="extras">
-    <section v-if="connected" class="card block"><TrafficChart /></section>
-    <section v-if="connected" class="card block lines"><ConnectionCheck /></section>
+  <div v-if="props.only !== 'check' || connected" class="extras">
+    <section v-if="connected && props.only !== 'check'" class="card block"><TrafficChart /></section>
+    <section v-if="connected && props.only !== 'rest'" class="card block lines"><ConnectionCheck /></section>
 
-    <section v-if="mode && store.settings" class="card block lines">
-      <div class="sline mode-line">
-        <div class="sline-body">
-          <div class="sline-title">{{ t("home.mode") }}</div>
-          <div class="sline-text">
-            <template v-if="store.settings.mode === 'tun'">{{ t("home.tunAdminHint") }}</template>
-            <template v-else>
-              <span class="selectable tabular-nums">127.0.0.1:{{ store.settings.mixedPort }}</span>
-              <template v-if="store.settings.proxyAuth"> · {{ t("settings.proxyAuth").toLowerCase() }}</template>
-            </template>
+    <template v-if="props.only !== 'check'">
+      <section v-if="mode && store.settings" class="card block lines">
+        <div class="sline mode-line">
+          <div class="sline-body">
+            <div class="sline-title">{{ t("home.mode") }}</div>
+            <div class="sline-text">
+              <template v-if="store.settings.mode === 'tun'">{{ t("home.tunAdminHint") }}</template>
+              <template v-else>
+                <span class="selectable tabular-nums">127.0.0.1:{{ store.settings.mixedPort }}</span>
+                <template v-if="store.settings.proxyAuth"> · {{ t("settings.proxyAuth").toLowerCase() }}</template>
+              </template>
+            </div>
           </div>
+          <fieldset :disabled="busy" class="contents">
+            <SegmentedControl
+              :model-value="store.settings.mode"
+              :options="MODES"
+              :label="t('home.mode')"
+              @update:model-value="(value: Mode) => store.saveSettings({ mode: value })"
+            />
+          </fieldset>
         </div>
-        <fieldset :disabled="busy" class="contents">
-          <SegmentedControl
-            :model-value="store.settings.mode"
-            :options="MODES"
-            :label="t('home.mode')"
-            @update:model-value="(value: Mode) => store.saveSettings({ mode: value })"
-          />
-        </fieldset>
-      </div>
-    </section>
+      </section>
 
-    <div class="tools">
-      <button type="button" class="btn-outline" @click="showServiceCheck = true">
-        <AppIcon name="check" :size="16" />{{ t("tools.serviceCheck") }}
-      </button>
-      <button type="button" class="btn-outline" @click="showSpeedTest = true">
-        <AppIcon name="gauge" :size="16" />{{ t("tools.speedTest") }}
-      </button>
-    </div>
+      <div class="tools">
+        <button type="button" class="btn-outline" @click="showServiceCheck = true">
+          <AppIcon name="check" :size="16" />{{ t("tools.serviceCheck") }}
+        </button>
+        <button type="button" class="btn-outline" @click="showSpeedTest = true">
+          <AppIcon name="gauge" :size="16" />{{ t("tools.speedTest") }}
+        </button>
+      </div>
+    </template>
 
     <Transition name="sheet">
       <ServiceCheckModal v-if="showServiceCheck" @close="showServiceCheck = false" />

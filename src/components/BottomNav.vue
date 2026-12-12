@@ -91,20 +91,21 @@ const killSwitch = computed(() => {
   background: var(--color-accent);
 }
 
-/* --- bar: the phone's tabs, 68px high, the active one with a pill behind its icon. */
+/* --- bar: the phone's tabs, the active one with a pill behind its icon; air
+   above the icons and between the labels and the gesture bar. */
 .bar {
   display: grid;
   grid-auto-flow: column;
   grid-auto-columns: minmax(0, 1fr);
-  min-height: 4.25rem;
-  padding: 0 0.375rem env(safe-area-inset-bottom);
+  min-height: 4.75rem;
+  padding: 0.625rem 0.25rem calc(0.625rem + env(safe-area-inset-bottom));
   border-top: 1px solid var(--color-line);
 }
 .bar .tab {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 0.25rem;
+  gap: 0.375rem;
   min-height: 2.75rem;
   font-size: 0.6875rem;
   font-weight: 500;

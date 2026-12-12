@@ -64,6 +64,12 @@ type Config struct {
 	// The corporate network this run is, when the app runs several: its
 	// reports read "corp[<id>]: up ..." instead of "corp: up ...".
 	Corp string `json:"corp"`
+	// A corporate tunnel's reconnect request: a file the app writes, which
+	// the engine takes (removes) and answers with a new session, the VPN and
+	// the other networks untouched. It may hold a typed one-time code. A
+	// file, as the engine may run as root under the helper, out of the app's
+	// reach for signals.
+	ReconnectFile string `json:"reconnectFile"`
 
 	AWG   *AWGConfig   `json:"awg"`
 	Naive *NaiveConfig `json:"naive"`
@@ -142,6 +148,11 @@ func main() {
 		fatalf("cannot start the tunnel: %v", err)
 	}
 	defer upstream.Close()
+	if config.Corp != "" && config.ReconnectFile != "" {
+		if r, ok := upstream.(reconnecter); ok {
+			go watchReconnect(config.ReconnectFile, r)
+		}
+	}
 	// Asked to stop by a signal (the helper's sweep, a user's kill): end the
 	// child tunnel too, which would otherwise outlive us until its stdin closes.
 	go func() {
@@ -216,4 +227,34 @@ func logf(level, format string, args ...any) {
 func fatalf(format string, args ...any) {
 	logf("Error", format, args...)
 	os.Exit(1)
+}
+
+// reconnecter is a corporate tunnel that can start a new session on request.
+type reconnecter interface {
+	Reconnect(code string)
+}
+
+// watchReconnect polls for the app's request at `path` (see
+// Config.ReconnectFile). Only a small regular file counts: the engine may
+// be root, the file the user's.
+func watchReconnect(path string, r reconnecter) {
+	_ = os.Remove(path) // a request of an earlier run is not this one's
+	for range time.Tick(500 * time.Millisecond) {
+		info, err := os.Lstat(path)
+		if err != nil {
+			continue
+		}
+		var code string
+		if info.Mode().IsRegular() && info.Size() <= 256 {
+			if data, err := os.ReadFile(path); err == nil {
+				code = strings.TrimSpace(string(data))
+			}
+		}
+		_ = os.Remove(path)
+		if !info.Mode().IsRegular() || strings.ContainsAny(code, "\r\n") {
+			continue
+		}
+		logf("Warning", "%s: reconnecting on request", corpLabel)
+		r.Reconnect(code)
+	}
 }

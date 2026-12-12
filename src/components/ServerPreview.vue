@@ -84,16 +84,22 @@ const select = (server: Server) => store.run(() => api.selectServer(server.id));
 </template>
 
 <style scoped>
+/* A 44px touch target that does not make the head taller than its title:
+   the card's top stays as tight as the work networks'. */
 .all {
   display: inline-flex;
   align-items: center;
   min-height: 2.75rem;
+  margin-block: -0.75rem;
   padding: 0 0.25rem;
   border-radius: var(--radius-md);
   color: var(--color-accent);
   font-size: 0.8125rem;
   font-weight: 600;
   text-decoration: none;
+}
+.panel-head {
+  padding-bottom: 0.75rem;
 }
 .panel-head .panel-title {
   flex: 1;

@@ -73,9 +73,10 @@ const killSwitch = computed(() => (store.tunSupported && store.settings ? store.
     <div v-else class="col">
       <PowerCard compact />
       <RouteSummary variant="row" />
+      <ConnectionExtras only="check" />
       <ServerPreview :limit="2" />
       <CorpList />
-      <ConnectionExtras />
+      <ConnectionExtras only="rest" />
     </div>
   </div>
 </template>

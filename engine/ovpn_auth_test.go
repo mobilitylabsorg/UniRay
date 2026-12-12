@@ -53,3 +53,46 @@ fi
 		t.Fatalf("challenge result: %v", err)
 	}
 }
+
+// A session the server refused stays down until Reconnect, which starts a
+// new one at once with the code typed for it.
+func TestOVPNReconnectAfterRefusalTakesTheNewCode(t *testing.T) {
+	dir := t.TempDir()
+	sidecar := filepath.Join(dir, "test-ovpn")
+	script := `#!/bin/sh
+read -r user
+read -r password
+read -r cookie
+echo otp
+read -r code
+echo "error refused $code"
+`
+	if err := os.WriteFile(sidecar, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	upstream, err := startOVPN(&OVPNConfig{
+		Binary: sidecar, Profile: "client", Username: "u", Password: "p", OTPCode: "111111", OTPMode: "code",
+	}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Close()
+	dial := func(want string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		for {
+			_, err := upstream.DialTCP(ctx, "127.0.0.1", 80)
+			if err != nil && strings.Contains(err.Error(), want) {
+				return
+			}
+			if ctx.Err() != nil {
+				t.Fatalf("want %q, got %v", want, err)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	dial("refused 111111")
+	upstream.(reconnecter).Reconnect("222222")
+	dial("refused 222222")
+}
