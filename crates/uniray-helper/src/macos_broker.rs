@@ -44,8 +44,13 @@ pub fn run(uid: libc::uid_t, anchor: &str) -> io::Result<()> {
     // SAFETY: setpriority has no memory effects; failure only means no boost.
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -20) };
     crate::kill_switch::restore_after_boot();
-    thread::spawn(sweep_orphans);
     let helper = std::env::current_exe()?;
+    // Orphans first: a copy is only removed once nothing of it is running.
+    let current = helper.clone();
+    thread::spawn(move || {
+        sweep_orphans();
+        prune_old_copies(&current);
+    });
     let bin = helper
         .parent()
         .ok_or_else(|| io::Error::other("missing helper directory"))?
@@ -493,6 +498,57 @@ fn orphans_in(listing: &str, ours: u32) -> Vec<(libc::pid_t, libc::pid_t, bool)>
         .collect()
 }
 
+/// The executable path of a `ps -axo pid=,ppid=,pgid=,comm=` line.
+fn listed_path(line: &str) -> Option<&str> {
+    let mut path = line;
+    for _ in 0..3 {
+        path = path.trim_start();
+        path = &path[path.find(char::is_whitespace)?..];
+    }
+    Some(path.trim())
+}
+
+/// The `app-<cdhash>` copies among `names` (the entries of the support
+/// directory) that are not the one `current` runs from and that no process
+/// in `listing` runs from.
+fn stale_copies(names: &[String], current: &Path, listing: &str) -> Vec<String> {
+    let support = Path::new(protocol::SUPPORT);
+    names
+        .iter()
+        .filter(|name| {
+            name.strip_prefix("app-")
+                .is_some_and(|hash| !hash.is_empty() && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        })
+        .filter(|name| {
+            let dir = support.join(name);
+            !current.starts_with(&dir)
+                && !listing.lines().filter_map(listed_path).any(|path| Path::new(path).starts_with(&dir))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Updates install a new `app-<cdhash>` next to the old ones and nothing
+/// removed those: removes the copies that are not this daemon's and have no
+/// running process. Only real directories owned by root are touched.
+fn prune_old_copies(current: &Path) {
+    let support = Path::new(protocol::SUPPORT);
+    let Ok(entries) = fs::read_dir(support) else { return };
+    let names: Vec<String> = entries.filter_map(Result::ok).filter_map(|entry| entry.file_name().into_string().ok()).collect();
+    let Ok(listing) = Command::new("/bin/ps").args(["-axo", "pid=,ppid=,pgid=,comm="]).output() else { return };
+    for name in stale_copies(&names, current, &String::from_utf8_lossy(&listing.stdout)) {
+        let dir = support.join(&name);
+        let Ok(metadata) = fs::symlink_metadata(&dir) else { continue };
+        if !metadata.is_dir() || metadata.uid() != 0 {
+            continue;
+        }
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => eprintln!("uniray-helper: {} removed the old copy {name}", crate::kill_switch::stamp()),
+            Err(err) => eprintln!("uniray-helper: {} cannot remove {name}: {err}", crate::kill_switch::stamp()),
+        }
+    }
+}
+
 /// What a worker of an earlier daemon left behind, when that daemon was
 /// killed or restarted: workers and engines with no parent but launchd, from
 /// the installed copies of the app. They get a chance to stop on SIGTERM (the
@@ -638,6 +694,23 @@ mod tests {
         );
         // 100 is the daemon itself; 101 has a parent; 300 and 301 are not the installed copy.
         assert_eq!(orphans_in(&listing, 100), [(200, 100, false), (201, 201, true)]);
+    }
+
+    #[test]
+    fn old_copies_without_processes_are_pruned() {
+        let support = "/Library/Application Support/UniRay";
+        let current = PathBuf::from(format!("{support}/app-aaaa/Contents/MacOS/uniray-helper"));
+        let names: Vec<String> =
+            ["app-aaaa", "app-bbbb", "app-cccc", "app-", "app-zz", "run", "helper.sock", ".install.X1", "kill-switch.armed"]
+                .map(String::from)
+                .to_vec();
+        let listing = format!(
+            "    1     0     1 /sbin/launchd\n  \
+             100     1   100 {support}/app-aaaa/Contents/MacOS/uniray-helper\n  \
+             101     5   100 {support}/app-cccc/Contents/MacOS/uniray-xray\n"
+        );
+        // aaaa is the daemon's own, cccc still has a process; zz is not a hash.
+        assert_eq!(stale_copies(&names, &current, &listing), ["app-bbbb"]);
     }
 
     #[test]

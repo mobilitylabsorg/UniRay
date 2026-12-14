@@ -730,6 +730,31 @@ fn corp_network_goes_ahead_of_the_preset() {
 }
 
 #[test]
+fn direct_dns_rule_is_emitted_once_with_a_corp_host() {
+    let server = parse_link(VLESS).unwrap();
+    let mut with_host = corp(None);
+    with_host.host = Some("vpn.corp.test".into());
+    let runtime = Runtime { tun: Some(Tun::Managed { name: "rmnet3".into(), ipv6: true }), corps: vec![with_host], ..proxy_runtime() };
+    let config = build(&server, &Settings::default(), &runtime).unwrap().config;
+    let rules = config["routing"]["rules"].as_array().unwrap();
+    let dns_direct = json!({ "inboundTag": ["dns"], "ip": ["8.8.8.8"], "outboundTag": "direct" });
+    assert_eq!(rules.iter().filter(|rule| **rule == dns_direct).count(), 1);
+    // The earliest one stays, ahead of the corporate DNS rule.
+    let at = rules.iter().position(|rule| *rule == dns_direct).unwrap();
+    let corp_dns = rules.iter().position(|rule| rule["outboundTag"] == "corp" && rule["ip"] == json!(["10.8.0.1/32"])).unwrap();
+    assert!(at < corp_dns);
+}
+
+#[test]
+fn dedupe_rules_keeps_the_first_of_identical_ones() {
+    let mut config = json!({ "routing": { "rules": [
+        { "port": "53", "outboundTag": "a" }, { "port": "80", "outboundTag": "a" }, { "port": "53", "outboundTag": "a" },
+    ] } });
+    dedupe_rules(&mut config);
+    assert_eq!(config["routing"]["rules"].as_array().unwrap().len(), 2);
+}
+
+#[test]
 fn corporate_networks_without_the_vpn() {
     let settings = Settings { tls_fragment: true, ..Settings::default() };
     let runtime = Runtime { corps: vec![corp(None)], ..proxy_runtime() };
@@ -926,4 +951,24 @@ fn the_tun_drops_local_discovery_for_every_profile() {
     // Without a TUN nothing is dropped: the proxy inbound carries no multicast.
     let config = build(&parse_link(VLESS).unwrap(), &Settings::default(), &proxy_runtime()).unwrap().config;
     assert!(discovery(config["routing"]["rules"].as_array().unwrap()).is_empty());
+}
+
+#[test]
+fn a_provider_quic_block_spares_its_direct_destinations() {
+    let rules = vec![
+        json!({ "network": "udp", "port": "443", "outboundTag": "block", "type": "field" }),
+        json!({ "domain": ["geosite:category-ru"], "outboundTag": "direct", "type": "field" }),
+        json!({ "ip": ["geoip:ru"], "outboundTag": "direct", "type": "field" }),
+        json!({ "ip": ["1.2.3.4"], "port": "80", "outboundTag": "direct" }),
+        json!({ "domain": ["example.com"], "outboundTag": "proxy" }),
+    ];
+    let out = super::direct_quic_before_block(&rules, &["direct".into()], &["block".into()]);
+    assert_eq!(out.len(), 7);
+    assert_eq!(out[0], json!({ "domain": ["geosite:category-ru"], "network": "udp", "port": "443", "outboundTag": "direct", "type": "field" }));
+    assert_eq!(out[1], json!({ "ip": ["geoip:ru"], "network": "udp", "port": "443", "outboundTag": "direct", "type": "field" }));
+    assert_eq!(out[2], rules[0]);
+    assert_eq!(&out[3..], &rules[1..]);
+    // A block with its own targets is the provider's choice and stays alone.
+    let targeted = vec![json!({ "ip": ["9.9.9.9"], "network": "udp", "port": "443", "outboundTag": "block" }), rules[2].clone()];
+    assert_eq!(super::direct_quic_before_block(&targeted, &["direct".into()], &["block".into()]), targeted);
 }

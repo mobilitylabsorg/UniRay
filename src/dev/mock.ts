@@ -70,6 +70,7 @@ const settings = {
   logLevel: "warning",
   interfaceName: "utun9",
   killSwitch: true,
+  killSwitchLan: true,
   perApp: { mode: "off", packages: [] },
   stealth: false,
   stealthRootTun: false,

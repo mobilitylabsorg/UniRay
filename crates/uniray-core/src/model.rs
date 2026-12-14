@@ -392,6 +392,9 @@ pub struct Settings {
     pub mode: Mode,
     /// Keep macOS PF protection armed across TUN failures and reconnects.
     pub kill_switch: bool,
+    /// With the Kill Switch on, keep the uplink's own subnet (router, printers,
+    /// NAS, AirPlay) and link-local discovery reachable outside the tunnel.
+    pub kill_switch_lan: bool,
     /// Port of the local SOCKS/HTTP inbound.
     pub mixed_port: u16,
     /// Listen on all interfaces instead of loopback.
@@ -589,6 +592,7 @@ impl Default for Settings {
             send_hwid: true,
             log_level: "warning".into(),
             kill_switch: false,
+            kill_switch_lan: true,
             interface_name: crate::config::DEFAULT_INTERFACE_NAME.into(),
             per_app: PerApp::default(),
             stealth: false,

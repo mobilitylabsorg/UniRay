@@ -1,7 +1,7 @@
 //! Core log lines: a bounded buffer for the log view plus live events.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -11,6 +11,8 @@ use crate::app::App;
 
 pub const CAPACITY: usize = 2000;
 pub const EVENT: &str = "log";
+/// A line already sent got its target's IP replaced by the sniffed domain.
+pub const RENAMED_EVENT: &str = "log-renamed";
 
 #[derive(Clone, Debug, Serialize)]
 pub struct LogLine {
@@ -23,6 +25,58 @@ pub struct LogLine {
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+/// Whether the user asked for the core's info lines. Through a TUN the core
+/// runs at the info level anyway (see [`sniff_domains`]), and the lines the
+/// user did not ask for are read and dropped.
+static SHOW_DETAIL: AtomicBool = AtomicBool::new(true);
+
+/// Through a TUN the core's access line names the IP; the domain it sniffed
+/// is only in its info lines (see uniray_core::sniffed). Raises the core's
+/// log level for that and remembers whether those lines go to the log view.
+pub fn sniff_domains(config: &mut serde_json::Value, tun: bool, level: &str) {
+    let detail = matches!(level, "info" | "debug");
+    SHOW_DETAIL.store(detail || !tun, Ordering::Relaxed);
+    let access = config["log"]["access"].as_str().unwrap_or("");
+    if tun && !detail && access != "none" && config["log"].is_object() {
+        config["log"]["loglevel"] = serde_json::json!("info");
+    }
+}
+
+/// Feeds a raw core line through `sniffed`: access lines get the sniffed
+/// domain, info lines that only carried it are dropped unless asked for.
+pub fn feed(app: &AppHandle, sniffed: &mut uniray_core::sniffed::Sniffed, raw: &str) {
+    use uniray_core::sniffed::Line;
+    match sniffed.feed(raw.trim_end()) {
+        Line::Detail => {
+            if SHOW_DETAIL.load(Ordering::Relaxed) {
+                push(app, raw);
+            } else {
+                // Hidden from the log view, but the engines' tunnel reports
+                // (`[Info] engine: corp[..]: up ..`) still drive the status.
+                crate::corp::on_log(app, raw.trim_end());
+            }
+        }
+        Line::Access(renamed) => push(app, &renamed),
+        Line::Late(source, target, domain) => rename(app, &source, &target, &domain),
+        Line::Other(_) => push(app, raw),
+    }
+}
+
+/// Puts `domain` into a recent access line of `source` to `target`.
+fn rename(app: &AppHandle, source: &str, target: &str, domain: &str) {
+    let renamed = {
+        let state = app.state::<App>();
+        let mut logs = state.logs.lock().unwrap();
+        logs.iter_mut().rev().take(256).find_map(|line| {
+            let text = uniray_core::sniffed::rename(&line.text, source, target, domain)?;
+            line.text = text;
+            Some(line.clone())
+        })
+    };
+    if let Some(line) = renamed {
+        let _ = app.emit(RENAMED_EVENT, line);
+    }
+}
 
 /// Records a raw line printed by the core and forwards it to the UI.
 pub fn push(app: &AppHandle, raw: &str) {
@@ -172,6 +226,9 @@ pub fn tail(app: AppHandle, paths: Vec<std::path::PathBuf>) -> tauri::async_runt
     tauri::async_runtime::spawn(async move {
         let mut offsets = vec![0u64; paths.len()];
         let mut pending = vec![String::new(); paths.len()];
+        // One for all the files: on mobile the access lines and the info
+        // lines with the domains are in different files.
+        let mut sniffed = uniray_core::sniffed::Sniffed::default();
         loop {
             for (index, path) in paths.iter().enumerate() {
                 let Ok(mut file) = tokio::fs::File::open(path).await else { continue };
@@ -185,7 +242,7 @@ pub fn tail(app: AppHandle, paths: Vec<std::path::PathBuf>) -> tauri::async_runt
                 // Keep an unfinished last line for the next round.
                 while let Some(end) = pending[index].find('\n') {
                     let line: String = pending[index].drain(..=end).collect();
-                    push(&app, &line);
+                    feed(&app, &mut sniffed, &line);
                 }
             }
             let visible = app.state::<crate::app::App>().visible.load(std::sync::atomic::Ordering::Relaxed);
@@ -303,5 +360,19 @@ mod tests {
             Some("Failed to start: infra/conf/serial: failed to add system route 224.0.0.0/4: file exists")
         );
         assert_eq!(last_error_line("all well\n"), None);
+    }
+
+    #[test]
+    fn a_tun_core_logs_at_info_for_the_sniffed_domains() {
+        let level = |tun: bool, user: &str, access: &str| {
+            let mut config = serde_json::json!({ "log": { "loglevel": user, "access": access } });
+            sniff_domains(&mut config, tun, user);
+            config["log"]["loglevel"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(level(true, "warning", ""), "info");
+        assert_eq!(level(true, "debug", ""), "debug");
+        assert_eq!(level(false, "warning", ""), "warning");
+        // No access log, no domains to put into it.
+        assert_eq!(level(true, "warning", "none"), "warning");
     }
 }

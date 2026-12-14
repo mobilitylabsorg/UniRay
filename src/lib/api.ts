@@ -122,6 +122,7 @@ export interface Settings {
   logLevel: string;
   interfaceName: string;
   killSwitch: boolean;
+  killSwitchLan: boolean;
   perApp: { mode: PerAppMode; packages: string[] };
   stealth: boolean;
   stealthRootTun: boolean;
@@ -503,6 +504,9 @@ export const events = {
     listen<Traffic>("traffic", (event) => handler(event.payload)),
   log: (handler: (line: LogLine) => void): Promise<UnlistenFn> =>
     listen<LogLine>("log", (event) => handler(event.payload)),
+  /** A line already sent got the sniffed domain in place of the IP. */
+  logRenamed: (handler: (line: LogLine) => void): Promise<UnlistenFn> =>
+    listen<LogLine>("log-renamed", (event) => handler(event.payload)),
   /** Something sent from a phone to the TV's import page was imported. */
   handoff: (handler: (report: ImportReport) => void): Promise<UnlistenFn> =>
     listen<ImportReport>("handoff", (event) => handler(event.payload)),

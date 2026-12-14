@@ -416,6 +416,7 @@ async fn start_vpn_service(
         None => config::build_direct(settings, &runtime),
     };
     apply_mobile_optimizations(&mut built.config);
+    logs::sniff_domains(&mut built.config, true, &settings.log_level);
     // What the notification and the Quick Settings tile name: the server, or
     // the corporate networks without one.
     let (server_name, server_id) = match server {
@@ -495,6 +496,7 @@ async fn start_stealth(
     let all_servers = app.state::<App>().store.lock().unwrap().data.servers.clone();
     let mut built = config::build_with_nodes(server, &all_servers, settings, &runtime)?;
     apply_mobile_optimizations(&mut built.config);
+    logs::sniff_domains(&mut built.config, settings.stealth_root_tun, &settings.log_level);
     // Xray runs as root, so the engine does too, accepting root's connections
     // (from /proc/net, which root reads). The setup script starts it and the
     // teardown kills it, so it must not stop with the script's stdin.
@@ -731,13 +733,10 @@ pub async fn measure_delays(
     let (servers, engine_servers): (Vec<Server>, Vec<Server>) =
         servers.into_iter().partition(|server| server.source.is_xray());
 
-    if is_disconnected {
-        super::probe_engines(app, &engine_servers, &on_result).await;
-    } else {
-        for server in &engine_servers {
-            on_result(&server.id, -1);
-        }
-    }
+    // The engine probes go by the real network too while the VPN is up: the
+    // plugin relays the engine's server traffic around the tunnel (see
+    // ProbeRelay.kt), so a connected test is as honest as a disconnected one.
+    super::probe_engines(app, &engine_servers, &on_result).await;
 
     // Like the desktop: one throwaway core per batch, with a SOCKS inbound for
     // each server, so the plugin can warm up and time several requests over

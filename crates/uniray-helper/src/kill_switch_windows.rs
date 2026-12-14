@@ -20,15 +20,52 @@ use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
+/// This build's rule group and the directory of its state file (under
+/// ProgramData). The alpha builds use "UniRay Alpha Kill Switch" and
+/// "UniRay Alpha".
 const GROUP: &str = "UniRay Kill Switch";
+const DIR: &str = "UniRay";
+
+/// Every build variant that can be installed next to this one, as (rule
+/// group, state directory). The firewall's rules and default actions are
+/// machine-wide, so a group left armed by another variant keeps blocking
+/// after this one disarms; arm and release clean up all of them.
+const VARIANTS: [(&str, &str); 2] = [("UniRay Kill Switch", "UniRay"), ("UniRay Alpha Kill Switch", "UniRay Alpha")];
+
+fn state_in(dir: &str) -> PathBuf {
+    let base = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    base.join(dir).join("kill-switch.json")
+}
+
+/// The other variants' (rule group, state file).
+fn others() -> Vec<(&'static str, PathBuf)> {
+    VARIANTS.iter().filter(|(group, _)| *group != GROUP).map(|(group, dir)| (*group, state_in(dir))).collect()
+}
+
+/// PowerShell that removes the other variants' rule groups, and (`adopt`)
+/// takes over the profile actions the first of them saved, when this build has
+/// none of its own: the machine's defaults are what that variant found, not
+/// the Block it left.
+fn other_variants_script(others: &[(&str, PathBuf)], adopt: bool) -> String {
+    let groups = others.iter().map(|(group, _)| ps_literal(group)).collect::<Vec<_>>().join(",");
+    let states = others.iter().map(|(_, state)| ps_literal(&state.to_string_lossy())).collect::<Vec<_>>().join(",");
+    let adopt = if adopt {
+        "    if ($fresh) { New-Item -ItemType Directory -Force -Path (Split-Path -Parent $state) | Out-Null; Copy-Item -LiteralPath $other -Destination $state -Force; $fresh = $false }\n"
+    } else {
+        ""
+    };
+    format!(
+        "foreach ($other in @({groups})) {{ Get-NetFirewallRule -Group $other -ErrorAction SilentlyContinue | Remove-NetFirewallRule }}\n\
+         foreach ($other in @({states})) {{\n  if (Test-Path -LiteralPath $other) {{\n{adopt}    Remove-Item -LiteralPath $other -Force\n  }}\n}}\n"
+    )
+}
 
 /// The file the GUI checks to show the "protection is active" state. Keep in
 /// sync with `src-tauri/src/core/kill_switch.rs`.
 pub fn state_path() -> PathBuf {
-    let base = std::env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    base.join("UniRay").join("kill-switch.json")
+    state_in(DIR)
 }
 
 pub fn armed() -> bool {
@@ -117,7 +154,7 @@ fn complement(v4: bool, mut excluded: Vec<Range>) -> Vec<String> {
 /// unless it leaves from the tunnel's subnets or goes to an exception (the
 /// VPN endpoints, the DHCP broadcast, IPv6 link-local and link-scope
 /// multicast for neighbour discovery and DHCPv6, loopback).
-fn block_scope(sources: &BTreeSet<String>, peers: &BTreeSet<SocketAddr>) -> (Vec<String>, Vec<String>) {
+fn block_scope(sources: &BTreeSet<String>, peers: &BTreeSet<SocketAddr>, lan: Option<&BTreeSet<String>>) -> (Vec<String>, Vec<String>) {
     let (mut local4, mut local6) = (Vec::new(), Vec::new());
     for (v4, range) in sources.iter().filter_map(|source| cidr_range(source)) {
         if v4 { local4.push(range) } else { local6.push(range) }
@@ -125,7 +162,8 @@ fn block_scope(sources: &BTreeSet<String>, peers: &BTreeSet<SocketAddr>) -> (Vec
     let (mut remote4, mut remote6) = (Vec::new(), Vec::new());
     let fixed = ["127.0.0.0/8", "255.255.255.255", "::1", "fe80::/10", "ff02::/16"];
     let peer_ips = peers.iter().map(|peer| peer.ip().to_string());
-    for (v4, range) in fixed.iter().map(|text| text.to_string()).chain(peer_ips).filter_map(|text| cidr_range(&text)) {
+    let local = lan_remote(lan).into_iter();
+    for (v4, range) in fixed.iter().map(|text| text.to_string()).chain(peer_ips).chain(local).filter_map(|text| cidr_range(&text)) {
         if v4 { remote4.push(range) } else { remote6.push(range) }
     }
     let mut local = complement(true, local4);
@@ -133,6 +171,57 @@ fn block_scope(sources: &BTreeSet<String>, peers: &BTreeSet<SocketAddr>) -> (Vec
     let mut remote = complement(true, remote4);
     remote.extend(complement(false, remote6));
     (local, remote)
+}
+
+/// What the "Allow local network" option opens: the uplink's directly
+/// connected subnets (never wider than /16, so the corporate 10.x ranges
+/// cannot ride on a `/8` LAN) and the discovery ranges. IPv6 link-local and
+/// link-scope multicast are already exceptions of the block rule.
+fn lan_remote(lan: Option<&BTreeSet<String>>) -> Vec<String> {
+    let Some(subnets) = lan else { return Vec::new() };
+    let mut out: Vec<String> = ["169.254.0.0/16", "224.0.0.0/24", "239.255.255.250"].map(str::to_owned).into();
+    out.extend(subnets.iter().cloned());
+    out
+}
+
+/// The subnets of a policy's local-network part, or `None` for a subnet that
+/// is not a plain IPv4 `/16`..`/30` network.
+fn lan_subnets_valid(subnets: &BTreeSet<String>) -> bool {
+    subnets.iter().all(|cidr| {
+        cidr.split_once('/').is_some_and(|(addr, prefix)| {
+            addr.parse::<Ipv4Addr>().is_ok() && prefix.parse::<u32>().is_ok_and(|prefix| (16..=30).contains(&prefix))
+        }) && cidr_range(cidr).is_some()
+    })
+}
+
+/// Allow rule and DNS guard for the local network. The firewall's default is
+/// Block, so the addresses the block rules spare need an Allow of their own.
+/// The system resolver (the DNS Client service) is kept off the LAN's port 53:
+/// the router would forward every query to the provider outside the tunnel.
+fn lan_rules(lan: Option<&BTreeSet<String>>) -> String {
+    let Some(subnets) = lan else { return String::new() };
+    let v4_ranges = |texts: Vec<String>| -> Vec<String> {
+        texts
+            .iter()
+            .filter_map(|text| cidr_range(text))
+            .map(|(_, (start, end))| format!("{}-{}", Ipv4Addr::from(start as u32), Ipv4Addr::from(end as u32)))
+            .collect()
+    };
+    let mut script = format!(
+        "  New-NetFirewallRule -Group $group -DisplayName 'UniRay: local network' -Direction Outbound -Action Allow -Profile Any -RemoteAddress {} | Out-Null\n",
+        ps_list(&v4_ranges(lan_remote(lan)))
+    );
+    // Only the subnets themselves, not link-local or multicast.
+    let subnets = v4_ranges(subnets.iter().cloned().collect());
+    if !subnets.is_empty() {
+        for protocol in ["UDP", "TCP"] {
+            script.push_str(&format!(
+                "  New-NetFirewallRule -Group $group -DisplayName 'UniRay: no system DNS on the local network ({protocol})' -Direction Outbound -Action Block -Profile Any -Service Dnscache -Protocol {protocol} -RemotePort 53 -RemoteAddress {list} | Out-Null\n",
+                list = ps_list(&subnets)
+            ));
+        }
+    }
+    script
 }
 
 fn ps_list(items: &[String]) -> String {
@@ -202,6 +291,7 @@ fn arm_script(
     sources: &BTreeSet<String>,
     peers: &BTreeSet<SocketAddr>,
     probes: &BTreeSet<SocketAddr>,
+    lan: Option<&BTreeSet<String>>,
     xray: &Path,
     helper: &Path,
     state: &Path,
@@ -210,13 +300,13 @@ fn arm_script(
     let state = ps_literal(&state.to_string_lossy());
     let xray = ps_literal(&xray.to_string_lossy());
     let interface = ps_literal(interface);
-    let (local, remote) = block_scope(sources, peers);
+    let (local, remote) = block_scope(sources, peers, lan);
     let mut script = format!(
         r#"$ErrorActionPreference = 'Stop'
 $group = {group}
 $state = {state}
 $fresh = -not (Test-Path -LiteralPath $state)
-try {{
+{others}try {{
   if ($fresh) {{
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $state) | Out-Null
     @(Get-NetFirewallProfile | Select-Object Name, @{{n='Action';e={{[string]$_.DefaultOutboundAction}}}}) |
@@ -233,6 +323,7 @@ try {{
         group = ps_literal(GROUP),
         state = state,
         interface = interface,
+        others = other_variants_script(&others(), true),
     );
     for peer in peers {
         for protocol in ["TCP", "UDP"] {
@@ -258,6 +349,7 @@ try {{
         local = ps_list(&local),
         remote = ps_list(&remote),
     ));
+    script.push_str(&lan_rules(lan));
     script.push_str(BLOCK_BUILT_IN_ALLOWS);
     script.push_str(&format!(
         r#"  Set-NetFirewallProfile -Profile Domain,Private,Public -DefaultOutboundAction Block
@@ -288,7 +380,8 @@ fn release_script(state: &Path) -> String {
 $group = {group}
 $state = {state}
 Get-NetFirewallRule -Group $group -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-if (Test-Path -LiteralPath $state) {{
+$fresh = -not (Test-Path -LiteralPath $state)
+{others}if (Test-Path -LiteralPath $state) {{
   $saved = Get-Content -Raw -LiteralPath $state | ConvertFrom-Json
   foreach ($entry in @($saved)) {{
     try {{ Set-NetFirewallProfile -Profile $entry.Name -DefaultOutboundAction $entry.Action }}
@@ -301,6 +394,7 @@ if (Test-Path -LiteralPath $state) {{
 "#,
         group = ps_literal(GROUP),
         state = ps_literal(&state.to_string_lossy()),
+        others = other_variants_script(&others(), true),
     )
 }
 
@@ -321,6 +415,7 @@ mod run {
         sources: BTreeSet<String>,
         peers: BTreeSet<SocketAddr>,
         probes: BTreeSet<SocketAddr>,
+        lan: Option<BTreeSet<String>>,
         xray: PathBuf,
         /// The helper's own program: the app runs `--tcp-rtt` from it for the
         /// delay test, and that connect has to leave past the tunnel.
@@ -338,19 +433,23 @@ mod run {
                 .ok()
                 .and_then(|file| serde_json::from_reader(file).ok())
                 .unwrap_or_default();
-            let (interface, sources, peers): (String, BTreeSet<String>, BTreeSet<SocketAddr>) =
+            // The local-network part: the app's uplink interface (macOS only)
+            // and the directly-connected subnets.
+            let (interface, sources, peers, lan): (String, BTreeSet<String>, BTreeSet<SocketAddr>, Option<(Option<String>, BTreeSet<String>)>) =
                 serde_json::from_reader(std::fs::File::open(path)?)?;
+            let lan = lan.map(|(_, subnets)| subnets);
             let bad = || io::Error::other("invalid Kill Switch tunnel interface or source");
             if interface.is_empty()
                 || interface.chars().any(|c| c.is_control() || c == '\0')
                 || sources.is_empty()
                 || sources.iter().any(|source| super::cidr_range(source).is_none())
+                || lan.as_ref().is_some_and(|subnets| !super::lan_subnets_valid(subnets))
             {
                 return Err(bad());
             }
             let xray = std::path::absolute(xray)?;
             let helper = std::env::current_exe()?;
-            Ok(Self { interface, sources, peers, probes, xray, helper, armed: false })
+            Ok(Self { interface, sources, peers, probes, lan, xray, helper, armed: false })
         }
 
         pub fn is_armed(&self) -> bool {
@@ -366,7 +465,7 @@ mod run {
                 return Ok(false);
             }
             let state = super::state_path();
-            run(&super::arm_script(&self.interface, &self.sources, &self.peers, &self.probes, &self.xray, &self.helper, &state))?;
+            run(&super::arm_script(&self.interface, &self.sources, &self.peers, &self.probes, self.lan.as_ref(), &self.xray, &self.helper, &state))?;
             self.armed = true;
             Ok(true)
         }
@@ -440,7 +539,7 @@ mod tests {
         let sources = BTreeSet::from(["172.19.0.1/30".to_owned()]);
         let xray = Path::new(r"C:\Apps\uniray-xray.exe");
         let probes: BTreeSet<SocketAddr> = ["198.51.100.8:443".parse().unwrap(), "198.51.100.9:8443".parse().unwrap(), "198.51.100.8:8443".parse().unwrap()].into();
-        let script = arm_script("rmnet3", &sources, &peers, &probes, xray, Path::new(r"C:\Apps\uniray-helper.exe"), Path::new(r"C:\ProgramData\UniRay\kill-switch.json"));
+        let script = arm_script("rmnet3", &sources, &peers, &probes, None, xray, Path::new(r"C:\Apps\uniray-helper.exe"), Path::new(r"C:\ProgramData\UniRay\kill-switch.json"));
         assert!(script.contains("-InterfaceAlias 'rmnet3'"));
         assert_eq!(script.matches("-RemoteAddress '192.0.2.5' -RemotePort 443").count(), 2);
         assert!(script.contains("-RemoteAddress '2001:db8::3' -RemotePort 8443"));
@@ -467,14 +566,14 @@ mod tests {
     #[test]
     fn interface_names_are_escaped_for_powershell() {
         let sources = BTreeSet::from(["172.19.0.1/30".to_owned()]);
-        let script = arm_script("O'Brien", &sources, &BTreeSet::new(), &BTreeSet::new(), Path::new(r"C:\x.exe"), Path::new(r"C:\h.exe"), Path::new(r"C:\state.json"));
+        let script = arm_script("O'Brien", &sources, &BTreeSet::new(), &BTreeSet::new(), None, Path::new(r"C:\x.exe"), Path::new(r"C:\h.exe"), Path::new(r"C:\state.json"));
         assert!(script.contains("-InterfaceAlias 'O''Brien'"));
     }
 
     #[test]
     fn without_known_servers_the_helper_gets_no_allow_rule() {
         let sources = BTreeSet::from(["172.19.0.1/30".to_owned()]);
-        let script = arm_script("rmnet3", &sources, &BTreeSet::new(), &BTreeSet::new(), Path::new(r"C:\x.exe"), Path::new(r"C:\h.exe"), Path::new(r"C:\state.json"));
+        let script = arm_script("rmnet3", &sources, &BTreeSet::new(), &BTreeSet::new(), None, Path::new(r"C:\x.exe"), Path::new(r"C:\h.exe"), Path::new(r"C:\state.json"));
         assert!(!script.contains("helper delay test"));
         assert!(script.contains("-ieq $helper"));
     }
@@ -511,7 +610,7 @@ mod tests {
     fn the_block_rule_spares_the_tunnel_and_the_endpoints() {
         let sources = BTreeSet::from(["172.19.0.1/30".to_owned()]);
         let peers: BTreeSet<SocketAddr> = ["192.0.2.5:443".parse().unwrap()].into();
-        let (local, remote) = block_scope(&sources, &peers);
+        let (local, remote) = block_scope(&sources, &peers, None);
         assert_eq!(local[..2], ["0.0.0.0-172.18.255.255", "172.19.0.4-255.255.255.255"]);
         assert_eq!(local[2], "::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff");
         assert!(remote.contains(&"128.0.0.0-192.0.2.4".to_owned()));
@@ -527,5 +626,72 @@ mod tests {
         assert!(script.contains("Get-NetFirewallRule -Group $group"));
         assert!(script.contains("Set-NetFirewallProfile -Profile $entry.Name -DefaultOutboundAction $entry.Action"));
         assert!(script.contains("Remove-Item -LiteralPath $state -Force"));
+    }
+
+    #[test]
+    fn arm_and_release_clean_up_the_other_variants_group() {
+        let state = Path::new(r"C:\ProgramData\UniRay\kill-switch.json");
+        let release = release_script(state);
+        let sources = BTreeSet::from(["172.19.0.1/30".to_owned()]);
+        let arm = arm_script("t", &sources, &BTreeSet::new(), &BTreeSet::new(), None, Path::new(r"C:\x.exe"), Path::new(r"C:\h.exe"), state);
+        for script in [&release, &arm] {
+            assert!(script.contains("foreach ($other in @('UniRay Alpha Kill Switch'))"), "{script}");
+            // The separator is the host's in this test.
+            assert!(script.contains("UniRay Alpha") && script.contains("kill-switch.json'"));
+            // Never this build's own group among the others.
+            assert!(!script.contains("foreach ($other in @('UniRay Kill Switch'"));
+        }
+        // The original profile actions are taken over before this run saves
+        // the (blocking) current ones, and before any new rule.
+        let adopt = arm.find("Copy-Item -LiteralPath $other").unwrap();
+        assert!(adopt < arm.find("Get-NetFirewallProfile").unwrap());
+        assert!(adopt < arm.find("New-NetFirewallRule").unwrap());
+        // Release restores from the adopted state like from its own.
+        assert!(release.find("Copy-Item").unwrap() < release.find("Test-Path -LiteralPath $state) {").unwrap());
+    }
+
+    #[test]
+    fn variants_are_listed_once_and_this_build_is_one_of_them() {
+        assert!(VARIANTS.contains(&(GROUP, DIR)));
+        assert_eq!(others().len(), VARIANTS.len() - 1);
+        assert!(others().iter().all(|(group, _)| *group != GROUP));
+    }
+
+    #[test]
+    fn the_local_network_option_adds_an_allow_and_spares_the_ranges() {
+        let sources = BTreeSet::from(["172.19.0.1/30".to_owned()]);
+        let lan = BTreeSet::from(["192.168.119.0/24".to_owned()]);
+        let args = |lan: Option<&BTreeSet<String>>| {
+            arm_script("rmnet3", &sources, &BTreeSet::new(), &BTreeSet::new(), lan, Path::new(r"C:\x.exe"), Path::new(r"C:\h.exe"), Path::new(r"C:\state.json"))
+        };
+        let on = args(Some(&lan));
+        assert!(on.contains("'UniRay: local network' -Direction Outbound -Action Allow -Profile Any -RemoteAddress '169.254.0.0-169.254.255.255','224.0.0.0-224.0.0.255','239.255.255.250-239.255.255.250','192.168.119.0-192.168.119.255'"));
+        let block = on.find("-DefaultOutboundAction Block").unwrap();
+        assert!(on.find("UniRay: local network").unwrap() < block);
+        assert!(on.contains("-Service Dnscache -Protocol UDP -RemotePort 53 -RemoteAddress '192.168.119.0-192.168.119.255'"));
+        // The per-application Block rules skip the LAN: the corporate 10.x stays blocked outside the tunnel.
+        let (_, remote) = block_scope(&sources, &BTreeSet::new(), Some(&lan));
+        assert!(!remote.iter().any(|r| r == "0.0.0.0-255.255.255.255"));
+        let covers = |ip: &str| {
+            let ip = u32::from(ip.parse::<Ipv4Addr>().unwrap());
+            remote.iter().filter(|r| !r.contains(':')).any(|r| {
+                let (a, b) = r.split_once('-').unwrap();
+                u32::from(a.parse::<Ipv4Addr>().unwrap()) <= ip && ip <= u32::from(b.parse::<Ipv4Addr>().unwrap())
+            })
+        };
+        assert!(!covers("192.168.119.1") && !covers("169.254.1.1") && !covers("224.0.0.251") && !covers("239.255.255.250"));
+        assert!(covers("10.175.0.1") && covers("192.168.120.1") && covers("8.8.8.8"));
+        let off = args(None);
+        assert!(!off.contains("local network"));
+        assert!(!block_scope(&sources, &BTreeSet::new(), None).1.is_empty());
+    }
+
+    #[test]
+    fn only_narrow_ipv4_subnets_are_accepted_as_local() {
+        let ok = |list: &[&str]| lan_subnets_valid(&list.iter().map(|s| s.to_string()).collect());
+        assert!(ok(&["192.168.119.0/24", "10.1.2.0/23"]) && ok(&[]));
+        for bad in ["10.0.0.0/8", "0.0.0.0/0", "192.168.1.1", "fd00::/64", "192.168.1.0/31", "x/24"] {
+            assert!(!ok(&[bad]), "{bad}");
+        }
     }
 }

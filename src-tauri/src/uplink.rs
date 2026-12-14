@@ -11,6 +11,8 @@ pub struct Uplink {
     /// `wifi`, `ethernet` or `other`, as `network::NetworkInfo::kind`.
     pub kind: &'static str,
     pub address: Option<Ipv4Addr>,
+    /// The prefix length of `address`'s subnet.
+    pub prefix: Option<u8>,
 }
 
 pub fn detect() -> Option<Uplink> {
@@ -34,6 +36,12 @@ fn default_route_interface(route_table: &str, skip: impl Fn(&str) -> bool) -> Op
 /// The first IPv4 address of an interface.
 #[cfg(unix)]
 fn interface_address(name: &str) -> Option<Ipv4Addr> {
+    interface_subnet(name).map(|(address, _)| address)
+}
+
+/// The first IPv4 address of an interface and its prefix length.
+#[cfg(unix)]
+fn interface_subnet(name: &str) -> Option<(Ipv4Addr, u8)> {
     let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills a list that freeifaddrs releases below.
     if unsafe { libc::getifaddrs(&mut addrs) } != 0 {
@@ -54,7 +62,13 @@ fn interface_address(name: &str) -> Option<Ipv4Addr> {
         if entry_name.to_bytes() == name.as_bytes() && i32::from(unsafe { (*entry.ifa_addr).sa_family }) == libc::AF_INET {
             // SAFETY: an AF_INET address is a sockaddr_in.
             let addr = unsafe { &*entry.ifa_addr.cast::<libc::sockaddr_in>() };
-            found = Some(Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr)));
+            let mask = if entry.ifa_netmask.is_null() {
+                u32::MAX
+            } else {
+                // SAFETY: the netmask of an AF_INET address is a sockaddr_in.
+                u32::from_be(unsafe { (*entry.ifa_netmask.cast::<libc::sockaddr_in>()).sin_addr.s_addr })
+            };
+            found = Some((Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr)), mask.leading_ones() as u8));
             break;
         }
     }
@@ -79,7 +93,10 @@ mod imp {
         } else {
             "other"
         };
-        Some(Uplink { address: interface_address(&name), name, kind })
+        {
+            let subnet = interface_subnet(&name);
+            Some(Uplink { address: subnet.map(|s| s.0), prefix: subnet.map(|s| s.1), name, kind })
+        }
     }
 }
 
@@ -100,7 +117,10 @@ mod imp {
         let ports = Command::new("/usr/sbin/networksetup").arg("-listallhardwareports").output().ok();
         let ports = ports.map(|out| String::from_utf8_lossy(&out.stdout).into_owned()).unwrap_or_default();
         let kind = hardware_port_kind(&ports, &name);
-        Some(Uplink { address: interface_address(&name), name, kind })
+        {
+            let subnet = interface_subnet(&name);
+            Some(Uplink { address: subnet.map(|s| s.0), prefix: subnet.map(|s| s.1), name, kind })
+        }
     }
 
     /// `networksetup -listallhardwareports` names each device's port:
@@ -173,18 +193,18 @@ mod imp {
             if description.contains("Wintun") || description.contains("WireGuard") {
                 continue;
             }
-            let address = unicast_ipv4(adapter);
+            let (address, prefix) = unicast_ipv4(adapter).unzip();
             let metric = adapter.Ipv4Metric;
             if best.as_ref().is_none_or(|(best_metric, _)| metric < *best_metric) {
                 // SAFETY: FriendlyName is a NUL-terminated wide string.
                 let name = unsafe { wide(adapter.FriendlyName) };
-                best = Some((metric, Uplink { name, kind, address }));
+                best = Some((metric, Uplink { name, kind, address, prefix }));
             }
         }
         best.map(|(_, uplink)| uplink)
     }
 
-    fn unicast_ipv4(adapter: &IP_ADAPTER_ADDRESSES_LH) -> Option<Ipv4Addr> {
+    fn unicast_ipv4(adapter: &IP_ADAPTER_ADDRESSES_LH) -> Option<(Ipv4Addr, u8)> {
         let mut unicast = adapter.FirstUnicastAddress;
         while !unicast.is_null() {
             // SAFETY: a node of the adapter's unicast list.
@@ -196,7 +216,7 @@ mod imp {
                 // SAFETY: an AF_INET address is a SOCKADDR_IN.
                 let addr = unsafe { &*sockaddr.cast::<SOCKADDR_IN>() };
                 // SAFETY: S_addr is the union's plain u32 view.
-                return Some(Ipv4Addr::from(u32::from_be(unsafe { addr.sin_addr.S_un.S_addr })));
+                return Some((Ipv4Addr::from(u32::from_be(unsafe { addr.sin_addr.S_un.S_addr })), entry.OnLinkPrefixLength));
             }
         }
         None
