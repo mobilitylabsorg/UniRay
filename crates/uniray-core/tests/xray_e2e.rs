@@ -60,13 +60,25 @@ fn wait_for_port(port: u16) {
 }
 
 /// Serves `BODY` to every connection.
+///
+/// The whole request is read before the answer: a request that comes in two
+/// pieces through the proxies and is closed on with its second half unread
+/// makes the kernel reset the connection, which can throw the answer away
+/// before the proxy reads it (a 503 now and then, in CI too).
 fn serve_http() -> u16 {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
-            let mut request = [0u8; 2048];
-            let _ = stream.read(&mut request);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 2048];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request.extend_from_slice(&chunk[..n]),
+                }
+            }
             let _ = write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{BODY}",
