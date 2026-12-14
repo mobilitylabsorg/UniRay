@@ -13,8 +13,8 @@
 set -euo pipefail
 
 LIBXRAY_REPO="https://github.com/mobilitylabsorg/libXray.git"
-# Branch uniray-v26.11.9: libXray ec2fe80 (Xray-core v26.11.9) + Xray-core cf2685b.
-LIBXRAY_COMMIT="6d272ef42069883b784efd2459df97a6e7af643f"
+# Branch uniray-v26.11.9: libXray ec2fe80 (Xray-core v26.11.9) + Xray-core a10f330 (go1.27.5).
+LIBXRAY_COMMIT="56b88a10cd3c012a169fb9d412efb84d1f83b183"
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 libs="$root/src-tauri/gen/android/app/libs"
