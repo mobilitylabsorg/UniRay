@@ -260,6 +260,13 @@ class PacketTunFactory : public TunClientFactory
         return TunClient::Ptr(new PacketTun(io_context, parent, config, builder, port, token));
     }
 
+    // The data channel's encryption is the core's own here (no DCO), which
+    // has the epoch keys of data v3.
+    bool supports_epoch_data() override
+    {
+        return true;
+    }
+
   private:
     ExternalTun::Config config;
     TunBuilderBase *builder;
@@ -330,19 +337,12 @@ class Client : public ClientAPI::OpenVPNClient
         return true;
     }
 
-    bool tun_builder_add_dns_options(const DnsOptions &dns) override
+    // Every DNS setting, --dns and --dhcp-option DNS/DOMAIN alike: the core
+    // gives DOMAIN as split domains of the server or as search domains, and
+    // the engine takes either as a domain of the network.
+    bool tun_builder_set_dns_options(const DnsOptions &dns) override
     {
-        return capture->tun_builder_add_dns_options(dns);
-    }
-
-    bool tun_builder_add_dns_server(const std::string &address, bool ipv6) override
-    {
-        return capture->tun_builder_add_dns_server(address, ipv6);
-    }
-
-    bool tun_builder_add_search_domain(const std::string &domain) override
-    {
-        return capture->tun_builder_add_search_domain(domain);
+        return capture->tun_builder_set_dns_options(dns);
     }
 
     bool tun_builder_set_session_name(const std::string &name) override
@@ -364,17 +364,13 @@ class Client : public ClientAPI::OpenVPNClient
             say("address " + address.address + "/" + std::to_string(address.prefix_length));
         for (const auto &route : capture->add_routes)
             say("route " + route.address + "/" + std::to_string(route.prefix_length));
-        for (const auto &server : capture->dns_servers)
-            say("dns " + server.address);
         for (const auto &[priority, server] : capture->dns_options.servers)
         {
             for (const auto &address : server.addresses)
-                say("dns " + address.address.to_string());
+                say("dns " + address.address);
             for (const auto &domain : server.domains)
                 say("domain " + domain.domain);
         }
-        for (const auto &domain : capture->search_domains)
-            say("domain " + domain.domain);
         for (const auto &domain : capture->dns_options.search_domains)
             say("domain " + domain.domain);
         say("established");
@@ -480,6 +476,9 @@ class Client : public ClientAPI::OpenVPNClient
                     cert_wanted();
             }).detach();
         }
+        // The TLS state machine's steps (sslDebugLevel 1, see main): noise.
+        if (info.text.rfind("SSL state (", 0) == 0)
+            return;
         // The core reports each packet the packet socket did not take: a
         // count every few seconds, not a line per packet.
         if (info.text.rfind("TUN write", 0) == 0)
@@ -730,6 +729,10 @@ int main(int argc, char *argv[])
     }
     config.connTimeout = 0;
     config.retryOnAuthFailed = false;
+    // The TLS layer's info lines, as OpenVPN 3 logged them before 3.10:
+    // "VERIFY OK: depth=N" for the server's certificate (see cert_wanted) and
+    // the TLS alerts. With 0, its default, the core keeps them to itself.
+    config.sslDebugLevel = 1;
     // A profile with no client certificate logs in with the user name and
     // password alone, as OpenVPN 2 does; the core wants one ("Missing External
     // PKI alias") unless the profile says setenv CLIENT_CERT 0. With a

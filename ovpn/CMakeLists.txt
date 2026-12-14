@@ -10,6 +10,17 @@ endif ()
 list(APPEND CMAKE_MODULE_PATH ${OPENVPN3_DIR}/cmake)
 include(findcoredeps)
 
+# OpenSSL through CMake's FindOpenSSL, as the core found it before 3.10: it
+# takes OPENSSL_ROOT_DIR (the OpenSSL scripts/build-ovpn.sh builds for
+# Windows, Android and macOS) and OPENSSL_USE_STATIC_LIBS (the static Linux
+# binary). The core's own add_ssl_library asks pkg-config, which gives the
+# shared libraries and knows nothing of those.
+function(add_ssl_library target)
+    find_package(OpenSSL REQUIRED)
+    target_compile_definitions(${target} PRIVATE -DUSE_OPENSSL)
+    target_link_libraries(${target} OpenSSL::SSL)
+endfunction()
+
 # External PKI (a hardware key, --external-pki): the core's OpenSSL 3
 # provider for keys it does not hold, as its own ovpncli builds it.
 add_library(xkey STATIC

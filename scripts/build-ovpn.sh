@@ -22,12 +22,12 @@
 set -euo pipefail
 
 OPENVPN3_REPO="https://github.com/OpenVPN/openvpn3.git"
-OPENVPN3_TAG="release/3.9"
-OPENVPN3_COMMIT="10c6a56cb17fd015a2d24953c3c42145bbcdea58"
+OPENVPN3_TAG="release/3.11.8"
+OPENVPN3_COMMIT="4f3bdef73245d4ee9e8216c5d65baccc9568f6ef"
 
 # The dependencies built from source (Windows, Android, macOS).
-OPENSSL_VERSION="3.5.9"
-OPENSSL_SHA256="603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a"
+OPENSSL_VERSION="3.5.10"
+OPENSSL_SHA256="809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"
 LZ4_VERSION="1.10.0"
 LZ4_SHA256="537512904744b35e232912055ccf8ec66d768639ff3abe5788d90d792ec5f48b"
 
