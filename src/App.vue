@@ -4,6 +4,7 @@ import { useI18n } from "vue-i18n";
 
 import BottomNav from "./components/BottomNav.vue";
 import CorpOtpPrompt from "./components/CorpOtpPrompt.vue";
+import CorpTouchPrompt from "./components/CorpTouchPrompt.vue";
 import ToastStack from "./components/ToastStack.vue";
 import { events, toCmdError } from "./lib/api";
 import { installBack } from "./lib/backStack";
@@ -110,5 +111,6 @@ onMounted(async () => {
     <div v-if="!store.isTv" class="nav:hidden"><BottomNav /></div>
     <ToastStack />
     <CorpOtpPrompt />
+    <CorpTouchPrompt />
   </div>
 </template>

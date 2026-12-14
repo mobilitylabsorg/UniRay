@@ -54,6 +54,12 @@ type OVPNConfig struct {
 	// code again (no auth-token from the server) is refused: the user types
 	// a new one when connecting again.
 	OTPCode string `json:"otpCode"`
+	// The client certificate and its key are on a hardware key (a YubiKey or
+	// a smart card, see pki.go), not in the profile: OpenVPN 3's External
+	// PKI asks the engine for the certificate and the signatures. PIN is
+	// the key's PIN typed for this run; it stays in memory.
+	HardwareKey bool   `json:"hardwareKey"`
+	PIN         string `json:"pin"`
 }
 
 // OVPNSettings is what the server pushed: the tunnel's address and MTU, and
@@ -103,6 +109,10 @@ type ovpnUpstream struct {
 	// refusal or between retries, for a new session at once.
 	restart    chan struct{}
 	restarting atomic.Bool
+
+	// The child's "hint" in this session: why it may have failed, said in
+	// place of its bare end (the session's goroutine only).
+	hint string
 }
 
 // tunnelChild is the program behind a corporate tunnel: uniray-ovpn, or
@@ -114,6 +124,8 @@ type tunnelChild struct {
 	label string
 	// Set for an OpenVPN session that may ask for a fresh login code.
 	otp otpSource
+	// Set for an OpenVPN session with its key on a hardware key.
+	pki *hardwareKey
 	// A new session on channel, optionally answering a CRV1 challenge.
 	command func(channel *ovpnChannel, cookie string) (cmd *exec.Cmd, input string, cleanup func(), err error)
 }
@@ -145,10 +157,24 @@ func startOVPN(config *OVPNConfig, dir string) (Upstream, error) {
 	case config.OTPCode != "":
 		otp = &typedCode{code: config.OTPCode}
 	}
-	child := tunnelChild{name: "uniray-ovpn", label: "OpenVPN", otp: otp, command: func(channel *ovpnChannel, cookie string) (*exec.Cmd, string, func(), error) {
+	text := config.Profile
+	var key *hardwareKey
+	if config.HardwareKey {
+		var err error
+		if key, err = newHardwareKey(config.Profile, config.PIN); err != nil {
+			return nil, err
+		}
+		// OpenVPN 2's token directives: OpenVPN 3 refuses them as unknown.
+		text = withoutPKCS11(text)
+	} else if !profileHasCert(text) {
+		// A login without a client certificate: its chain would go unused
+		// ("Unused ignored meta options: extra-certs").
+		text = withoutExtraCerts(text)
+	}
+	child := tunnelChild{name: "uniray-ovpn", label: "OpenVPN", otp: otp, pki: key, command: func(channel *ovpnChannel, cookie string) (*exec.Cmd, string, func(), error) {
 		// uniray-ovpn removes the profile once read; cleanup, if it never does.
 		profile := filepath.Join(dir, "ovpn-"+randomHex(8)+".ovpn")
-		if err := os.WriteFile(profile, []byte(config.Profile), 0o600); err != nil {
+		if err := os.WriteFile(profile, []byte(text), 0o600); err != nil {
 			return nil, "", nil, fmt.Errorf("profile: %w", err)
 		}
 		args := append([]string{"--config", profile}, channel.args...)
@@ -160,6 +186,9 @@ func startOVPN(config *OVPNConfig, dir string) (Upstream, error) {
 		}
 		if otp != nil {
 			args = append(args, "--otp-mode", config.OTPMode)
+		}
+		if key != nil {
+			args = append(args, "--external-pki", "uniray")
 		}
 		input := config.Username + "\n" + config.Password + "\n" + cookie + "\n"
 		if channel.token != "" {
@@ -235,6 +264,13 @@ func (u *ovpnUpstream) wait(timer <-chan time.Time) bool {
 		return true
 	case <-timer:
 		return true
+	}
+}
+
+// SetPIN gives the hardware key the PIN typed for the next session.
+func (u *ovpnUpstream) SetPIN(pin string) {
+	if u.child.pki != nil && pin != "" {
+		u.child.pki.setPIN(pin)
 	}
 }
 
@@ -324,12 +360,16 @@ func (u *ovpnUpstream) session(cookie string) error {
 	}
 
 	go u.fromServer(packets)
+	u.hint = ""
 	refused := u.follow(stdout, packets, stdin)
 	waitErr := cmd.Wait()
 	close(stopped)
 	u.update(func() { u.setStack(nil) })
 	if refused != nil {
 		return refused
+	}
+	if u.hint != "" {
+		return errors.New(u.hint)
 	}
 	if waitErr != nil {
 		return fmt.Errorf("%s: %w", u.child.name, waitErr)
@@ -382,14 +422,30 @@ func (u *ovpnUpstream) follow(stdout io.Reader, packets ovpnPackets, stdin io.Wr
 			} else if code != "" {
 				fmt.Fprintln(stdin, code)
 			}
+		case "hint":
+			u.hint = value
 		case "challenge":
 			if strings.HasPrefix(value, "CRV1:") {
 				refused = &ovpnChallenge{cookie: value}
 			} else {
 				refused = &ovpnRefused{"invalid dynamic challenge"}
 			}
+		case "pki-cert", "pki-sign":
+			reply := "pki-error no hardware key is set up for this network"
+			if u.child.pki != nil {
+				reply = u.child.pki.answer(key, value)
+			}
+			fmt.Fprintln(stdin, reply)
 		case "error":
-			refused = &ovpnRefused{message: value}
+			message := value
+			// The core reports a failed key as EPKI_ERROR: the key's own
+			// words say more.
+			if u.child.pki != nil {
+				if failure := u.child.pki.takeFailure(); failure != "" && strings.HasPrefix(value, "EPKI") {
+					message = failure
+				}
+			}
+			refused = &ovpnRefused{message: message}
 			stdin.Close()
 		}
 	}

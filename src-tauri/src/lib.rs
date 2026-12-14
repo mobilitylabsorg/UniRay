@@ -9,9 +9,12 @@ mod error;
 mod failover;
 mod handoff;
 mod logs;
+#[cfg(desktop)]
+mod logfile;
 mod monitor;
 #[cfg(target_os = "macos")]
 mod panel;
+mod pins;
 mod network;
 mod nodes;
 mod processes;
@@ -103,6 +106,8 @@ pub fn run() {
             let handle = app.handle().clone();
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
+            #[cfg(desktop)]
+            logfile::init(&data_dir.join("logs"));
 
             let mut store = Store::load(data_dir.join("state.json"));
             edition::restrict(&mut store.data.settings);

@@ -236,6 +236,8 @@ export interface CorpNetwork {
     needsCredentials: boolean;
     /** The profile's static-challenge prompt: it wants a one-time code too. */
     staticChallenge: string | null;
+    /** The profile takes its key from a token (pkcs11-providers, pkcs11-id). */
+    hardwareKey: boolean;
   } | null;
   /** Check Point: the gateway, the certificate's file name. */
   gateway: string;
@@ -247,6 +249,8 @@ export interface CorpNetwork {
   /** OpenVPN: how the one-time code is used, and whether its key is saved. */
   otpMode: OtpMode;
   hasOtpSecret: boolean;
+  /** OpenVPN: the user's switch for a client certificate on a hardware key. */
+  hardwareKey: boolean;
   usePushed: boolean;
   routes: string[];
   domains: string[];
@@ -277,6 +281,8 @@ export interface CorpUpdate {
   /** OpenVPN; the key is kept when null, removed when empty. */
   otpMode?: OtpMode;
   otpSecret?: string | null;
+  /** OpenVPN: the client certificate is on a hardware key. */
+  hardwareKey?: boolean;
 }
 
 /** A Check Point gateway as the user gives it; null keeps the saved one. */
@@ -289,6 +295,13 @@ export interface CheckPointSetup {
   certPassword: string | null;
   username: string;
   password: string | null;
+}
+
+/** What a connection asks the user to type: a one-time code or a hardware key's PIN. */
+export interface CorpAsk {
+  id: string;
+  name: string;
+  kind: "otp" | "pin";
 }
 
 export interface CorpStatus {
@@ -447,7 +460,7 @@ export const api = {
   /** Whether the main switch brings the network up with the VPN. */
   corpWithVpn: (id: string, on: boolean) => invoke<void>("corp_with_vpn", { id, on }),
   /** The current one-time code, to compare with the authenticator. */
-  /** The code typed for a connection waiting on `events.corpOtp`; `null` gives up. */
+  /** The code or PIN typed for a connection waiting on `events.corpOtp`; `null` gives up. */
   corpOtpAnswer: (id: string, code: string | null) => invoke<void>("corp_otp_answer", { id, code }),
   corpOtpCode: (id: string) => invoke<{ code: string; remaining: number } | null>("corp_otp_code", { id }),
   connect: () => invoke<void>("connect"),
@@ -513,9 +526,13 @@ export const events = {
   /** Auto-failover switched the server, went back, stopped or found nothing. */
   failover: (handler: (notice: FailoverNotice) => void): Promise<UnlistenFn> =>
     listen<FailoverNotice>("failover", (event) => handler(event.payload)),
-  /** A connection waits for the one-time code of an OpenVPN network without a key. */
-  corpOtp: (handler: (request: { id: string; name: string }) => void): Promise<UnlistenFn> =>
-    listen<{ id: string; name: string }>("corp-otp", (event) => handler(event.payload)),
+  /** A connection waits for the one-time code of an OpenVPN network without a
+   * key, or for the PIN of its hardware key. */
+  corpOtp: (handler: (request: CorpAsk) => void): Promise<UnlistenFn> =>
+    listen<CorpAsk>("corp-otp", (event) => handler(event.payload)),
+  /** A hardware key waits for a touch to sign (`on`), or has signed. */
+  corpTouch: (handler: (request: { id: string; name: string; on: boolean }) => void): Promise<UnlistenFn> =>
+    listen<{ id: string; name: string; on: boolean }>("corp-touch", (event) => handler(event.payload)),
   /** A uniray:// link arrived; take it with `api.takeDeepLinks`. */
   deepLink: (handler: () => void): Promise<UnlistenFn> => listen("deep-link", () => handler()),
   /** A background check found a new version. */

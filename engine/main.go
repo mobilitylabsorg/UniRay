@@ -32,6 +32,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/signal"
@@ -66,7 +67,8 @@ type Config struct {
 	Corp string `json:"corp"`
 	// A corporate tunnel's reconnect request: a file the app writes, which
 	// the engine takes (removes) and answers with a new session, the VPN and
-	// the other networks untouched. It may hold a typed one-time code. A
+	// the other networks untouched. It may hold a typed one-time code, and
+	// on a second line a hardware key's PIN (see parseReconnect). A
 	// file, as the engine may run as root under the helper, out of the app's
 	// reach for signals.
 	ReconnectFile string `json:"reconnectFile"`
@@ -220,8 +222,11 @@ func readCommands(verifier Verifier) {
 // How the corporate tunnel's reports begin, see Config.Corp.
 var corpLabel = "corp"
 
+// Where logf writes; tests read it.
+var logOutput io.Writer = os.Stderr
+
 func logf(level, format string, args ...any) {
-	fmt.Fprintf(os.Stderr, "[%s] engine: %s\n", level, fmt.Sprintf(format, args...))
+	fmt.Fprintf(logOutput, "[%s] engine: %s\n", level, fmt.Sprintf(format, args...))
 }
 
 func fatalf(format string, args ...any) {
@@ -244,17 +249,39 @@ func watchReconnect(path string, r reconnecter) {
 		if err != nil {
 			continue
 		}
-		var code string
+		var data []byte
 		if info.Mode().IsRegular() && info.Size() <= 256 {
-			if data, err := os.ReadFile(path); err == nil {
-				code = strings.TrimSpace(string(data))
-			}
+			data, _ = os.ReadFile(path)
 		}
 		_ = os.Remove(path)
-		if !info.Mode().IsRegular() || strings.ContainsAny(code, "\r\n") {
+		code, pin, ok := parseReconnect(data)
+		if !info.Mode().IsRegular() || !ok {
 			continue
 		}
 		logf("Warning", "%s: reconnecting on request", corpLabel)
+		if setter, isSetter := r.(pinSetter); isSetter && pin != "" {
+			setter.SetPIN(pin)
+		}
 		r.Reconnect(code)
 	}
+}
+
+// pinSetter is a corporate tunnel with its key on a hardware key.
+type pinSetter interface {
+	SetPIN(pin string)
+}
+
+// parseReconnect reads a reconnect request: the typed one-time code (may be
+// empty) on its first line, the hardware key's PIN on a second line if one
+// was asked for. Anything more is not a request.
+func parseReconnect(data []byte) (code, pin string, ok bool) {
+	lines := strings.Split(strings.TrimRight(string(data), "\r\n"), "\n")
+	if len(lines) > 2 {
+		return "", "", false
+	}
+	code = strings.TrimSpace(lines[0])
+	if len(lines) == 2 {
+		pin = strings.TrimRight(lines[1], "\r")
+	}
+	return code, pin, true
 }

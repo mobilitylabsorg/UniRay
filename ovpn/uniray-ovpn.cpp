@@ -5,6 +5,7 @@
 //
 // Usage: uniray-ovpn --config <file.ovpn> (--packet-fd <fd> | --packet-udp <port>)
 //                    [--server <address> --port <port> [--proto udp|tcp]]
+//                    [--otp-mode <mode>] [--external-pki <alias>]
 //
 // --packet-fd (Unix): a datagram socket inherited from the engine.
 // --packet-udp (Windows, which has no socketpair to inherit): the engine's UDP
@@ -14,6 +15,11 @@
 // --server connects there instead of the profile's remote: the address the
 // app resolved it to, or a loopback port where Xray forwards to the server
 // through another server in front of it.
+//
+// --external-pki: the client certificate and its key are on a hardware key
+// the engine reaches (engine/pki.go), not in the profile. OpenVPN 3's
+// External PKI asks for the certificate and each signature; they are asked
+// of the engine on stdout and answered on stdin (see below).
 //
 // - The profile is read once and removed (it may hold keys).
 // - The credentials come on stdin, a line each: the username, the password,
@@ -31,6 +37,14 @@
 //     otp                  request the configured one-time code
 //     challenge <cookie>   reconnect with this CRV1 cookie on stdin
 //     reconnecting
+//     pki-cert             External PKI: the engine answers on stdin
+//                          "pki-cert <DER, base64> [<CA DER, base64> ...]"
+//                          (the certificate and the chain to send after it)
+//                          or "pki-error <message>"
+//     pki-sign <algorithm> <hashalg|-> <saltlen|-> <data, base64>
+//                          answered "pki-sig <base64>" or "pki-error <message>"
+//                          (ExternalPKISignRequest: for ECDSA the signature
+//                          is DER; with a hashalg the data is the message)
 //     error <message>      fatal: it exits after this
 //   The log goes to stderr.
 // - It exits when stdin closes: the engine is gone. It does not depend on the
@@ -57,6 +71,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <fstream>
@@ -416,7 +431,18 @@ class Client : public ClientAPI::OpenVPNClient
                 say("otp");
             return;
         }
-        else if (ev.name == "CONNECTED")
+        // A login without a client certificate that stalls once the server
+        // showed its own: see cert_wanted.
+        if (ev.name == "RECONNECTING" || ev.name == "DISCONNECTED")
+        {
+            if (no_client_cert && server_verified && !progressed)
+                cert_wanted();
+            ++attempt;
+            server_verified = false;
+        }
+        else if (ev.name != "RESOLVE" && ev.name != "WAIT" && ev.name != "CONNECTING")
+            progressed = true;
+        if (ev.name == "CONNECTED")
             say("connected");
         else if (ev.name == "RECONNECTING")
             say("reconnecting");
@@ -437,6 +463,23 @@ class Client : public ClientAPI::OpenVPNClient
 
     void log(const ClientAPI::LogInfo &info) override
     {
+        // The server's certificate checked: a server that wants a client
+        // certificate, which this login lacks, goes silent from here.
+        // The TLS handshake done: what is slow from here is the server's own
+        // (a login it checks at length, a push to a phone), not this.
+        if (info.text.rfind("SSL Handshake", 0) == 0)
+            progressed = true;
+        if (no_client_cert && info.text.rfind("VERIFY OK: depth=0", 0) == 0)
+        {
+            server_verified = true;
+            progressed = false;
+            const unsigned at = attempt;
+            std::thread([this, at] {
+                std::this_thread::sleep_for(std::chrono::seconds(20));
+                if (attempt == at && server_verified && !progressed)
+                    cert_wanted();
+            }).detach();
+        }
         // The core reports each packet the packet socket did not take: a
         // count every few seconds, not a line per packet.
         if (info.text.rfind("TUN write", 0) == 0)
@@ -459,16 +502,64 @@ class Client : public ClientAPI::OpenVPNClient
             std::cerr << std::endl;
     }
 
+    // The core's External PKI (--external-pki): the certificate and each
+    // signature come from the engine, which reaches the hardware key. The
+    // core's thread waits here for the answer on stdin (see main's watcher).
     void external_pki_cert_request(ClientAPI::ExternalPKICertRequest &req) override
     {
-        req.error = true;
-        req.errorText = "external PKI is not supported";
+        const std::string reply = ask_engine("pki-cert");
+        std::string certs;
+        if (!pki_answer(reply, "pki-cert ", certs, req))
+            return;
+        // The certificate, then the CAs to send after it (the intermediate
+        // the server may not hold): base64 DER each, space-separated. The
+        // core takes PEM; it sends the chain as extra-certs, unless the
+        // profile has its own.
+        std::istringstream fields(certs);
+        std::string der;
+        bool leaf = true;
+        while (fields >> der)
+        {
+            std::string pem = "-----BEGIN CERTIFICATE-----\n";
+            for (size_t at = 0; at < der.size(); at += 64)
+                pem += der.substr(at, 64) + "\n";
+            pem += "-----END CERTIFICATE-----\n";
+            if (leaf)
+                req.cert = pem;
+            else
+                req.supportingChain += pem;
+            leaf = false;
+        }
     }
 
     void external_pki_sign_request(ClientAPI::ExternalPKISignRequest &req) override
     {
-        req.error = true;
-        req.errorText = "external PKI is not supported";
+        const auto field = [](const std::string &value) { return value.empty() ? std::string("-") : value; };
+        const std::string reply = ask_engine("pki-sign " + field(req.algorithm) + " " + field(req.hashalg) + " " + field(req.saltlen) + " " + req.data);
+        std::string sig;
+        if (pki_answer(reply, "pki-sig ", sig, req))
+            req.sig = sig;
+    }
+
+    // The engine's answer to a pki-* request, from the stdin watcher; false
+    // when no request waits for one.
+    bool deliver_pki(const std::string &line)
+    {
+        std::lock_guard<std::mutex> lock(pki_mutex);
+        if (!pki_waiting)
+            return false;
+        pki_reply = line;
+        pki_answered = true;
+        pki_cv.notify_all();
+        return true;
+    }
+
+    // stdin closed: a request still waiting gets no answer.
+    void engine_gone()
+    {
+        std::lock_guard<std::mutex> lock(pki_mutex);
+        pki_closed = true;
+        pki_cv.notify_all();
     }
 
     void submit_code(const std::string &code)
@@ -480,7 +571,63 @@ class Client : public ClientAPI::OpenVPNClient
     // A fatal event ended the session (AUTH_FAILED and the like).
     std::atomic<bool> failed{false};
 
+    // The profile has no client certificate (setenv CLIENT_CERT 0).
+    std::atomic<bool> no_client_cert{false};
+
+    // The handshake went quiet after the server's certificate, with no client
+    // certificate to give: a server that wants one drops the session without
+    // a word the core reports, and the core waits or retries in silence. The
+    // engine is told why it may be (a "hint" it reports as the reason), and
+    // this session ends; the engine starts the next one.
+    void cert_wanted()
+    {
+        if (hinted.exchange(true))
+            return;
+        say("hint the server went silent after its certificate: it may want a client certificate, "
+            "which this profile does not have (on a hardware key? turn on \"Certificate on a hardware key\")");
+        std::thread([this] { stop(); }).detach();
+    }
+
   private:
+    std::string ask_engine(const std::string &request)
+    {
+        std::unique_lock<std::mutex> lock(pki_mutex);
+        if (pki_closed)
+            return "pki-error the engine is gone";
+        pki_waiting = true;
+        pki_answered = false;
+        lock.unlock();
+        say(request);
+        lock.lock();
+        pki_cv.wait(lock, [this] { return pki_answered || pki_closed; });
+        pki_waiting = false;
+        return pki_answered ? pki_reply : "pki-error the engine is gone";
+    }
+
+    // Reads "<prefix><value>" into value, or reports the engine's error.
+    static bool pki_answer(const std::string &reply, const std::string &prefix, std::string &value, ClientAPI::ExternalPKIRequestBase &req)
+    {
+        if (reply.rfind(prefix, 0) == 0 && reply.size() > prefix.size())
+        {
+            value = reply.substr(prefix.size());
+            return true;
+        }
+        req.error = true;
+        req.errorText = reply.rfind("pki-error ", 0) == 0 ? reply.substr(10) : "unexpected answer from the engine";
+        return false;
+    }
+
+    std::atomic<bool> server_verified{false};
+    std::atomic<bool> progressed{false};
+    std::atomic<unsigned> attempt{0};
+    std::atomic<bool> hinted{false};
+
+    std::mutex pki_mutex;
+    std::condition_variable pki_cv;
+    bool pki_waiting = false;
+    bool pki_answered = false;
+    bool pki_closed = false;
+    std::string pki_reply;
     std::atomic<bool> waiting_for_code{false};
 #if defined(__APPLE__)
     TunBuilderClient::ClientConfig::Ptr packet_factory;
@@ -513,7 +660,7 @@ class Client : public ClientAPI::OpenVPNClient
 
 int main(int argc, char *argv[])
 {
-    std::string config_path, server, port, proto, otp_mode;
+    std::string config_path, server, port, proto, otp_mode, external_pki;
     int packet_fd = -1, packet_port = 0;
 #if !defined(_WIN32)
     // Whatever signal state the parent left (a job started in the background
@@ -533,6 +680,8 @@ int main(int argc, char *argv[])
             packet_port = std::atoi(argv[i + 1]);
         else if (flag == "--otp-mode")
             otp_mode = argv[i + 1];
+        else if (flag == "--external-pki")
+            external_pki = argv[i + 1];
         else if (flag == "--server")
             server = argv[i + 1];
         else if (flag == "--port")
@@ -583,7 +732,11 @@ int main(int argc, char *argv[])
     config.retryOnAuthFailed = false;
     // A profile with no client certificate logs in with the user name and
     // password alone, as OpenVPN 2 does; the core wants one ("Missing External
-    // PKI alias") unless the profile says setenv CLIENT_CERT 0.
+    // PKI alias") unless the profile says setenv CLIENT_CERT 0. With a
+    // hardware key that certificate comes through External PKI instead.
+    if (!external_pki.empty())
+        config.externalPkiAlias = external_pki;
+    else
     {
         const std::string text = profile.str();
         const bool has_cert = text.find("<cert>") != std::string::npos || text.find("<pkcs12>") != std::string::npos
@@ -593,6 +746,7 @@ int main(int argc, char *argv[])
         {
             config.content += "\nsetenv CLIENT_CERT 0\n";
             config.disableClientCert = true;
+            client.no_client_cert = true;
         }
     }
     config.serverOverride = server;
@@ -601,6 +755,8 @@ int main(int argc, char *argv[])
     const ClientAPI::EvalConfig eval = client.eval_config(config);
     if (eval.error)
         fail("the profile: " + eval.message);
+    if (!external_pki.empty() && !eval.externalPki)
+        std::cerr << "ovpn: the profile has its own certificate and key; the hardware key is not used" << std::endl;
     if (!eval.autologin || !cookie.empty())
     {
         ClientAPI::ProvideCreds creds;
@@ -636,7 +792,15 @@ int main(int argc, char *argv[])
     std::thread watcher([&client] {
         std::string line;
         while (std::getline(std::cin, line))
-            client.submit_code(line);
+        {
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            if (line.rfind("pki-", 0) == 0)
+                client.deliver_pki(line);
+            else
+                client.submit_code(line);
+        }
+        client.engine_gone();
         client.stop();
         std::this_thread::sleep_for(std::chrono::seconds(3));
         quit(client.failed ? 1 : 0);

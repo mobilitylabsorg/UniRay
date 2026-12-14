@@ -49,7 +49,8 @@ pub fn feed(app: &AppHandle, sniffed: &mut uniray_core::sniffed::Sniffed, raw: &
     match sniffed.feed(raw.trim_end()) {
         Line::Detail => {
             if SHOW_DETAIL.load(Ordering::Relaxed) {
-                push(app, raw);
+                // Only a sniffed domain: not for the file (see logfile).
+                push_line(app, raw, false);
             } else {
                 // Hidden from the log view, but the engines' tunnel reports
                 // (`[Info] engine: corp[..]: up ..`) still drive the status.
@@ -80,6 +81,11 @@ fn rename(app: &AppHandle, source: &str, target: &str, domain: &str) {
 
 /// Records a raw line printed by the core and forwards it to the UI.
 pub fn push(app: &AppHandle, raw: &str) {
+    push_line(app, raw, true);
+}
+
+/// [`push`], and to the log file (desktop) when `to_file`.
+fn push_line(app: &AppHandle, raw: &str, to_file: bool) {
     let raw = raw.trim_end();
     // Our own counter reads, once a second: noise in the log.
     if raw.is_empty() || raw.contains(uniray_core::config::TAG_METRICS_IN) {
@@ -100,6 +106,12 @@ pub fn push(app: &AppHandle, raw: &str) {
         }
         logs.push_back(line.clone());
     }
+    #[cfg(desktop)]
+    if to_file {
+        crate::logfile::write(line.time, line.level, &line.text);
+    }
+    #[cfg(not(desktop))]
+    let _ = to_file;
     let _ = app.emit(EVENT, line);
     crate::corp::on_log(app, raw);
 }

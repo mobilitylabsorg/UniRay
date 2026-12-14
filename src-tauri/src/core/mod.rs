@@ -345,6 +345,12 @@ pub(crate) async fn prepare_corps(app: &AppHandle, server: Option<&Server>, sett
         if corp.asks_otp() {
             corp.otp_code = crate::corp::ask_otp(app, &corp).await?;
         }
+        if corp.asks_pin() {
+            // Asked once while the network stays in the connection: this
+            // run may be a restart (what the server pushed, another server).
+            let pin = crate::pins::PINS.or_ask(&corp.id, || crate::corp::ask_pin(app, &corp)).await?;
+            corp.pin = pin;
+        }
         let named = |message: String| CmdError::new("corpVia", format!("{}: {message}", corp.name));
         let Some(binary) = crate::corp::binary(app, corp.kind) else {
             return Err(named("this build cannot run this corporate network".into()));
@@ -530,6 +536,8 @@ async fn start(app: &AppHandle, with_server: bool, corps: Vec<String>) -> CmdRes
             logs::push(app, &format!("[Error] {}", err.message));
         }
     }
+    // The hardware keys' PINs of the networks that leave the connection.
+    crate::pins::PINS.keep(&corps);
 
     let server = if with_server {
         let Some(server) = server else {
@@ -592,6 +600,7 @@ async fn start(app: &AppHandle, with_server: bool, corps: Vec<String>) -> CmdRes
             Ok(())
         }
         Err(err) => {
+            crate::pins::PINS.clear();
             set_connection(app, |info| {
                 *info = ConnectionInfo { error: Some(err.clone()), ..Default::default() }
             });
@@ -614,6 +623,7 @@ pub async fn disconnect(app: &AppHandle) {
         set_connection(app, |info| info.status = Status::Disconnecting);
         error = running.stop(app).await;
     }
+    crate::pins::PINS.clear();
     // A teardown that left something behind is worth telling: on Android
     // stealth it can cut the device off the network.
     set_connection(app, |info| *info = ConnectionInfo { error, ..Default::default() });
@@ -676,6 +686,7 @@ pub(crate) async fn on_run_end(app: &AppHandle, generation: u64, end: RunEnd) {
         return;
     };
     let log_mark = stopped.log_mark;
+    crate::pins::PINS.clear();
     crate::failover::reset();
     crate::monitor::stop(app);
     let teardown = stopped.stop(app).await;

@@ -71,6 +71,14 @@ pub struct CorpNetwork {
     /// Never stored.
     #[serde(skip)]
     pub otp_code: String,
+    /// OpenVPN: the client certificate and its key are on a hardware key (a
+    /// YubiKey or a smart card, PIV) rather than in the profile. A profile
+    /// with `pkcs11-providers` / `pkcs11-id` says so itself
+    /// ([`ProfileInfo::hardware_key`]); this is for a profile without them.
+    pub hardware_key: bool,
+    /// The hardware key's PIN the user typed for this run. Never stored.
+    #[serde(skip)]
+    pub pin: String,
     /// Route what the server pushes (networks, DNS, domains) into the tunnel,
     /// besides [`Self::routes`] and [`Self::domains`].
     #[serde(default = "yes")]
@@ -196,6 +204,9 @@ pub struct ProfileInfo {
     /// Its `static-challenge` prompt: the server wants a second answer, a
     /// one-time code, with the password.
     pub static_challenge: Option<String>,
+    /// It takes its key from a PKCS #11 token, as OpenVPN 2 does
+    /// (`pkcs11-providers`, `pkcs11-id`): a hardware key.
+    pub hardware_key: bool,
 }
 
 /// The profile's lines outside its inline blocks (`<ca>...</ca>`), trimmed,
@@ -227,7 +238,7 @@ fn proto_of(value: &str) -> &'static str {
 /// Reads where the profile connects and whether it needs credentials.
 pub fn profile_info(profile: &str) -> Result<ProfileInfo> {
     let mut remote: Option<(String, Option<u16>, Option<&'static str>)> = None;
-    let (mut port, mut proto, mut needs_credentials, mut client) = (1194, "udp", false, false);
+    let (mut port, mut proto, mut needs_credentials, mut client, mut hardware_key) = (1194, "udp", false, false, false);
     let mut static_challenge = None;
     for line in directives(profile) {
         let mut words = line.split_whitespace();
@@ -250,6 +261,7 @@ pub fn profile_info(profile: &str) -> Result<ProfileInfo> {
                 static_challenge = Some(prompt.to_owned());
             }
             "client" | "tls-client" => client = true,
+            directive if directive.starts_with("pkcs11-") => hardware_key = true,
             _ => {}
         }
     }
@@ -265,6 +277,7 @@ pub fn profile_info(profile: &str) -> Result<ProfileInfo> {
         proto: remote_proto.unwrap_or(proto),
         needs_credentials,
         static_challenge,
+        hardware_key,
     })
 }
 
@@ -296,7 +309,7 @@ pub fn gateway_info(gateway: &str) -> Result<ProfileInfo> {
     if host.is_empty() || host.contains(char::is_whitespace) || host.contains('/') {
         return Err(Error::InvalidConfig(format!("{gateway} is not a gateway address (vpn.example.com)")));
     }
-    Ok(ProfileInfo { host: host.to_owned(), port, proto: "udp", needs_credentials: true, static_challenge: None })
+    Ok(ProfileInfo { host: host.to_owned(), port, proto: "udp", needs_credentials: true, static_challenge: None, hardware_key: false })
 }
 
 impl CorpNetwork {
@@ -305,6 +318,17 @@ impl CorpNetwork {
     /// it: the user types the code at each connection.
     pub fn asks_otp(&self) -> bool {
         self.kind == CorpKind::OpenVpn && self.otp_mode != OtpMode::Off && self.otp_secret.is_empty()
+    }
+
+    /// An OpenVPN login with the certificate on a hardware key: the user's
+    /// switch, or the profile's `pkcs11-*` lines.
+    pub fn uses_hardware_key(&self) -> bool {
+        self.kind == CorpKind::OpenVpn && (self.hardware_key || profile_info(&self.profile).is_ok_and(|info| info.hardware_key))
+    }
+
+    /// The key's PIN is typed at each connection, as a one-time code is.
+    pub fn asks_pin(&self) -> bool {
+        self.uses_hardware_key()
     }
 
     pub fn info(&self) -> Result<ProfileInfo> {
@@ -320,7 +344,7 @@ impl CorpNetwork {
 pub fn wireguard_info(profile: &str) -> Result<ProfileInfo> {
     let (config, _, _) = crate::wireguard::parse_conf(profile)?;
     let (host, port) = config.endpoint()?;
-    Ok(ProfileInfo { host, port, proto: "udp", needs_credentials: false, static_challenge: None })
+    Ok(ProfileInfo { host, port, proto: "udp", needs_credentials: false, static_challenge: None, hardware_key: false })
 }
 
 /// What a WireGuard `.conf` gives the way an OpenVPN server pushes it: the
@@ -474,6 +498,10 @@ fn prepare_ovpn(corp: &CorpNetwork, ipv6: bool, binary: &Path, way: Way, cached_
         _ if !corp.otp_code.is_empty() => ("", corp.otp_code.as_str()),
         _ => return Err(Error::InvalidConfig("no one-time code entered".into())),
     };
+    let hardware_key = corp.uses_hardware_key();
+    if hardware_key && corp.pin.is_empty() {
+        return Err(Error::InvalidConfig("no PIN of the hardware key entered".into()));
+    }
     let (server, front, bypass) = match way {
         Way::Direct => {
             let addr = match cached_ip {
@@ -502,6 +530,8 @@ fn prepare_ovpn(corp: &CorpNetwork, ipv6: bool, binary: &Path, way: Way, cached_
             "otpSecret": otp_secret,
             "otpCode": otp_code,
             "otpMode": corp.otp_mode.engine_name(),
+            "hardwareKey": hardware_key,
+            "pin": if hardware_key { corp.pin.as_str() } else { "" },
             "server": server.ip().to_string(),
             "port": server.port(),
             "proto": remote.proto,
@@ -695,8 +725,11 @@ mod tests {
         let info = profile_info(PROFILE).unwrap();
         assert_eq!(
             info,
-            ProfileInfo { host: "vpn.corp.example".into(), port: 1195, proto: "udp", needs_credentials: true, static_challenge: None }
+            ProfileInfo { host: "vpn.corp.example".into(), port: 1195, proto: "udp", needs_credentials: true, static_challenge: None, hardware_key: false }
         );
+        let token = profile_info(&format!("{PROFILE}pkcs11-providers /usr/lib/opensc-pkcs11.so\npkcs11-id 'piv_II/x/1/y/01'\n")).unwrap();
+        assert!(token.hardware_key);
+        assert!(!profile_info(&format!("{PROFILE}# pkcs11-id 'x'\n")).unwrap().hardware_key);
         let challenge = profile_info(&format!("{PROFILE}static-challenge \"Enter OTP code\" 1\n")).unwrap();
         assert_eq!(challenge.static_challenge.as_deref(), Some("Enter OTP code"));
         let tcp = profile_info("client\nport 443\nremote 203.0.113.1\nremote 203.0.113.2 1194 udp\nproto tcp-client\n").unwrap();
@@ -802,6 +835,36 @@ mod tests {
         // Typed for one run, never written to the store.
         let stored = serde_json::to_value(CorpNetwork { otp_code: "123456".into(), ..corp }).unwrap();
         assert!(stored.get("otpCode").is_none());
+    }
+
+    #[test]
+    fn prepare_hands_the_engine_the_hardware_key_pin() {
+        let corp = CorpNetwork { profile: "client\nremote 203.0.113.7 1195\n".into(), ..Default::default() };
+        let ovpn = |corp: &CorpNetwork| -> Result<Value> {
+            let run = prepare(corp, 40200, false, Path::new("x"), Way::Direct)?;
+            let engine: Value = serde_json::from_slice(&run.engine.config_for(&crate::engine::Peers::Pids(vec![]), false)).unwrap();
+            Ok(engine["ovpn"].clone())
+        };
+        assert!(!corp.asks_pin());
+        let plain = ovpn(&CorpNetwork { pin: "123456".into(), ..corp.clone() }).unwrap();
+        assert_eq!((plain["hardwareKey"].as_bool(), plain["pin"].as_str()), (Some(false), Some("")), "no PIN without a hardware key");
+
+        let switched = CorpNetwork { hardware_key: true, ..corp.clone() };
+        assert!(switched.asks_pin());
+        assert!(ovpn(&switched).is_err(), "no PIN typed");
+        let typed = ovpn(&CorpNetwork { pin: "123456".into(), ..switched.clone() }).unwrap();
+        assert_eq!((typed["hardwareKey"].as_bool(), typed["pin"].as_str()), (Some(true), Some("123456")));
+
+        let token = CorpNetwork { profile: "client\nremote 203.0.113.7 1195\npkcs11-id 'a/b/c/d/01'\n".into(), pin: "123456".into(), ..corp.clone() };
+        assert!(token.asks_pin(), "the profile's pkcs11-id");
+        assert_eq!(ovpn(&token).unwrap()["hardwareKey"].as_bool(), Some(true));
+        // Neither Check Point nor WireGuard.
+        assert!(!CorpNetwork { kind: CorpKind::CheckPoint, hardware_key: true, ..corp.clone() }.asks_pin());
+
+        // The switch is kept; the PIN is typed for one run, never written to the store.
+        let stored = serde_json::to_value(CorpNetwork { pin: "123456".into(), ..switched }).unwrap();
+        assert!(stored.get("pin").is_none());
+        assert_eq!(stored["hardwareKey"], true);
     }
 
     #[test]

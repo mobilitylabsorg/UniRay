@@ -10,7 +10,16 @@ endif ()
 list(APPEND CMAKE_MODULE_PATH ${OPENVPN3_DIR}/cmake)
 include(findcoredeps)
 
+# External PKI (a hardware key, --external-pki): the core's OpenSSL 3
+# provider for keys it does not hold, as its own ovpncli builds it.
+add_library(xkey STATIC
+        ${OPENVPN3_DIR}/openvpn/openssl/xkey/xkey_helper.c
+        ${OPENVPN3_DIR}/openvpn/openssl/xkey/xkey_provider.c)
+target_compile_definitions(xkey INTERFACE -DENABLE_EXTERNAL_PKI)
+add_ssl_library(xkey)
+
 add_executable(uniray-ovpn uniray-ovpn.cpp)
+target_link_libraries(uniray-ovpn xkey)
 add_core_dependencies(uniray-ovpn)
 
 # Windows: the TAP driver's header the core's Windows code includes (win/).
