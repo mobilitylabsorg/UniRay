@@ -6,13 +6,30 @@
 #
 #   bash engine/e2e/ovpn_hardware_key.sh          # the engine alone (default)
 #   bash engine/e2e/ovpn_hardware_key.sh --app    # the server for UniRay
+#   ... [--chain profile|key|server]              # where the intermediate is
 #
 # The server runs in a user and network namespace of its own (unshare -rn):
 # an OpenVPN 2 server in server mode needs a TUN device, which `--dev null`
 # does not give it, and the namespace lets it make one without root. It
-# trusts the client CAs (zb-root-ca and zb-admin-dev-ca; public certificates,
-# only read) and has a one-time server certificate from a one-time CA,
-# made here and removed on exit.
+# has a one-time server certificate from a one-time CA, made here and
+# removed on exit. The client CAs (zb-root-ca and zb-admin-dev-ca; public
+# certificates, only read) are split into the roots (self-signed) and the
+# intermediates; --chain says who has the intermediates:
+#
+#   profile (default)  the server trusts the roots only; the client's profile
+#                      carries the intermediates as <extra-certs>, and the
+#                      login works only if the client sends them in its TLS
+#                      Certificate message (the server logs
+#                      "VERIFY OK: depth=1" for the intermediate).
+#   key                the server trusts the roots only, the profile has no
+#                      intermediate: the engine must find it on the key (a
+#                      CA certificate in another PIV slot). ZeBrains' admin
+#                      keys hold only their own certificate in 9a, so with
+#                      one this is the check that the server refuses a
+#                      certificate without its chain ("unable to get local
+#                      issuer certificate").
+#   server             the server trusts the intermediates too (as before),
+#                      the profile's <ca> has them all.
 #
 # Default mode: uniray-engine and uniray-ovpn (built from this tree into
 # build/hwkey/) log in from the same namespace. The PIN is asked here (not
@@ -27,7 +44,11 @@
 # a hardware key" in the network's options). notify-send fires when a client
 # starts a TLS handshake, which waits for a touch. Ctrl-C stops it.
 #
-# Environment: CLIENT_CAS (the CA files the server trusts for clients,
+# Without a real key: the fake pcscd of engine/pcsclite_test.go
+# (TestServeFakePCSCD; UNIRAY_FAKE_PCSCD_CA_ON_KEY=1 puts its intermediate
+# CA in the retired PIV slot 82, for --chain key).
+#
+# Environment: CLIENT_CAS (the client CA files, roots and intermediates,
 # space-separated), UNIRAY_ENGINE and UNIRAY_OVPN (binaries to use instead
 # of building), PORT (UDP, default 21195), PCSCLITE_CSOCK_NAME (pcscd's
 # socket, as libpcsclite reads it).
@@ -35,7 +56,19 @@ set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 mode=engine
-[[ "${1:-}" == "--app" ]] && mode=app
+chain=profile
+while (($#)); do
+  case "$1" in
+    --app) mode=app ;;
+    --chain)
+      chain="${2:-}"
+      shift ;;
+    --chain=*) chain="${1#--chain=}" ;;
+    *) echo "usage: $0 [--app] [--chain profile|key|server]" >&2; exit 64 ;;
+  esac
+  shift
+done
+case "$chain" in profile | key | server) ;; *) echo "--chain: profile, key or server" >&2; exit 64 ;; esac
 port="${PORT:-21195}"
 cas_dir="$HOME/Work/zebrains-hsm/zb-hsm-backup-20261214"
 read -r -a client_cas <<<"${CLIENT_CAS:-$cas_dir/zb-root-ca.pem $cas_dir/zb-admin-dev-ca.pem}"
@@ -101,10 +134,41 @@ say "Making a one-time server certificate…"
     -days 1 -extfile server.ext 2>/dev/null
   rm server-ca.key server.csr server.ext
 )
-cat "${client_cas[@]}" >"$work/client-cas.pem"
+# The client CAs, each certificate of each file: the roots (self-signed)
+# and the intermediates.
+: >"$work/roots.pem"
+: >"$work/intermediates.pem"
+for ca in "${client_cas[@]}"; do
+  python3 -I - "$ca" "$work/one-" <<'PY'
+import re, sys
+text = open(sys.argv[1]).read()
+for i, block in enumerate(re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", text, re.S)):
+    with open(f"{sys.argv[2]}{i}.pem", "w") as f:
+        f.write(block + "\n")
+PY
+  for one in "$work"/one-*.pem; do
+    if [[ "$(openssl x509 -in "$one" -noout -subject -nameopt RFC2253)" == "subject=$(openssl x509 -in "$one" -noout -issuer -nameopt RFC2253 | cut -d= -f2-)" ]]; then
+      cat "$one" >>"$work/roots.pem"
+    else
+      cat "$one" >>"$work/intermediates.pem"
+    fi
+    rm "$one"
+  done
+done
+[[ -s "$work/roots.pem" ]] || die "no root (self-signed) certificate among the client CAs"
+cat "$work/roots.pem" "$work/intermediates.pem" >"$work/client-cas.pem"
+if [[ "$chain" == server ]]; then
+  cp "$work/client-cas.pem" "$work/server-trusts.pem"
+else
+  cp "$work/roots.pem" "$work/server-trusts.pem"
+  [[ -s "$work/intermediates.pem" ]] || say "Warning: no intermediate CA among the client CAs: nothing for the chain to carry."
+fi
+say "Chain: $chain. The server trusts for clients: $(grep -c 'BEGIN CERT' "$work/server-trusts.pem") certificate(s), $(grep -c 'BEGIN CERT' "$work/intermediates.pem") intermediate(s) $(
+  case "$chain" in profile) echo "in the profile's <extra-certs>" ;; key) echo "left for the key" ;; server) echo "at the server" ;; esac)."
 
-# The profile: the server's CA to check it by, and the client CAs too, by
-# which the engine picks the certificate when the key holds several.
+# The profile: the server's CA to check it by, the client CAs the chain
+# mode gives it, by which the engine picks the certificate when the key
+# holds several.
 profile() {
   printf 'client\ndev tun\nproto udp\nremote 127.0.0.1 %s\nnobind\nremote-cert-tls server\nverb 3\n' "$port"
   if [[ "$1" == pkcs11 ]]; then
@@ -112,15 +176,24 @@ profile() {
     printf "pkcs11-providers /usr/lib/opensc-pkcs11.so\npkcs11-id 'piv_II/PKCS\\\\x2315\\\\x20emulated/0/PIV/01'\n"
   fi
   printf '<ca>\n'
-  cat "$work/server-ca.pem" "$work/client-cas.pem"
+  if [[ "$chain" == server ]]; then
+    cat "$work/server-ca.pem" "$work/client-cas.pem"
+  else
+    cat "$work/server-ca.pem" "$work/roots.pem"
+  fi
   printf '</ca>\n'
+  if [[ "$chain" == profile && -s "$work/intermediates.pem" ]]; then
+    printf '<extra-certs>\n'
+    cat "$work/intermediates.pem"
+    printf '</extra-certs>\n'
+  fi
 }
 
 # The server, in a user and network namespace of its own.
 cat >"$work/server.sh" <<EOF
 ip link set lo up
 exec openvpn --dev tun --disable-dco --server 10.99.0.0 255.255.255.0 --topology subnet \\
-  --proto udp --local 127.0.0.1 --port $port --ca "$work/client-cas.pem" \\
+  --proto udp --local 127.0.0.1 --port $port --ca "$work/server-trusts.pem" \\
   --cert "$work/server.pem" --key "$work/server.key" --dh none --verb 4 \\
   --push "route 10.98.0.0 255.255.255.0" --keepalive 10 60
 EOF
@@ -175,7 +248,7 @@ PY
         *"Re-using SSL/TLS context"* | *"TLS: soft reset"*)
           notify "Коснитесь ключа" "UniRay входит в тестовую сеть OpenVPN: ключ ждёт касания"
           say "A client started a handshake: touch the key." ;;
-        *"Peer Connection Initiated"* | *"VERIFY ERROR"* | *"TLS Error"* | *"AUTH_FAILED"*)
+        *"Peer Connection Initiated"* | *"VERIFY OK: depth=1"* | *"VERIFY ERROR"* | *"TLS Error"* | *"AUTH_FAILED"*)
           say "Server: ${line#* us=* }" ;;
       esac
     done
@@ -231,12 +304,25 @@ while ((SECONDS < deadline)); do
         result=2 ;;
     esac
   done
+  # The server refused the certificate: the core would retry, each time
+  # with a touch of the key.
+  if ((result == 1)) && grep -q "VERIFY ERROR" "$work/server.log"; then
+    say "Failed: the server refused the certificate."
+    result=3
+  fi
   ((result != 1)) && break
   sleep 0.2
 done
 if ((result == 0)); then
   say "OK: the server accepted the certificate from the hardware key."
-  grep -E "Peer Connection Initiated|VERIFY OK" "$work/server.log" | tail -3 >&2 || true
+  grep -E "Peer Connection Initiated|VERIFY OK" "$work/server.log" | tail -4 >&2 || true
+  if [[ "$chain" != server ]]; then
+    if grep -q "VERIFY OK: depth=1" "$work/server.log"; then
+      say "The chain reached the server: it trusts only the root and checked the intermediate the client sent (depth=1)."
+    else
+      say "Warning: the server logged no intermediate (depth=1): was the certificate issued by the root itself?"
+    fi
+  fi
 elif ((result == 1)); then
   say "No result in 90 s. The engine's log:"
   tail -20 "$work/engine.log" >&2
@@ -245,5 +331,9 @@ else
   grep -v '^ovpn: \(IV_\|  \)' "$work/engine.log" | tail -25 >&2
   say "The server's log:"
   tail -10 "$work/server.log" >&2
+  grep "VERIFY ERROR" "$work/server.log" | tail -2 >&2 || true
+  if [[ "$chain" == key ]] && grep -q "VERIFY ERROR: depth=0.*local issuer" "$work/server.log"; then
+    say "The server refused the certificate without its chain: the key holds no intermediate CA (expected with a ZeBrains admin key; --chain profile carries it)."
+  fi
 fi
 exit "$result"
