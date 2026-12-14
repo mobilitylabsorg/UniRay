@@ -275,6 +275,7 @@ const en: typeof ru = {
     pinBlocked: "The hardware key's PIN is blocked. Unblock it with the PUK (ykman piv access unblock-pin) or ask your administrator",
     pinMissing: "The hardware key's PIN is needed: connect the network again and type it",
     keyMissing: "No hardware key, or no certificate on it. Plug the key in and connect the network again",
+    keyBusy: "Another program holds the hardware key, usually GnuPG's scdaemon. Stop it (gpgconf --kill scdaemon) or add pcsc-shared to ~/.gnupg/scdaemon.conf, then connect the network again",
     pcscdMissing: "The smart card service pcscd is not running. Start it: sudo systemctl enable --now pcscd.socket",
     touchTimeout: "The key got no touch in time. Connect the network again and touch the key when it blinks",
     keyUnsupported: "This build does not work with hardware keys",

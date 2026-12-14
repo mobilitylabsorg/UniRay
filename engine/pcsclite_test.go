@@ -26,6 +26,8 @@ type fakePCSCD struct {
 	backward bool
 	reader   string
 	card     *fakePIV
+	// Another program has the reader to itself.
+	busy bool
 
 	mu         sync.Mutex
 	versions   []uint32
@@ -107,6 +109,8 @@ func (f *fakePCSCD) session(conn net.Conn) {
 			at := 4 + pcscMaxReaderName
 			if word(body, 0) != 0x1234 || name[:len(f.reader)] != f.reader || name[len(f.reader)] != 0 || order.Uint32(body[at:]) != pcscShareShared {
 				order.PutUint32(body[at+16:], pcscReaderUnavail)
+			} else if f.busy {
+				order.PutUint32(body[at+16:], pcscSharingViolated)
 			} else {
 				f.connected++
 				order.PutUint32(body[at+8:], 7)
@@ -231,6 +235,17 @@ func TestPIVStoreOverPCSC(t *testing.T) {
 	}
 	if !ecdsa.VerifyASN1(&key.PublicKey, req.digest, signature) {
 		t.Fatal("the signature does not verify")
+	}
+
+	// GnuPG's scdaemon holding the YubiKey: said so, not "no key".
+	server.mu.Lock()
+	server.busy = true
+	server.mu.Unlock()
+	if _, err := store.identities(0); !errors.Is(err, errKeyBusy) {
+		t.Fatalf("a busy reader: %v", err)
+	}
+	if _, err := store.sign(ids[0], req, "123456"); !errors.Is(err, errKeyBusy) {
+		t.Fatalf("a busy reader at signing: %v", err)
 	}
 }
 

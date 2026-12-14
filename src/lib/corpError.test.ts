@@ -18,6 +18,7 @@ describe("a corporate tunnel's error in words", () => {
     );
     expect(corpErrorText("hardware key: no touch in time")?.key).toBe("touchTimeout");
     expect(corpErrorText("hardware key: no PIN: connect again and enter it")?.key).toBe("pinMissing");
+    expect(corpErrorText("hardware key: another program holds the key (GnuPG's scdaemon? gpgconf --kill scdaemon)")?.key).toBe("keyBusy");
   });
 
   it("keeps the known server reasons and leaves the rest as they are", () => {

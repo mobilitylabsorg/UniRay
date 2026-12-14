@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // Linux: the PIV application through pcscd (pcsc-lite, see pcsclite.go),
@@ -50,7 +51,7 @@ func (s *pivStore) identities(slot byte) ([]*keyIdentity, error) {
 	}
 	var found []*keyIdentity
 	var problems []string
-	present := 0
+	present, busy := 0, 0
 	for _, reader := range readers {
 		if !reader.present {
 			continue
@@ -58,6 +59,9 @@ func (s *pivStore) identities(slot byte) ([]*keyIdentity, error) {
 		present++
 		ids, err := s.readerIdentities(client, reader.name, slots)
 		if err != nil {
+			if errors.Is(err, pcscError(pcscSharingViolated)) {
+				busy++
+			}
 			problems = append(problems, reader.name+": "+err.Error())
 			continue
 		}
@@ -67,6 +71,8 @@ func (s *pivStore) identities(slot byte) ([]*keyIdentity, error) {
 		switch {
 		case len(readers) == 0 || present == 0:
 			return nil, errors.New("hardware key: not found; plug it in (pcscd sees no card)")
+		case busy > 0:
+			return nil, errKeyBusy
 		case len(problems) > 0:
 			return nil, fmt.Errorf("hardware key: no PIV certificate found (%s)", strings.Join(problems, "; "))
 		}
@@ -78,7 +84,7 @@ func (s *pivStore) identities(slot byte) ([]*keyIdentity, error) {
 // readerIdentities reads the certificates of `slots` from the card in
 // `reader`.
 func (s *pivStore) readerIdentities(client *pcscClient, reader string, slots []byte) ([]*keyIdentity, error) {
-	card, err := client.connect(reader)
+	card, err := connectShared(client, reader)
 	if err != nil {
 		return nil, err
 	}
@@ -113,6 +119,23 @@ func (s *pivStore) readerIdentities(client *pcscClient, reader string, slots []b
 	return found, nil
 }
 
+// errKeyBusy: another program has the reader to itself. GnuPG's scdaemon
+// does that with a YubiKey (its OpenPGP application) unless told
+// pcsc-shared.
+var errKeyBusy = errors.New("hardware key: another program holds the key (GnuPG's scdaemon? gpgconf --kill scdaemon, or pcsc-shared in scdaemon.conf)")
+
+// connectShared connects to the card in `reader`, waiting a little for a
+// program that holds it for a moment.
+func connectShared(client *pcscClient, reader string) (*pcscCard, error) {
+	for attempt := 0; ; attempt++ {
+		card, err := client.connect(reader)
+		if err == nil || !errors.Is(err, pcscError(pcscSharingViolated)) || attempt == 4 {
+			return card, err
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+}
+
 // session runs `fn` on the identity's card in one transaction, the PIV
 // application selected and the PIN verified.
 func (s *pivStore) session(id *keyIdentity, pin string, fn func(*pivCard) error) error {
@@ -125,7 +148,10 @@ func (s *pivStore) session(id *keyIdentity, pin string, fn func(*pivCard) error)
 		return err
 	}
 	defer client.close()
-	card, err := client.connect(handle.reader)
+	card, err := connectShared(client, handle.reader)
+	if errors.Is(err, pcscError(pcscSharingViolated)) {
+		return errKeyBusy
+	}
 	if err != nil {
 		return fmt.Errorf("hardware key: %s: %w", handle.reader, err)
 	}
