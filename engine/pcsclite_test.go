@@ -29,6 +29,8 @@ type fakePCSCD struct {
 	card     *fakePIV
 	// Another program has the reader to itself.
 	busy bool
+	// The card is out of the reader.
+	removed bool
 
 	mu         sync.Mutex
 	versions   []uint32
@@ -96,7 +98,11 @@ func (f *fakePCSCD) session(conn net.Conn) {
 			order.PutUint32(states[pcscMaxReaderName+4:], 0x0002) // absent
 			second := states[pcscReaderStateSize:]
 			copy(second, f.reader)
-			order.PutUint32(second[pcscMaxReaderName+4:], 0x0004|0x0010|0x0020)
+			if f.removed {
+				order.PutUint32(second[pcscMaxReaderName+4:], 0x0002)
+			} else {
+				order.PutUint32(second[pcscMaxReaderName+4:], 0x0004|0x0010|0x0020)
+			}
 			conn.Write(states)
 		case pcscCmdReadersStateSize:
 			if clientMinor < 6 {

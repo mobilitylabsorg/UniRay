@@ -276,6 +276,15 @@ type caStore interface {
 	caCertificates(id *keyIdentity) ([]*x509.Certificate, error)
 }
 
+// keyGone: the key is not there, taken out or another in its place. Its
+// PIN is forgotten with it: the next key may be another one, whose
+// attempts a wrong PIN would use up.
+type keyGone struct{ message string }
+
+func (e *keyGone) Error() string { return e.message }
+
+func errKeyGone(message string) error { return &keyGone{message} }
+
 // newKeyStore is the platform's store (pki_<os>.go); tests replace it.
 var newKeyStore = platformKeyStore
 
@@ -293,6 +302,9 @@ type hardwareKey struct {
 
 	mu  sync.Mutex
 	pin string
+	// The certificate the PIN was last used with: another one means
+	// another key, which the PIN may not be for.
+	pinCert []byte
 	// The identity chosen for this session (at pki-cert).
 	chosen *keyIdentity
 	// Why the key failed, for the user: it replaces the core's EPKI_ERROR.
@@ -325,6 +337,7 @@ func (k *hardwareKey) setPIN(pin string) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.pin = pin
+	k.pinCert = nil
 }
 
 // takeFailure returns and clears why the key failed in the last session.
@@ -374,13 +387,24 @@ func (k *hardwareKey) certificate() (string, error) {
 	}
 	identities, err := k.store.identities(k.slot)
 	if err != nil {
+		k.forgetPIN(err)
 		return "", err
 	}
 	// The profile's extra-certs name the intermediate too, when its <ca>
 	// has only the root.
 	chosen, why := chooseIdentity(identities, append(append([]*x509.Certificate{}, k.cas...), k.extraCerts...))
 	if chosen == nil {
-		return "", errors.New("hardware key: no certificate with a key on it; is the key plugged in?")
+		err := errKeyGone("hardware key: no certificate with a key on it; is the key plugged in?")
+		k.forgetPIN(err)
+		return "", err
+	}
+	k.mu.Lock()
+	swapped := k.pinCert != nil && !bytes.Equal(k.pinCert, chosen.cert.Raw)
+	k.mu.Unlock()
+	if swapped {
+		err := errKeyGone("hardware key: another certificate than before (another key?): connect again and enter its PIN")
+		k.forgetPIN(err)
+		return "", err
 	}
 	logf("Info", "%s: hardware key: %s (%s), issued by %s, serial %s; %s", corpLabel,
 		describeName(chosen.cert.Subject.CommonName, chosen.cert.Subject.String()), chosen.where,
@@ -391,6 +415,7 @@ func (k *hardwareKey) certificate() (string, error) {
 	}
 	k.mu.Lock()
 	k.chosen = chosen
+	k.pinCert = chosen.cert.Raw
 	k.mu.Unlock()
 	reply := "pki-cert " + base64.StdEncoding.EncodeToString(chosen.cert.Raw)
 	for _, ca := range k.supportingChain(chosen) {
@@ -524,14 +549,24 @@ func describeName(common, full string) string {
 	return full
 }
 
-// forgetPIN drops a PIN the key refused: using it again would only use up
-// the attempts left.
+// forgetPIN drops a PIN the key refused, or that of a key that is gone:
+// using it again would only use up the attempts left. The PIN lives as long
+// as the network's sessions otherwise, its own reconnects included. The
+// app, which keeps the PIN for the runs of the connection, forgets it too
+// on "pin forgotten".
 func (k *hardwareKey) forgetPIN(err error) {
 	var refused *pinError
-	if errors.As(err, &refused) {
-		k.mu.Lock()
-		k.pin = ""
-		k.mu.Unlock()
+	var gone *keyGone
+	if !errors.As(err, &refused) && !errors.As(err, &gone) {
+		return
+	}
+	k.mu.Lock()
+	had := k.pin != ""
+	k.pin = ""
+	k.pinCert = nil
+	k.mu.Unlock()
+	if had {
+		logf("Info", "%s: pin forgotten", corpLabel)
 	}
 }
 
@@ -720,6 +755,35 @@ func profilePKCS11ID(profile string) string {
 		}
 	})
 	return id
+}
+
+// profileHasCert says whether the profile carries its own client
+// certificate (cert, pkcs12; inline or a file).
+func profileHasCert(profile string) bool {
+	found := false
+	profileLines(profile, func(line, directive string, inBlock bool) {
+		trimmed := strings.ToLower(strings.TrimSpace(line))
+		found = found || directive == "cert" || directive == "pkcs12" || trimmed == "<cert>" || trimmed == "<pkcs12>"
+	})
+	return found
+}
+
+// withoutExtraCerts drops the profile's extra-certs, line and block.
+func withoutExtraCerts(profile string) string {
+	var out strings.Builder
+	inside := false
+	profileLines(profile, func(line, directive string, inBlock bool) {
+		trimmed := strings.ToLower(strings.TrimSpace(line))
+		switch {
+		case trimmed == "<extra-certs>":
+			inside = true
+		case inside:
+			inside = trimmed != "</extra-certs>"
+		case directive != "extra-certs":
+			out.WriteString(line)
+		}
+	})
+	return out.String()
 }
 
 // withoutPKCS11 drops the pkcs11-* directives, which OpenVPN 3 refuses as

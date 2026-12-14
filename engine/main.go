@@ -32,6 +32,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/signal"
@@ -221,8 +222,11 @@ func readCommands(verifier Verifier) {
 // How the corporate tunnel's reports begin, see Config.Corp.
 var corpLabel = "corp"
 
+// Where logf writes; tests read it.
+var logOutput io.Writer = os.Stderr
+
 func logf(level, format string, args ...any) {
-	fmt.Fprintf(os.Stderr, "[%s] engine: %s\n", level, fmt.Sprintf(format, args...))
+	fmt.Fprintf(logOutput, "[%s] engine: %s\n", level, fmt.Sprintf(format, args...))
 }
 
 func fatalf(format string, args ...any) {

@@ -221,7 +221,7 @@ func (s *tokenStore) query(pin string) ([]C.uniray_identity, error) {
 	count := C.uniray_identities(cpin, &out[0], C.int(len(out)))
 	switch {
 	case count == errSecItemNotFound:
-		return nil, errors.New("hardware key: not found; plug it in (macOS sees no token certificate)")
+		return nil, errKeyGone("hardware key: not found; plug it in (macOS sees no token certificate)")
 	case count < 0:
 		return nil, fmt.Errorf("hardware key: the keychain: OSStatus %d", int(count))
 	}
@@ -257,7 +257,7 @@ func (s *tokenStore) identities(slot byte) ([]*keyIdentity, error) {
 		found = append(found, &keyIdentity{cert: cert, where: "macOS token", touch: true})
 	}
 	if len(found) == 0 {
-		return nil, errors.New("hardware key: not found; plug it in (macOS sees no token certificate)")
+		return nil, errKeyGone("hardware key: not found; plug it in (macOS sees no token certificate)")
 	}
 	return found, nil
 }
@@ -309,7 +309,7 @@ func (s *tokenStore) sign(id *keyIdentity, req *signRequest, pin string) ([]byte
 		defer C.CFRelease(C.CFTypeRef(signature))
 		return C.GoBytes(unsafe.Pointer(C.CFDataGetBytePtr(signature)), C.int(C.CFDataGetLength(signature))), nil
 	}
-	return nil, errors.New("hardware key: the certificate is no longer there; is the key plugged in?")
+	return nil, errKeyGone("hardware key: the certificate is no longer there; is the key plugged in?")
 }
 
 // tokenAlgorithm is the Security.framework algorithm for `req` and what to
@@ -349,7 +349,7 @@ func tokenError(code int, domain, text string) error {
 	case code == errSecUserCanceled, domain == "CryptoTokenKit" && code == tkCanceledByUser:
 		return errors.New("hardware key: cancelled")
 	case domain == "CryptoTokenKit" && (code == tkObjectNotFound || code == tkTokenNotFound):
-		return errors.New("hardware key: not found; plug it in")
+		return errKeyGone("hardware key: not found; plug it in")
 	}
 	if text == "" {
 		text = fmt.Sprintf("%s %d", domain, code)

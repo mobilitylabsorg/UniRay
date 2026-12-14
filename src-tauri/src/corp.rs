@@ -393,8 +393,9 @@ pub(crate) async fn ask_otp(app: &AppHandle, corp: &CorpNetwork) -> CmdResult<St
     ask(app, corp, Asked::Otp).await
 }
 
-/// The hardware key's PIN for network `corp`, asked at each connection as
-/// the one-time code is, and never stored.
+/// The hardware key's PIN for network `corp`, asked when it connects as
+/// the one-time code is; kept in memory while it stays connected
+/// (`crate::pins`), never stored.
 pub(crate) async fn ask_pin(app: &AppHandle, corp: &CorpNetwork) -> CmdResult<String> {
     ask(app, corp, Asked::Pin).await
 }
@@ -593,7 +594,8 @@ pub async fn corp_reconnect(app: AppHandle, id: String) -> CmdResult<()> {
     };
     let mut request = if corp.asks_otp() { ask_otp(&app, &corp).await? } else { String::new() };
     if corp.asks_pin() {
-        let pin = ask_pin(&app, &corp).await?;
+        // The PIN kept for the network, unless the engine forgot it.
+        let pin = crate::pins::PINS.or_ask(&id, || ask_pin(&app, &corp)).await?;
         request = format!("{request}\n{pin}");
     }
     crate::state::write_private(&reconnect_file(&app, &id), request.as_bytes()).map_err(CmdError::io)?;
@@ -647,6 +649,18 @@ pub async fn corp_delete(app: AppHandle, id: String) -> CmdResult<()> {
 static RELEARNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// How long it waits for the other tunnels' reports.
 const RELEARN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// The longest it waits for tunnels still connecting.
+const RELEARN_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// Whether a network of run `generation` is still connecting.
+fn still_connecting(app: &AppHandle, generation: u64) -> bool {
+    let state = app.state::<App>();
+    if state.generation.load(std::sync::atomic::Ordering::SeqCst) != generation {
+        return false;
+    }
+    let connection = state.connection.lock().unwrap();
+    connection.corps.values().any(|status| status.state == CorpState::Connecting)
+}
 
 /// What the window is told while a hardware key waits for a touch
 /// (`corp-touch`).
@@ -667,6 +681,11 @@ struct TouchRequest {
 pub fn on_log(app: &AppHandle, text: &str) {
     let Some((id, report)) = corp::report(text) else { return };
     let state = app.state::<App>();
+    // The engine dropped the PIN (refused, the key gone): asked again next.
+    if report.trim() == "pin forgotten" {
+        crate::pins::PINS.forget(id);
+        return;
+    }
     if let on @ ("touch" | "touched") = report.trim() {
         let name = state.store.lock().unwrap().data.corps.iter().find(|corp| corp.id == id).map(|corp| corp.name.clone());
         if let Some(name) = name {
@@ -720,6 +739,13 @@ pub fn on_log(app: &AppHandle, text: &str) {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(RELEARN_WAIT).await;
+            // One restart for all: the networks still coming up (a hardware
+            // key waiting for its touch) report first, or each would take
+            // one more restart, and one more touch, of its own.
+            let deadline = std::time::Instant::now() + RELEARN_WAIT_MAX;
+            while std::time::Instant::now() < deadline && still_connecting(&app, generation) {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
             RELEARNING.store(false, std::sync::atomic::Ordering::SeqCst);
             core::reconnect_run(&app, generation).await
         });

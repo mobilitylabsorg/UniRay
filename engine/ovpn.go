@@ -109,6 +109,10 @@ type ovpnUpstream struct {
 	// refusal or between retries, for a new session at once.
 	restart    chan struct{}
 	restarting atomic.Bool
+
+	// The child's "hint" in this session: why it may have failed, said in
+	// place of its bare end (the session's goroutine only).
+	hint string
 }
 
 // tunnelChild is the program behind a corporate tunnel: uniray-ovpn, or
@@ -162,6 +166,10 @@ func startOVPN(config *OVPNConfig, dir string) (Upstream, error) {
 		}
 		// OpenVPN 2's token directives: OpenVPN 3 refuses them as unknown.
 		text = withoutPKCS11(text)
+	} else if !profileHasCert(text) {
+		// A login without a client certificate: its chain would go unused
+		// ("Unused ignored meta options: extra-certs").
+		text = withoutExtraCerts(text)
 	}
 	child := tunnelChild{name: "uniray-ovpn", label: "OpenVPN", otp: otp, pki: key, command: func(channel *ovpnChannel, cookie string) (*exec.Cmd, string, func(), error) {
 		// uniray-ovpn removes the profile once read; cleanup, if it never does.
@@ -352,12 +360,16 @@ func (u *ovpnUpstream) session(cookie string) error {
 	}
 
 	go u.fromServer(packets)
+	u.hint = ""
 	refused := u.follow(stdout, packets, stdin)
 	waitErr := cmd.Wait()
 	close(stopped)
 	u.update(func() { u.setStack(nil) })
 	if refused != nil {
 		return refused
+	}
+	if u.hint != "" {
+		return errors.New(u.hint)
 	}
 	if waitErr != nil {
 		return fmt.Errorf("%s: %w", u.child.name, waitErr)
@@ -410,6 +422,8 @@ func (u *ovpnUpstream) follow(stdout io.Reader, packets ovpnPackets, stdin io.Wr
 			} else if code != "" {
 				fmt.Fprintln(stdin, code)
 			}
+		case "hint":
+			u.hint = value
 		case "challenge":
 			if strings.HasPrefix(value, "CRV1:") {
 				refused = &ovpnChallenge{cookie: value}

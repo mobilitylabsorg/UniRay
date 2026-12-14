@@ -126,6 +126,61 @@ func TestOVPNExternalPKIChainWithTheRealCore(t *testing.T) {
 	}
 }
 
+// A login without a client certificate (a hardware key profile with the
+// switch off) to a server that wants one: the server drops it without a
+// word the core reports, and uniray-ovpn says why it may be instead of the
+// session waiting or retrying in silence.
+func TestOVPNNoClientCertWithTheRealCore(t *testing.T) {
+	binary := os.Getenv("UNIRAY_OVPN_BIN")
+	if binary == "" {
+		t.Skip("UNIRAY_OVPN_BIN is not set")
+	}
+	server, err := exec.LookPath("openvpn")
+	if err != nil {
+		t.Skip("no openvpn here")
+	}
+	pki := newTestPKI(t, ecKey(t))
+	dir := t.TempDir()
+	keyDER, _ := x509.MarshalPKCS8PrivateKey(pki.serverKey)
+	write := func(name, content string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	port := freeUDPPort(t)
+	cmd := exec.Command(server, "--dev", "tun", "--disable-dco", "--server", "10.99.0.0", "255.255.255.0",
+		"--topology", "subnet", "--proto", "udp", "--port", fmt.Sprint(port), "--local", "127.0.0.1",
+		"--ca", write("ca.pem", pemOf(pki.root)), "--cert", write("server.pem", pemOf(pki.serverCert)),
+		"--key", write("server.key", string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}))), "--dh", "none", "--verb", "3")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cmd.Process.Kill()
+		cmd.Wait()
+	}()
+	log := captureLog(t)
+	profile := fmt.Sprintf("client\ndev tun\nproto udp\nremote 127.0.0.1 %d\nnobind\nremote-cert-tls server\n<ca>\n%s</ca>\n<extra-certs>\n%s</extra-certs>\n",
+		port, pemOf(pki.serverCA, pki.root), pemOf(pki.inter))
+	upstream, err := startOVPN(&OVPNConfig{Binary: binary, Profile: profile, Username: "u", Password: "p"}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Close()
+	deadline := time.Now().Add(40 * time.Second)
+	for !strings.Contains(log.String(), "may want a client certificate") {
+		if time.Now().After(deadline) {
+			t.Fatalf("no hint in 40 s:\n%s", log)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if !strings.Contains(log.String(), "down the server went silent after its certificate") {
+		t.Fatalf("not the reason of the session's end:\n%s", log)
+	}
+}
+
 // testPKI: a root, the intermediate that issued the user's certificate,
 // and the server's own CA.
 type testPKI struct {

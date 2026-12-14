@@ -127,7 +127,7 @@ func (s *cngStore) identities(slot byte) ([]*keyIdentity, error) {
 		})
 	}
 	if len(found) == 0 {
-		return nil, errors.New("hardware key: no smart card certificate in the personal store; plug the key in and wait for Windows to see it")
+		return nil, errKeyGone("hardware key: no smart card certificate in the personal store; plug the key in and wait for Windows to see it")
 	}
 	return found, nil
 }
@@ -299,7 +299,7 @@ func cngError(step string, err error) error {
 	case scardCHVBlocked:
 		return &pinError{left: 0, blocked: true}
 	case scardNoSmartcard, scardRemovedCard, nteBadKeyset, scardNoReadersAvail:
-		return errors.New("hardware key: not found; plug it in")
+		return errKeyGone("hardware key: not found; plug it in")
 	case scardCancelledUser:
 		return errors.New("hardware key: cancelled")
 	case scardTimeout:

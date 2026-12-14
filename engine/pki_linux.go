@@ -72,13 +72,13 @@ func (s *pivStore) identities(slot byte) ([]*keyIdentity, error) {
 	if len(found) == 0 {
 		switch {
 		case len(readers) == 0 || present == 0:
-			return nil, errors.New("hardware key: not found; plug it in (pcscd sees no card)")
+			return nil, errKeyGone("hardware key: not found; plug it in (pcscd sees no card)")
 		case busy > 0:
 			return nil, errKeyBusy
 		case len(problems) > 0:
 			return nil, fmt.Errorf("hardware key: no PIV certificate found (%s)", strings.Join(problems, "; "))
 		}
-		return nil, errors.New("hardware key: no PIV certificate found")
+		return nil, errKeyGone("hardware key: no PIV certificate found")
 	}
 	return found, nil
 }

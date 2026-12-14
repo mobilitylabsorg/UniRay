@@ -14,6 +14,8 @@ export function corpErrorText(error: string): CorpErrorText | null {
   if (/hardware key: the PIN is blocked/.test(error)) return { key: "pinBlocked" };
   if (/hardware key: no PIN/.test(error)) return { key: "pinMissing" };
   if (/hardware key: another program holds the key/.test(error)) return { key: "keyBusy" };
+  if (/hardware key: another certificate than before/.test(error)) return { key: "keySwapped" };
+  if (/may want a client certificate/.test(error)) return { key: "certWanted" };
   if (/hardware key: (not found|no certificate with a key|no smart card certificate|no PIV certificate)/.test(error)) return { key: "keyMissing" };
   if (/hardware key: cannot reach pcscd|cannot reach pcscd/.test(error)) return { key: "pcscdMissing" };
   if (/no touch in time/.test(error)) return { key: "touchTimeout" };

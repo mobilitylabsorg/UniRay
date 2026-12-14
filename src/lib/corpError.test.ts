@@ -19,6 +19,15 @@ describe("a corporate tunnel's error in words", () => {
     expect(corpErrorText("hardware key: no touch in time")?.key).toBe("touchTimeout");
     expect(corpErrorText("hardware key: no PIN: connect again and enter it")?.key).toBe("pinMissing");
     expect(corpErrorText("hardware key: another program holds the key (GnuPG's scdaemon? gpgconf --kill scdaemon)")?.key).toBe("keyBusy");
+    expect(corpErrorText("hardware key: another certificate than before (another key?): connect again and enter its PIN")?.key).toBe("keySwapped");
+  });
+
+  it("tells a server that wants a client certificate the login does not give", () => {
+    expect(
+      corpErrorText(
+        'the server went silent after its certificate: it may want a client certificate, which this profile does not have (on a hardware key? turn on "Certificate on a hardware key")',
+      )?.key,
+    ).toBe("certWanted");
   });
 
   it("keeps the known server reasons and leaves the rest as they are", () => {

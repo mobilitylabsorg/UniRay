@@ -431,7 +431,18 @@ class Client : public ClientAPI::OpenVPNClient
                 say("otp");
             return;
         }
-        else if (ev.name == "CONNECTED")
+        // A login without a client certificate that stalls once the server
+        // showed its own: see cert_wanted.
+        if (ev.name == "RECONNECTING" || ev.name == "DISCONNECTED")
+        {
+            if (no_client_cert && server_verified && !progressed)
+                cert_wanted();
+            ++attempt;
+            server_verified = false;
+        }
+        else if (ev.name != "RESOLVE" && ev.name != "WAIT" && ev.name != "CONNECTING")
+            progressed = true;
+        if (ev.name == "CONNECTED")
             say("connected");
         else if (ev.name == "RECONNECTING")
             say("reconnecting");
@@ -452,6 +463,23 @@ class Client : public ClientAPI::OpenVPNClient
 
     void log(const ClientAPI::LogInfo &info) override
     {
+        // The server's certificate checked: a server that wants a client
+        // certificate, which this login lacks, goes silent from here.
+        // The TLS handshake done: what is slow from here is the server's own
+        // (a login it checks at length, a push to a phone), not this.
+        if (info.text.rfind("SSL Handshake", 0) == 0)
+            progressed = true;
+        if (no_client_cert && info.text.rfind("VERIFY OK: depth=0", 0) == 0)
+        {
+            server_verified = true;
+            progressed = false;
+            const unsigned at = attempt;
+            std::thread([this, at] {
+                std::this_thread::sleep_for(std::chrono::seconds(20));
+                if (attempt == at && server_verified && !progressed)
+                    cert_wanted();
+            }).detach();
+        }
         // The core reports each packet the packet socket did not take: a
         // count every few seconds, not a line per packet.
         if (info.text.rfind("TUN write", 0) == 0)
@@ -543,6 +571,23 @@ class Client : public ClientAPI::OpenVPNClient
     // A fatal event ended the session (AUTH_FAILED and the like).
     std::atomic<bool> failed{false};
 
+    // The profile has no client certificate (setenv CLIENT_CERT 0).
+    std::atomic<bool> no_client_cert{false};
+
+    // The handshake went quiet after the server's certificate, with no client
+    // certificate to give: a server that wants one drops the session without
+    // a word the core reports, and the core waits or retries in silence. The
+    // engine is told why it may be (a "hint" it reports as the reason), and
+    // this session ends; the engine starts the next one.
+    void cert_wanted()
+    {
+        if (hinted.exchange(true))
+            return;
+        say("hint the server went silent after its certificate: it may want a client certificate, "
+            "which this profile does not have (on a hardware key? turn on \"Certificate on a hardware key\")");
+        std::thread([this] { stop(); }).detach();
+    }
+
   private:
     std::string ask_engine(const std::string &request)
     {
@@ -571,6 +616,11 @@ class Client : public ClientAPI::OpenVPNClient
         req.errorText = reply.rfind("pki-error ", 0) == 0 ? reply.substr(10) : "unexpected answer from the engine";
         return false;
     }
+
+    std::atomic<bool> server_verified{false};
+    std::atomic<bool> progressed{false};
+    std::atomic<unsigned> attempt{0};
+    std::atomic<bool> hinted{false};
 
     std::mutex pki_mutex;
     std::condition_variable pki_cv;
@@ -696,6 +746,7 @@ int main(int argc, char *argv[])
         {
             config.content += "\nsetenv CLIENT_CERT 0\n";
             config.disableClientCert = true;
+            client.no_client_cert = true;
         }
     }
     config.serverOverride = server;
