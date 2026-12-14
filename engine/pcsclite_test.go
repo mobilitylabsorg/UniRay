@@ -5,12 +5,15 @@ package main
 import (
 	"crypto/ecdsa"
 	"encoding/binary"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 // fakePCSCD speaks pcscd's side of the socket protocol for one reader with
@@ -229,4 +232,49 @@ func TestPIVStoreOverPCSC(t *testing.T) {
 	if !ecdsa.VerifyASN1(&key.PublicKey, req.digest, signature) {
 		t.Fatal("the signature does not verify")
 	}
+}
+
+// A pcscd with a fake YubiKey for trying engine/e2e/ovpn_hardware_key.sh
+// without a real key: it serves on UNIRAY_FAKE_PCSCD (a socket path) and
+// writes the CAs that issued the card's certificate to UNIRAY_FAKE_PCSCD_CA,
+// then serves until that file is removed (or five minutes). The PIN is
+// 123456.
+//
+//	UNIRAY_FAKE_PCSCD=/tmp/fake.comm UNIRAY_FAKE_PCSCD_CA=/tmp/fake-ca.pem \
+//	  go test -run ServeFakePCSCD -timeout 6m . &
+//	PCSCLITE_CSOCK_NAME=/tmp/fake.comm CLIENT_CAS=/tmp/fake-ca.pem \
+//	  bash e2e/ovpn_hardware_key.sh
+func TestServeFakePCSCD(t *testing.T) {
+	path, caFile := os.Getenv("UNIRAY_FAKE_PCSCD"), os.Getenv("UNIRAY_FAKE_PCSCD_CA")
+	if path == "" || caFile == "" {
+		t.Skip("UNIRAY_FAKE_PCSCD and UNIRAY_FAKE_PCSCD_CA are not set")
+	}
+	os.Remove(path)
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	rootKey, interKey, key := ecKey(t), ecKey(t), ecKey(t)
+	root := testCert(t, "fake-root-ca", rootKey, nil, nil, true)
+	inter := testCert(t, "fake-admin-dev-ca", interKey, root, rootKey, true)
+	user := testCert(t, "fake-user", key, inter, interKey, false)
+	cas := append(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: root.Raw}), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: inter.Raw})...)
+	if err := os.WriteFile(caFile, cas, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	server := &fakePCSCD{t: t, minor: 6, backward: true, reader: "Yubico YubiKey OTP+FIDO+CCID 00 00", card: newFakePIV()}
+	server.card.certs[0x9A], server.card.keys[0x9A] = user.Raw, key
+	server.card.touch[0x9A] = byte(pivTouchAlways)
+	go server.serve(listener)
+	deadline := time.Now().Add(5 * time.Minute)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(caFile); err != nil {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	server.mu.Lock()
+	t.Logf("served %d connections, %d APDUs; PIN tries left %d", server.connected, server.transmits, server.card.tries)
+	server.mu.Unlock()
 }
