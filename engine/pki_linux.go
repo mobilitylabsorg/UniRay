@@ -1,0 +1,170 @@
+//go:build linux
+
+package main
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// Linux: the PIV application through pcscd (pcsc-lite, see pcsclite.go),
+// with no OpenSC or PKCS #11 module in between. A YubiKey's CCID interface
+// is a reader of its own.
+func platformKeyStore() (keyStore, error) {
+	return &pivStore{socket: pcscSocket()}, nil
+}
+
+// pivStore connects to pcscd for each operation and leaves the card as it
+// was: nothing is held between signatures, and other programs (GnuPG, ssh,
+// a browser) can use the reader in between.
+type pivStore struct {
+	socket string
+}
+
+// pivHandle is where an identity's key is.
+type pivHandle struct {
+	reader string
+	slot   byte
+	alg    byte
+	size   int
+}
+
+// The slots a certificate for logging in is looked for in, when the
+// profile does not name one: PIV Authentication first.
+var pivLoginSlots = []byte{0x9A, 0x9C, 0x9D, 0x9E}
+
+func (s *pivStore) identities(slot byte) ([]*keyIdentity, error) {
+	client, err := pcscDial(s.socket)
+	if err != nil {
+		return nil, err
+	}
+	defer client.close()
+	readers, err := client.readers()
+	if err != nil {
+		return nil, fmt.Errorf("pcscd: %w", err)
+	}
+	slots := pivLoginSlots
+	if slot != 0 {
+		slots = []byte{slot}
+	}
+	var found []*keyIdentity
+	var problems []string
+	present := 0
+	for _, reader := range readers {
+		if !reader.present {
+			continue
+		}
+		present++
+		ids, err := s.readerIdentities(client, reader.name, slots)
+		if err != nil {
+			problems = append(problems, reader.name+": "+err.Error())
+			continue
+		}
+		found = append(found, ids...)
+	}
+	if len(found) == 0 {
+		switch {
+		case len(readers) == 0 || present == 0:
+			return nil, errors.New("hardware key: not found; plug it in (pcscd sees no card)")
+		case len(problems) > 0:
+			return nil, fmt.Errorf("hardware key: no PIV certificate found (%s)", strings.Join(problems, "; "))
+		}
+		return nil, errors.New("hardware key: no PIV certificate found")
+	}
+	return found, nil
+}
+
+// readerIdentities reads the certificates of `slots` from the card in
+// `reader`.
+func (s *pivStore) readerIdentities(client *pcscClient, reader string, slots []byte) ([]*keyIdentity, error) {
+	card, err := client.connect(reader)
+	if err != nil {
+		return nil, err
+	}
+	defer card.disconnect()
+	if err := card.begin(); err != nil {
+		return nil, err
+	}
+	defer card.end()
+	piv := &pivCard{t: card}
+	if err := piv.selectApp(); err != nil {
+		return nil, err
+	}
+	var found []*keyIdentity
+	for _, slot := range slots {
+		cert, err := piv.certificate(slot)
+		if err != nil {
+			continue
+		}
+		alg, size, err := pivAlgorithm(cert)
+		if err != nil {
+			logf("Warning", "%s: hardware key: slot %02x on %s: %v", corpLabel, slot, reader, err)
+			continue
+		}
+		touch := piv.touchPolicy(slot)
+		found = append(found, &keyIdentity{
+			cert:   cert,
+			where:  fmt.Sprintf("PIV slot %02x on %s", slot, reader),
+			touch:  touch != pivTouchNever,
+			handle: &pivHandle{reader: reader, slot: slot, alg: alg, size: size},
+		})
+	}
+	return found, nil
+}
+
+// session runs `fn` on the identity's card in one transaction, the PIV
+// application selected and the PIN verified.
+func (s *pivStore) session(id *keyIdentity, pin string, fn func(*pivCard) error) error {
+	handle, ok := id.handle.(*pivHandle)
+	if !ok {
+		return errors.New("hardware key: not a PIV identity")
+	}
+	client, err := pcscDial(s.socket)
+	if err != nil {
+		return err
+	}
+	defer client.close()
+	card, err := client.connect(handle.reader)
+	if err != nil {
+		return fmt.Errorf("hardware key: %s: %w", handle.reader, err)
+	}
+	defer card.disconnect()
+	if err := card.begin(); err != nil {
+		return fmt.Errorf("hardware key: %w", err)
+	}
+	defer card.end()
+	piv := &pivCard{t: card}
+	if err := piv.selectApp(); err != nil {
+		return fmt.Errorf("hardware key: %w", err)
+	}
+	if err := piv.verify(pin); err != nil {
+		return err
+	}
+	if fn == nil {
+		return nil
+	}
+	return fn(piv)
+}
+
+func (s *pivStore) verifyPIN(id *keyIdentity, pin string) error {
+	return s.session(id, pin, nil)
+}
+
+func (s *pivStore) sign(id *keyIdentity, req *signRequest, pin string) ([]byte, error) {
+	handle, ok := id.handle.(*pivHandle)
+	if !ok {
+		return nil, errors.New("hardware key: not a PIV identity")
+	}
+	input, err := pivSignInput(req, handle.alg, handle.size)
+	if err != nil {
+		return nil, err
+	}
+	var signature []byte
+	err = s.session(id, pin, func(piv *pivCard) error {
+		var err error
+		signature, err = piv.sign(handle.slot, handle.alg, input)
+		return err
+	})
+	return signature, err
+}
