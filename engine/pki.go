@@ -35,7 +35,10 @@ var (
 // handshake; uniray-ovpn passes those requests to the engine on its stdout
 // and reads the answers on its stdin (see follow):
 //
-//	pki-cert                                  -> pki-cert <certificate, DER in base64>
+//	pki-cert                                  -> pki-cert <certificate> [<CA> ...]
+//	                                             (DER in base64; the CAs are the
+//	                                             chain to send after it, see
+//	                                             supportingChain)
 //	pki-sign <algorithm> <hashalg> <saltlen> <data, base64>
 //	                                          -> pki-sig <signature, base64>
 //	either                                    -> pki-error <message>
@@ -262,6 +265,17 @@ type keyStore interface {
 	sign(id *keyIdentity, req *signRequest, pin string) ([]byte, error)
 }
 
+// caStore is a keyStore that also finds CA certificates by the key: on the
+// key itself (Linux: the PIV objects of its other slots) or in the
+// operating system's stores (macOS: the keychains and tokens; Windows: the
+// chain Windows builds from its stores). They may be the intermediate CA
+// that issued the key's certificate, which the server may not hold.
+type caStore interface {
+	// caCertificates returns the CA certificates found, in no order; none
+	// found is no error. It needs no PIN and no touch.
+	caCertificates(id *keyIdentity) ([]*x509.Certificate, error)
+}
+
 // newKeyStore is the platform's store (pki_<os>.go); tests replace it.
 var newKeyStore = platformKeyStore
 
@@ -271,8 +285,11 @@ type hardwareKey struct {
 	// The PIV slot the profile's pkcs11-id names, 0 for none.
 	slot byte
 	// The profile's CAs, to pick the certificate they issued when the key
-	// holds several.
+	// holds several, and to build the chain from.
 	cas []*x509.Certificate
+	// The profile has its own extra-certs: the chain the core sends.
+	extraCerts []*x509.Certificate
+	ownChain   bool
 
 	mu  sync.Mutex
 	pin string
@@ -280,6 +297,10 @@ type hardwareKey struct {
 	chosen *keyIdentity
 	// Why the key failed, for the user: it replaces the core's EPKI_ERROR.
 	failure string
+	// The chain found for a certificate (its DER), not to read the key
+	// for it again at each reconnect.
+	chainFor []byte
+	chain    []*x509.Certificate
 }
 
 func newHardwareKey(profile, pin string) (*hardwareKey, error) {
@@ -288,6 +309,7 @@ func newHardwareKey(profile, pin string) (*hardwareKey, error) {
 		return nil, err
 	}
 	key := &hardwareKey{store: store, pin: pin, cas: profileCAs(profile)}
+	key.extraCerts, key.ownChain = profileExtraCerts(profile)
 	if id := profilePKCS11ID(profile); id != "" {
 		if slot, ok := pkcs11IDSlot(id); ok {
 			key.slot = slot
@@ -354,7 +376,9 @@ func (k *hardwareKey) certificate() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	chosen, why := chooseIdentity(identities, k.cas)
+	// The profile's extra-certs name the intermediate too, when its <ca>
+	// has only the root.
+	chosen, why := chooseIdentity(identities, append(append([]*x509.Certificate{}, k.cas...), k.extraCerts...))
 	if chosen == nil {
 		return "", errors.New("hardware key: no certificate with a key on it; is the key plugged in?")
 	}
@@ -368,7 +392,129 @@ func (k *hardwareKey) certificate() (string, error) {
 	k.mu.Lock()
 	k.chosen = chosen
 	k.mu.Unlock()
-	return "pki-cert " + base64.StdEncoding.EncodeToString(chosen.cert.Raw), nil
+	reply := "pki-cert " + base64.StdEncoding.EncodeToString(chosen.cert.Raw)
+	for _, ca := range k.supportingChain(chosen) {
+		reply += " " + base64.StdEncoding.EncodeToString(ca.Raw)
+	}
+	return reply, nil
+}
+
+// supportingChain is the chain of CAs that the TLS Certificate message
+// carries after the key's certificate, so that a server that trusts only
+// the root takes it: the intermediate CA that issued it (zb-admin-dev-ca
+// for ZeBrains' admin keys) and any above it, without the root. The
+// sources, first found first used:
+//
+//   - the profile's own extra-certs: OpenVPN 3 sends those itself (and
+//     ignores a chain from External PKI then), so none is given here;
+//   - the profile's <ca>: OpenSSL builds the chain from the CAs it trusts
+//     by itself (no extra chain set), so none is given here either;
+//   - the CAs by the key (caStore): its other PIV slots, the system's
+//     stores. Then the whole chain is given, the profile's part included:
+//     a chain from External PKI turns OpenSSL's own off.
+//
+// None is given for a profile without a <ca> either: OpenVPN 3 would take
+// it as the CAs to check the server by.
+func (k *hardwareKey) supportingChain(id *keyIdentity) []*x509.Certificate {
+	switch {
+	case k.ownChain:
+		logf("Info", "%s: hardware key: chain: %s (the profile's extra-certs)", corpLabel, describeChain(k.extraCerts))
+		return nil
+	case len(k.cas) == 0:
+		return nil
+	}
+	chain, complete := chainOf(id.cert, k.cas)
+	if complete {
+		if len(chain) > 0 {
+			logf("Info", "%s: hardware key: chain: %s (the profile's CA)", corpLabel, describeChain(chain))
+		}
+		return nil
+	}
+	k.mu.Lock()
+	cached := bytes.Equal(k.chainFor, id.cert.Raw)
+	found := k.chain
+	k.mu.Unlock()
+	if !cached {
+		found = nil
+		if store, ok := k.store.(caStore); ok {
+			cas, err := store.caCertificates(id)
+			if err != nil {
+				logf("Warning", "%s: hardware key: looking for its CA: %v", corpLabel, err)
+			}
+			candidates := append(append([]*x509.Certificate{}, k.cas...), cas...)
+			if longer, _ := chainOf(id.cert, candidates); len(longer) > len(chain) {
+				found = longer
+			}
+		}
+		k.mu.Lock()
+		k.chainFor, k.chain = id.cert.Raw, found
+		k.mu.Unlock()
+	}
+	if len(found) > 0 {
+		logf("Info", "%s: hardware key: chain: %s (found by the key)", corpLabel, describeChain(found))
+		return found
+	}
+	if len(chain) > 0 {
+		logf("Info", "%s: hardware key: chain: %s (the profile's CA)", corpLabel, describeChain(chain))
+	} else if !selfSigned(id.cert) {
+		logf("Warning", "%s: hardware key: no chain: neither the profile nor the key has the CA that issued the certificate (%s); the server must hold it, or add it to the profile as <extra-certs>",
+			corpLabel, describeName(id.cert.Issuer.CommonName, id.cert.Issuer.String()))
+	}
+	return nil
+}
+
+// The longest chain looked for: a loop of CAs stops here.
+const maxChain = 8
+
+// chainOf follows `cert`'s issuers among `cas`: the intermediate CAs from
+// its issuer up, without the self-signed root; complete when it reaches
+// one (cert itself self-signed: an empty chain, complete).
+func chainOf(cert *x509.Certificate, cas []*x509.Certificate) (chain []*x509.Certificate, complete bool) {
+	current := cert
+	for len(chain) < maxChain {
+		if selfSigned(current) {
+			return chain, true
+		}
+		next := issuerOf(current, cas)
+		if next == nil || next.Equal(cert) {
+			return chain, false
+		}
+		if selfSigned(next) {
+			return chain, true
+		}
+		for _, have := range chain {
+			if have.Equal(next) {
+				return chain, false
+			}
+		}
+		chain = append(chain, next)
+		current = next
+	}
+	return chain, false
+}
+
+// issuerOf is the CA among `cas` whose key signed `cert`.
+func issuerOf(cert *x509.Certificate, cas []*x509.Certificate) *x509.Certificate {
+	for _, ca := range cas {
+		if bytes.Equal(ca.RawSubject, cert.RawIssuer) && cert.CheckSignatureFrom(ca) == nil {
+			return ca
+		}
+	}
+	return nil
+}
+
+// selfSigned: a root (or a self-signed certificate), signed by its own key.
+func selfSigned(cert *x509.Certificate) bool {
+	return bytes.Equal(cert.RawSubject, cert.RawIssuer) &&
+		cert.CheckSignature(cert.SignatureAlgorithm, cert.RawTBSCertificate, cert.Signature) == nil
+}
+
+func describeChain(chain []*x509.Certificate) string {
+	names := make([]string, len(chain))
+	for i, cert := range chain {
+		names[i] = describeName(cert.Subject.CommonName, cert.Subject.String())
+	}
+	return strings.Join(names, ", ")
 }
 
 func describeName(common, full string) string {
@@ -481,12 +627,26 @@ func issuedBy(cert *x509.Certificate, cas []*x509.Certificate) bool {
 
 // profileCAs reads the certificates of the profile's <ca> block.
 func profileCAs(profile string) []*x509.Certificate {
-	block, ok := inlineBlock(profile, "ca")
-	if !ok {
-		return nil
-	}
+	block, _ := inlineBlock(profile, "ca")
+	return pemCertificates(block)
+}
+
+// profileExtraCerts reads the profile's <extra-certs> block (the app
+// inlines an extra-certs file), and says whether it has extra-certs at
+// all: a file it names is the core's to read.
+func profileExtraCerts(profile string) ([]*x509.Certificate, bool) {
+	block, inline := inlineBlock(profile, "extra-certs")
+	directive := false
+	profileLines(profile, func(_, name string, _ bool) {
+		directive = directive || name == "extra-certs"
+	})
+	return pemCertificates(block), inline || directive
+}
+
+// pemCertificates parses the PEM certificates in `text`.
+func pemCertificates(text string) []*x509.Certificate {
 	var cas []*x509.Certificate
-	rest := []byte(block)
+	rest := []byte(text)
 	for {
 		var der *pem.Block
 		der, rest = pem.Decode(rest)

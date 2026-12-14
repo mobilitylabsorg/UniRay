@@ -166,6 +166,46 @@ func acquireKey(context *windows.CertContext) (windows.Handle, bool, error) {
 	return key, free, nil
 }
 
+// Chain building without the network: AIA and URL fetches off.
+const (
+	certChainCacheOnlyURLRetrieval = 0x80000000
+	certChainDisableAIA            = 0x00002000
+)
+
+// caCertificates asks Windows for the certificate's chain from its stores
+// (the user's and the machine's intermediate and root stores, the smart
+// card's propagated certificates): the intermediate CA, if someone
+// imported it, without fetching anything.
+func (s *cngStore) caCertificates(id *keyIdentity) ([]*x509.Certificate, error) {
+	handle, ok := id.handle.(*cngHandle)
+	if !ok {
+		return nil, nil
+	}
+	para := windows.CertChainPara{Size: uint32(unsafe.Sizeof(windows.CertChainPara{}))}
+	var chain *windows.CertChainContext
+	if err := windows.CertGetCertificateChain(0, handle.context, nil, 0, &para,
+		certChainCacheOnlyURLRetrieval|certChainDisableAIA, 0, &chain); err != nil {
+		return nil, fmt.Errorf("the certificate's chain: %w", err)
+	}
+	defer windows.CertFreeCertificateChain(chain)
+	if chain.ChainCount == 0 {
+		return nil, nil
+	}
+	simple := unsafe.Slice(chain.Chains, chain.ChainCount)[0]
+	var cas []*x509.Certificate
+	for i, element := range unsafe.Slice(simple.Elements, simple.NumElements) {
+		if i == 0 {
+			continue // the certificate itself
+		}
+		context := element.CertContext
+		der := unsafe.Slice(context.EncodedCert, context.Length)
+		if cert, err := x509.ParseCertificate(append([]byte(nil), der...)); err == nil && cert.IsCA {
+			cas = append(cas, cert)
+		}
+	}
+	return cas, nil
+}
+
 // The PIN goes with the signature on Windows.
 func (s *cngStore) verifyPIN(*keyIdentity, string) error { return nil }
 

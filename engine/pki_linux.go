@@ -3,8 +3,10 @@
 package main
 
 import (
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 )
@@ -117,6 +119,52 @@ func (s *pivStore) readerIdentities(client *pcscClient, reader string, slots []b
 		})
 	}
 	return found, nil
+}
+
+// caCertificates reads the CA certificates the key holds in its other
+// slots (9c, 9d, 9e, the retired 82..95): one may be the intermediate CA
+// that issued the login certificate, put there for a server that holds
+// only the root. GET DATA only: no PIN, no touch, nothing written.
+func (s *pivStore) caCertificates(id *keyIdentity) ([]*x509.Certificate, error) {
+	handle, ok := id.handle.(*pivHandle)
+	if !ok {
+		return nil, nil
+	}
+	client, err := pcscDial(s.socket)
+	if err != nil {
+		return nil, err
+	}
+	defer client.close()
+	card, err := connectShared(client, handle.reader)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", handle.reader, err)
+	}
+	defer card.disconnect()
+	if err := card.begin(); err != nil {
+		return nil, err
+	}
+	defer card.end()
+	piv := &pivCard{t: card}
+	if err := piv.selectApp(); err != nil {
+		return nil, err
+	}
+	slots := make([]int, 0, len(pivCertObjects))
+	for slot := range pivCertObjects {
+		if slot != handle.slot {
+			slots = append(slots, int(slot))
+		}
+	}
+	sort.Ints(slots)
+	var cas []*x509.Certificate
+	for _, slot := range slots {
+		cert, err := piv.certificate(byte(slot))
+		if err != nil || !cert.IsCA {
+			continue
+		}
+		logf("Info", "%s: hardware key: CA %s in PIV slot %02x", corpLabel, describeName(cert.Subject.CommonName, cert.Subject.String()), slot)
+		cas = append(cas, cert)
+	}
+	return cas, nil
 }
 
 // errKeyBusy: another program has the reader to itself. GnuPG's scdaemon

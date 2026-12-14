@@ -71,6 +71,51 @@ static int uniray_identities(const char *pin, uniray_identity *out, int max) {
 	}
 }
 
+// uniray_ca_certificates: the CAs that may have issued `der`: the chain
+// macOS builds for it from the keychains (nothing fetched from the
+// network) and the certificates on the tokens. Up to `max` of them in out,
+// the caller releases them; returns how many.
+static int uniray_ca_certificates(const void *der, long length, CFDataRef *out, int max) {
+	@autoreleasepool {
+		int count = 0;
+		CFDataRef data = CFDataCreate(NULL, der, length);
+		SecCertificateRef leaf = SecCertificateCreateWithData(NULL, data);
+		CFRelease(data);
+		if (leaf != NULL) {
+			SecPolicyRef policy = SecPolicyCreateBasicX509();
+			SecTrustRef trust = NULL;
+			if (SecTrustCreateWithCertificates(leaf, policy, &trust) == errSecSuccess) {
+				SecTrustSetNetworkFetchAllowed(trust, false);
+				// Untrusted is fine: the chain is built all the same.
+				SecTrustEvaluateWithError(trust, NULL);
+				CFIndex total = SecTrustGetCertificateCount(trust);
+				for (CFIndex i = 1; i < total && count < max; i++) {
+					SecCertificateRef cert = SecTrustGetCertificateAtIndex(trust, i);
+					if (cert != NULL) out[count++] = SecCertificateCopyData(cert);
+				}
+				CFRelease(trust);
+			}
+			CFRelease(policy);
+			CFRelease(leaf);
+		}
+		NSMutableDictionary *query = [NSMutableDictionary dictionary];
+		query[(id)kSecClass] = (id)kSecClassCertificate;
+		query[(id)kSecAttrAccessGroup] = (id)kSecAttrAccessGroupToken;
+		query[(id)kSecReturnData] = @YES;
+		query[(id)kSecMatchLimit] = (id)kSecMatchLimitAll;
+		CFTypeRef result = NULL;
+		if (SecItemCopyMatching((CFDictionaryRef)query, &result) == errSecSuccess) {
+			NSArray *items = CFGetTypeID(result) == CFArrayGetTypeID() ? (NSArray *)result : @[ (id)result ];
+			for (id item in items) {
+				if (count >= max) break;
+				out[count++] = (CFDataRef)CFRetain((CFTypeRef)item);
+			}
+			CFRelease(result);
+		}
+		return count;
+	}
+}
+
 // The algorithms Go asks for (pki_darwin.go).
 enum {
 	UNIRAY_ECDSA = 1,
@@ -215,6 +260,24 @@ func (s *tokenStore) identities(slot byte) ([]*keyIdentity, error) {
 		return nil, errors.New("hardware key: not found; plug it in (macOS sees no token certificate)")
 	}
 	return found, nil
+}
+
+// caCertificates: the CAs macOS finds for the certificate (the chain from
+// its keychains, the tokens' certificates), for the intermediate CA a
+// server may not hold.
+func (s *tokenStore) caCertificates(id *keyIdentity) ([]*x509.Certificate, error) {
+	raw := id.cert.Raw
+	out := make([]C.CFDataRef, 64)
+	count := C.uniray_ca_certificates(unsafe.Pointer(&raw[0]), C.long(len(raw)), &out[0], C.int(len(out)))
+	var cas []*x509.Certificate
+	for _, data := range out[:count] {
+		der := C.GoBytes(unsafe.Pointer(C.CFDataGetBytePtr(data)), C.int(C.CFDataGetLength(data)))
+		C.CFRelease(C.CFTypeRef(data))
+		if cert, err := x509.ParseCertificate(der); err == nil && cert.IsCA {
+			cas = append(cas, cert)
+		}
+	}
+	return cas, nil
 }
 
 // The PIN goes with the signature on macOS.

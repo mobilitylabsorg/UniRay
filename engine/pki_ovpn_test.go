@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -56,68 +57,13 @@ func TestOVPNExternalPKIWithTheRealCore(t *testing.T) {
 		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			dir := t.TempDir()
-			rootKey, interKey := ecKey(t), ecKey(t)
-			root := testCert(t, "test-root-ca", rootKey, nil, nil, true)
-			inter := testCert(t, "test-admin-ca", interKey, root, rootKey, true)
-			serverKey := ecKey(t)
-			serverCert := serverCertificate(t, serverKey, inter, interKey)
-			userKey := c.key(t)
-			user := testCert(t, "kirill", userKey, inter, interKey, false)
-
-			pemOf := func(cert *x509.Certificate) string {
-				return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}))
-			}
-			keyDER, _ := x509.MarshalPKCS8PrivateKey(serverKey)
-			write := func(name, content string) string {
-				path := filepath.Join(dir, name)
-				if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-					t.Fatal(err)
-				}
-				return path
-			}
-			ca := write("ca.pem", pemOf(root)+pemOf(inter))
-			certFile := write("server.pem", pemOf(serverCert))
-			keyFile := write("server.key", string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})))
-			port := freeUDPPort(t)
-
-			var serverLog bytes.Buffer
-			cmd := exec.Command(server, "--dev", "tun", "--disable-dco", "--server", "10.99.0.0", "255.255.255.0",
-				"--topology", "subnet", "--proto", "udp", "--port", fmt.Sprint(port), "--local", "127.0.0.1",
-				"--ca", ca, "--cert", certFile, "--key", keyFile, "--dh", "none", "--verb", "4",
-				"--push", "route 10.98.0.0 255.255.255.0", "--keepalive", "10", "60")
-			cmd.Stdout, cmd.Stderr = &serverLog, &serverLog
-			if err := cmd.Start(); err != nil {
-				t.Fatal(err)
-			}
-			defer func() {
-				cmd.Process.Kill()
-				cmd.Wait()
-				if t.Failed() {
-					t.Logf("server log:\n%s", serverLog.String())
-				}
-			}()
-
-			profile := fmt.Sprintf("client\ndev tun\nproto udp\nremote 127.0.0.1 %d\nnobind\nremote-cert-tls server\n"+
-				"pkcs11-providers /usr/lib/opensc-pkcs11.so\npkcs11-id 'piv_II/PKCS\\x2315\\x20emulated/0/x/01'\n<ca>\n%s</ca>\n", port, pemOf(root))
-			id := &keyIdentity{cert: user, where: "software", touch: true}
-			store := &softStore{fakeStore{ids: []*keyIdentity{id}, keys: map[*keyIdentity]crypto.Signer{id: userKey}, pin: "123456", tries: 3}}
-			withFakeStore(t, store)
-			upstream, err := startOVPN(&OVPNConfig{Binary: binary, Profile: profile, HardwareKey: true, PIN: "123456"}, dir)
+			pki := newTestPKI(t, c.key(t))
+			id := &keyIdentity{cert: pki.user, where: "software", touch: true}
+			store := &softStore{fakeStore{ids: []*keyIdentity{id}, keys: map[*keyIdentity]crypto.Signer{id: pki.userKey}, pin: "123456", tries: 3}}
+			// The server holds the intermediate itself.
+			log, err := pki.login(t, binary, server, store, pemOf(pki.root, pki.inter), pemOf(pki.serverCA, pki.root), "")
 			if err != nil {
-				t.Fatal(err)
-			}
-			defer upstream.Close()
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-			if _, err := upstream.(*ovpnUpstream).net(ctx); err != nil {
-				t.Fatalf("the tunnel is not up: %v", err)
-			}
-			upstream.(*ovpnUpstream).mu.Lock()
-			settings := upstream.(*ovpnUpstream).stack.settings
-			upstream.(*ovpnUpstream).mu.Unlock()
-			if len(settings.Addresses) == 0 || !strings.HasPrefix(settings.Addresses[0].String(), "10.99.0.") {
-				t.Fatalf("settings %+v", settings)
+				t.Fatalf("%v\nserver log:\n%s", err, log)
 			}
 			store.mu.Lock()
 			defer store.mu.Unlock()
@@ -129,6 +75,150 @@ func TestOVPNExternalPKIWithTheRealCore(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The server trusts the root only: the core must send the intermediate
+// CA in the TLS Certificate message after the key's certificate, from the
+// profile's <extra-certs>, from its <ca> (OpenSSL's own chain) or found by
+// the key (pki-cert's chain); with none of them the server refuses.
+func TestOVPNExternalPKIChainWithTheRealCore(t *testing.T) {
+	binary := os.Getenv("UNIRAY_OVPN_BIN")
+	if binary == "" {
+		t.Skip("UNIRAY_OVPN_BIN is not set")
+	}
+	server, err := exec.LookPath("openvpn")
+	if err != nil {
+		t.Skip("no openvpn here")
+	}
+	pki := newTestPKI(t, ecKey(t))
+	for _, c := range []struct {
+		name, ca, extra string
+		onKey           []*x509.Certificate
+		ok              bool
+	}{
+		{"the profile's extra-certs", pemOf(pki.serverCA, pki.root), pemOf(pki.inter), nil, true},
+		{"the profile's ca", pemOf(pki.serverCA, pki.root, pki.inter), "", nil, true},
+		{"on the key", pemOf(pki.serverCA, pki.root), "", []*x509.Certificate{pki.inter}, true},
+		{"the profile's extra-certs before the key's", pemOf(pki.serverCA, pki.root), pemOf(pki.inter), []*x509.Certificate{pki.root}, true},
+		{"nowhere", pemOf(pki.serverCA, pki.root), "", nil, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			id := &keyIdentity{cert: pki.user, where: "software", touch: true}
+			store := &chainStore{fakeStore: &fakeStore{ids: []*keyIdentity{id}, keys: map[*keyIdentity]crypto.Signer{id: pki.userKey}, pin: "123456", tries: 3}, cas: c.onKey}
+			log, err := pki.login(t, binary, server, store, pemOf(pki.root), c.ca, c.extra)
+			if !c.ok {
+				if err == nil {
+					t.Fatal("the server took the certificate without its chain")
+				}
+				if !strings.Contains(log, "VERIFY ERROR: depth=0") {
+					t.Fatalf("not refused for the chain: %v\nserver log:\n%s", err, log)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("%v\nserver log:\n%s", err, log)
+			}
+			// The server checked the intermediate the client sent.
+			if !strings.Contains(log, "VERIFY OK: depth=1, CN=test-admin-ca") {
+				t.Fatalf("the server saw no chain:\n%s", log)
+			}
+		})
+	}
+}
+
+// testPKI: a root, the intermediate that issued the user's certificate,
+// and the server's own CA.
+type testPKI struct {
+	root, inter, user, serverCA, serverCert *x509.Certificate
+	userKey, serverKey                      crypto.Signer
+}
+
+func newTestPKI(t *testing.T, userKey crypto.Signer) *testPKI {
+	rootKey, interKey, serverCAKey := ecKey(t), ecKey(t), ecKey(t)
+	p := &testPKI{userKey: userKey, serverKey: ecKey(t)}
+	p.root = testCert(t, "test-root-ca", rootKey, nil, nil, true)
+	p.inter = testCert(t, "test-admin-ca", interKey, p.root, rootKey, true)
+	p.user = testCert(t, "kirill", userKey, p.inter, interKey, false)
+	p.serverCA = testCert(t, "test-server-ca", serverCAKey, nil, nil, true)
+	p.serverCert = serverCertificate(t, p.serverKey, p.serverCA, serverCAKey)
+	return p
+}
+
+// login brings up an OpenVPN 2 server that trusts `serverCAs` for clients,
+// and logs the engine in to it with the key in `store`, the profile with
+// `ca` and `extra` (extra-certs, if any). It returns the server's log.
+func (p *testPKI) login(t *testing.T, binary, server string, store keyStore, serverCAs, ca, extra string) (string, error) {
+	t.Helper()
+	dir := t.TempDir()
+	keyDER, _ := x509.MarshalPKCS8PrivateKey(p.serverKey)
+	write := func(name, content string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	caFile := write("ca.pem", serverCAs)
+	certFile := write("server.pem", pemOf(p.serverCert))
+	keyFile := write("server.key", string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})))
+	port := freeUDPPort(t)
+
+	var serverLog syncBuffer
+	cmd := exec.Command(server, "--dev", "tun", "--disable-dco", "--server", "10.99.0.0", "255.255.255.0",
+		"--topology", "subnet", "--proto", "udp", "--port", fmt.Sprint(port), "--local", "127.0.0.1",
+		"--ca", caFile, "--cert", certFile, "--key", keyFile, "--dh", "none", "--verb", "4",
+		"--push", "route 10.98.0.0 255.255.255.0", "--keepalive", "10", "60")
+	cmd.Stdout, cmd.Stderr = &serverLog, &serverLog
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cmd.Process.Kill()
+		cmd.Wait()
+	}()
+
+	profile := fmt.Sprintf("client\ndev tun\nproto udp\nremote 127.0.0.1 %d\nnobind\nremote-cert-tls server\n"+
+		"pkcs11-providers /usr/lib/opensc-pkcs11.so\npkcs11-id 'piv_II/PKCS\\x2315\\x20emulated/0/x/01'\n<ca>\n%s</ca>\n", port, ca)
+	if extra != "" {
+		profile += "<extra-certs>\n" + extra + "</extra-certs>\n"
+	}
+	withFakeStore(t, store)
+	upstream, err := startOVPN(&OVPNConfig{Binary: binary, Profile: profile, HardwareKey: true, PIN: "123456"}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if _, err := upstream.(*ovpnUpstream).net(ctx); err != nil {
+		return serverLog.String(), fmt.Errorf("the tunnel is not up: %w", err)
+	}
+	upstream.(*ovpnUpstream).mu.Lock()
+	settings := upstream.(*ovpnUpstream).stack.settings
+	upstream.(*ovpnUpstream).mu.Unlock()
+	if len(settings.Addresses) == 0 || !strings.HasPrefix(settings.Addresses[0].String(), "10.99.0.") {
+		return serverLog.String(), fmt.Errorf("settings %+v", settings)
+	}
+	return serverLog.String(), nil
+}
+
+// syncBuffer is a bytes.Buffer the server's output goes to while the test
+// reads it.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(data []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(data)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 // softStore signs RSA-PSS too, which TLS 1.3 asks of an RSA key.

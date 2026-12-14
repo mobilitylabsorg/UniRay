@@ -4,6 +4,7 @@ package main
 
 import (
 	"crypto/ecdsa"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/pem"
 	"errors"
@@ -249,16 +250,45 @@ func TestPIVStoreOverPCSC(t *testing.T) {
 	}
 }
 
+// The CAs on the key: the intermediate in a retired slot is found, the
+// other slots' end-entity certificates and the login slot are not CAs.
+func TestPIVStoreFindsTheCAOnTheKey(t *testing.T) {
+	server, path := startFakePCSCD(t, 6, true)
+	rootKey, interKey, key := ecKey(t), ecKey(t), ecKey(t)
+	root := testCert(t, "zb-root-ca", rootKey, nil, nil, true)
+	inter := testCert(t, "zb-admin-dev-ca", interKey, root, rootKey, true)
+	leaf := testCert(t, "kirill", key, inter, interKey, false)
+	server.card.certs[0x9A], server.card.keys[0x9A] = leaf.Raw, key
+	server.card.certs[0x9C] = testCert(t, "signing", ecKey(t), inter, interKey, false).Raw
+	server.card.certs[0x82] = inter.Raw
+	store := &pivStore{socket: path}
+	ids, err := store.identities(0x9A)
+	if err != nil || len(ids) != 1 {
+		t.Fatalf("identities: %v", err)
+	}
+	cas, err := store.caCertificates(ids[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cas) != 1 || !cas[0].Equal(inter) {
+		t.Fatalf("CAs on the key: %q", describeChain(cas))
+	}
+	if chain, _ := chainOf(leaf, append([]*x509.Certificate{root}, cas...)); describeChain(chain) != "zb-admin-dev-ca" {
+		t.Fatalf("chain: %q", describeChain(chain))
+	}
+}
+
 // A pcscd with a fake YubiKey for trying engine/e2e/ovpn_hardware_key.sh
 // without a real key: it serves on UNIRAY_FAKE_PCSCD (a socket path) and
 // writes the CAs that issued the card's certificate to UNIRAY_FAKE_PCSCD_CA,
 // then serves until that file is removed (or five minutes). The PIN is
-// 123456.
+// 123456. With UNIRAY_FAKE_PCSCD_CA_ON_KEY=1 the card holds the
+// intermediate CA too, in the retired slot 82 (for --chain key).
 //
 //	UNIRAY_FAKE_PCSCD=/tmp/fake.comm UNIRAY_FAKE_PCSCD_CA=/tmp/fake-ca.pem \
 //	  go test -run ServeFakePCSCD -timeout 6m . &
 //	PCSCLITE_CSOCK_NAME=/tmp/fake.comm CLIENT_CAS=/tmp/fake-ca.pem \
-//	  bash e2e/ovpn_hardware_key.sh
+//	  bash e2e/ovpn_hardware_key.sh [--chain profile|key|server]
 func TestServeFakePCSCD(t *testing.T) {
 	path, caFile := os.Getenv("UNIRAY_FAKE_PCSCD"), os.Getenv("UNIRAY_FAKE_PCSCD_CA")
 	if path == "" || caFile == "" {
@@ -281,6 +311,9 @@ func TestServeFakePCSCD(t *testing.T) {
 	server := &fakePCSCD{t: t, minor: 6, backward: true, reader: "Yubico YubiKey OTP+FIDO+CCID 00 00", card: newFakePIV()}
 	server.card.certs[0x9A], server.card.keys[0x9A] = user.Raw, key
 	server.card.touch[0x9A] = byte(pivTouchAlways)
+	if os.Getenv("UNIRAY_FAKE_PCSCD_CA_ON_KEY") == "1" {
+		server.card.certs[0x82] = inter.Raw
+	}
 	go server.serve(listener)
 	deadline := time.Now().Add(5 * time.Minute)
 	for time.Now().Before(deadline) {

@@ -38,7 +38,9 @@
 //     challenge <cookie>   reconnect with this CRV1 cookie on stdin
 //     reconnecting
 //     pki-cert             External PKI: the engine answers on stdin
-//                          "pki-cert <DER, base64>" or "pki-error <message>"
+//                          "pki-cert <DER, base64> [<CA DER, base64> ...]"
+//                          (the certificate and the chain to send after it)
+//                          or "pki-error <message>"
 //     pki-sign <algorithm> <hashalg|-> <saltlen|-> <data, base64>
 //                          answered "pki-sig <base64>" or "pki-error <message>"
 //                          (ExternalPKISignRequest: for ECDSA the signature
@@ -478,15 +480,28 @@ class Client : public ClientAPI::OpenVPNClient
     void external_pki_cert_request(ClientAPI::ExternalPKICertRequest &req) override
     {
         const std::string reply = ask_engine("pki-cert");
-        std::string der;
-        if (!pki_answer(reply, "pki-cert ", der, req))
+        std::string certs;
+        if (!pki_answer(reply, "pki-cert ", certs, req))
             return;
-        // The core takes PEM.
-        std::string pem = "-----BEGIN CERTIFICATE-----\n";
-        for (size_t at = 0; at < der.size(); at += 64)
-            pem += der.substr(at, 64) + "\n";
-        pem += "-----END CERTIFICATE-----\n";
-        req.cert = pem;
+        // The certificate, then the CAs to send after it (the intermediate
+        // the server may not hold): base64 DER each, space-separated. The
+        // core takes PEM; it sends the chain as extra-certs, unless the
+        // profile has its own.
+        std::istringstream fields(certs);
+        std::string der;
+        bool leaf = true;
+        while (fields >> der)
+        {
+            std::string pem = "-----BEGIN CERTIFICATE-----\n";
+            for (size_t at = 0; at < der.size(); at += 64)
+                pem += der.substr(at, 64) + "\n";
+            pem += "-----END CERTIFICATE-----\n";
+            if (leaf)
+                req.cert = pem;
+            else
+                req.supportingChain += pem;
+            leaf = false;
+        }
     }
 
     void external_pki_sign_request(ClientAPI::ExternalPKISignRequest &req) override
