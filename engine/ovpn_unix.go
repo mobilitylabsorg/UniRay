@@ -44,6 +44,15 @@ func openPackets() (*ovpnChannel, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Room for a burst of packets each way. macOS gives a datagram socket
+	// 4 KiB (net.local.dgram.recvspace): two full-size packets, after which
+	// a write fails with ENOBUFS and the packet is lost - a few hundred KB/s
+	// through the tunnel. The buffers belong to the socket, so the child's
+	// end keeps them.
+	for _, fd := range fds {
+		_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, packetSocketBuffer)
+		_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, packetSocketBuffer)
+	}
 	ours, theirs := os.NewFile(uintptr(fds[0]), "ovpn-packets"), os.NewFile(uintptr(fds[1]), "ovpn-packets-child")
 	conn, err := net.FileConn(ours)
 	ours.Close()

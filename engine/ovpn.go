@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
@@ -418,19 +419,77 @@ func toServer(device tun.Device, packets ovpnPackets) {
 		bufs[i] = make([]byte, 65535)
 	}
 	sizes := make([]int, batch)
+	var drops packetDrops
 	for {
 		n, err := device.Read(bufs, sizes, 0)
 		if err != nil {
 			return
 		}
 		for i := 0; i < n; i++ {
-			if _, err := packets.Write(bufs[i][:sizes[i]]); err != nil {
+			if err := writePacket(packets, bufs[i][:sizes[i]]); err != nil {
 				if errors.Is(err, net.ErrClosed) {
 					return
 				}
-				// Else a full buffer: the packet is dropped, as a TUN would.
+				drops.add(err)
 			}
 		}
+	}
+}
+
+const (
+	// The packet socket's buffers each way (see openPackets).
+	packetSocketBuffer = 4 << 20
+	// How long a packet may wait for room in a full packet socket before it
+	// is dropped: long enough for the child to catch up, so that a burst
+	// slows the stack's TCP down instead of being lost; short enough that a
+	// child that stopped reading cannot hold the stack up.
+	packetWriteWait = 20 * time.Millisecond
+	packetRetryMin  = 50 * time.Microsecond
+	packetRetryMax  = 2 * time.Millisecond
+)
+
+// writePacket writes one packet, waiting up to packetWriteWait while the
+// socket is full. macOS answers a full datagram socket with ENOBUFS at once
+// (Go's poller only waits on EAGAIN), and every such packet would be lost:
+// for a TCP flow through the tunnel, a retransmission and a slower window.
+func writePacket(packets ovpnPackets, packet []byte) error {
+	var deadline time.Time
+	retry := packetRetryMin
+	for {
+		_, err := packets.Write(packet)
+		if err == nil || !socketFull(err) {
+			return err
+		}
+		now := time.Now()
+		if deadline.IsZero() {
+			deadline = now.Add(packetWriteWait)
+		} else if now.After(deadline) {
+			return err
+		}
+		time.Sleep(retry)
+		retry = min(retry*2, packetRetryMax)
+	}
+}
+
+func socketFull(err error) bool {
+	return errors.Is(err, syscall.ENOBUFS) || errors.Is(err, syscall.EAGAIN)
+}
+
+// packetDrops counts packets the packet socket did not take, and says so
+// at most every packetDropReport, not once per packet.
+type packetDrops struct {
+	count    int
+	reported time.Time
+}
+
+const packetDropReport = 10 * time.Second
+
+func (d *packetDrops) add(err error) {
+	d.count++
+	if now := time.Now(); now.Sub(d.reported) >= packetDropReport {
+		logf("Warning", "%s: %d packet(s) to the tunnel dropped: %v", corpLabel, d.count, err)
+		d.count = 0
+		d.reported = now
 	}
 }
 

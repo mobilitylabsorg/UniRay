@@ -44,8 +44,8 @@ func openPackets() (*ovpnChannel, error) {
 		conn.Close()
 		return nil, err
 	}
-	_ = conn.SetReadBuffer(4 << 20)
-	_ = conn.SetWriteBuffer(4 << 20)
+	_ = conn.SetReadBuffer(packetSocketBuffer)
+	_ = conn.SetWriteBuffer(packetSocketBuffer)
 	token := randomHex(16)
 	port := conn.LocalAddr().(*net.UDPAddr).Port
 	return &ovpnChannel{
