@@ -646,10 +646,10 @@ index d9bc211..580558a 100644
          debug!(
              "Resolved gateway address: {}, acquired internal address: {}",
 diff --git a/crates/snxcore/src/tunnel/ipsec/imp/tun.rs b/crates/snxcore/src/tunnel/ipsec/imp/tun.rs
-index 2af3651..4892cb1 100644
+index 2af3651..c40f72f 100644
 --- a/crates/snxcore/src/tunnel/ipsec/imp/tun.rs
 +++ b/crates/snxcore/src/tunnel/ipsec/imp/tun.rs
-@@ -44,6 +44,77 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(120);
+@@ -44,6 +44,104 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(120);
  pub type PacketSender = Sender<Bytes>;
  pub type PacketReceiver = Receiver<Bytes>;
  
@@ -668,7 +668,24 @@ index 2af3651..4892cb1 100644
 +        match self {
 +            PacketDevice::Tun(d) => d.send(buf).await,
 +            #[cfg(unix)]
-+            PacketDevice::Sock(s) => s.send(buf).await,
++            PacketDevice::Sock(s) => {
++                // macOS answers a full datagram socket with ENOBUFS at once
++                // (tokio only waits on EAGAIN): wait a little for the engine
++                // to make room rather than lose the packet, but not so long
++                // that an engine which stopped reading holds the tunnel up.
++                let started = std::time::Instant::now();
++                loop {
++                    match s.send(buf).await {
++                        Err(e)
++                            if e.raw_os_error() == Some(libc::ENOBUFS)
++                                && started.elapsed() < ENGINE_SEND_WAIT =>
++                        {
++                            tokio::time::sleep(Duration::from_millis(1)).await;
++                        }
++                        result => break result,
++                    }
++                }
++            }
 +            PacketDevice::Udp(s) => s.send(buf).await,
 +        }
 +    }
@@ -681,6 +698,16 @@ index 2af3651..4892cb1 100644
 +        }
 +    }
 +}
++
++/// UNIRAY: how long a packet may wait for room in the engine's packet socket.
++#[cfg(unix)]
++const ENGINE_SEND_WAIT: Duration = Duration::from_millis(20);
++/// UNIRAY: the engine's packet socket buffers each way; a datagram socket on
++/// macOS otherwise holds 4 KiB, two packets.
++#[cfg(unix)]
++const ENGINE_SOCKET_BUFFER: libc::c_int = 4 << 20;
++/// UNIRAY: packets the device did not take are reported at most this often.
++const DEVICE_DROP_REPORT: Duration = Duration::from_secs(10);
 +
 +/// UNIRAY: in engine mode no socket of this host reaches the tunnel, so the
 +/// keepalive and the SCV report go in as whole IPv4/UDP packets from the
@@ -727,7 +754,7 @@ index 2af3651..4892cb1 100644
  pub(crate) struct TunIPsecTunnel {
      params: Arc<TunnelParams>,
      session: Arc<TunnelSession>,
-@@ -79,8 +150,7 @@ impl TunIPsecTunnel {
+@@ -79,8 +177,7 @@ impl TunIPsecTunnel {
              _ => EspEncapType::None,
          };
  
@@ -737,7 +764,7 @@ index 2af3651..4892cb1 100644
  
          let internal_gateway_address = params
              .use_internal_gateway_ip
-@@ -207,6 +277,54 @@ impl TunIPsecTunnel {
+@@ -207,6 +304,74 @@ impl TunIPsecTunnel {
          Ok(())
      }
  
@@ -781,6 +808,26 @@ index 2af3651..4892cb1 100644
 +            // which nothing else in it owns.
 +            #[allow(unsafe_code)]
 +            let std_sock = unsafe { std::os::unix::net::UnixDatagram::from_raw_fd(fd) };
++            {
++                use std::os::fd::AsRawFd;
++                let size = ENGINE_SOCKET_BUFFER;
++                for option in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
++                    // SAFETY: a valid socket and a c_int option value of its size.
++                    #[allow(unsafe_code)]
++                    let rc = unsafe {
++                        libc::setsockopt(
++                            std_sock.as_raw_fd(),
++                            libc::SOL_SOCKET,
++                            option,
++                            (&size as *const libc::c_int).cast(),
++                            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
++                        )
++                    };
++                    if rc != 0 {
++                        warn!("Packet socket buffer: {}", std::io::Error::last_os_error());
++                    }
++                }
++            }
 +            std_sock.set_nonblocking(true)?;
 +            let sock = tokio::net::UnixDatagram::from_std(std_sock)?;
 +            self.report_settings(session);
@@ -792,7 +839,7 @@ index 2af3651..4892cb1 100644
      pub(super) async fn run(
          &mut self,
          mut command_receiver: tokio::sync::mpsc::Receiver<TunnelCommand>,
-@@ -229,9 +347,6 @@ impl TunIPsecTunnel {
+@@ -229,9 +394,6 @@ impl TunIPsecTunnel {
              .with_context(|| tr!("error-no-ipsec-session"))?
              .clone();
  
@@ -802,7 +849,7 @@ index 2af3651..4892cb1 100644
          let nat = session.physical_address.then(|| {
              let excluded = self
                  .subnets
-@@ -243,44 +358,55 @@ impl TunIPsecTunnel {
+@@ -243,44 +405,55 @@ impl TunIPsecTunnel {
              StaticNat::new(placeholder_address(session.address, &excluded), session.address)
          });
  
@@ -890,7 +937,7 @@ index 2af3651..4892cb1 100644
  
          let mut snx_receiver = self.receiver.take().context("No receiver")?;
  
-@@ -319,6 +445,16 @@ impl TunIPsecTunnel {
+@@ -319,7 +492,19 @@ impl TunIPsecTunnel {
  
          let esp_codec = esp_codec_in.clone();
  
@@ -905,12 +952,16 @@ index 2af3651..4892cb1 100644
 +        let answered = keepalive_answered.clone();
 +
          tokio::spawn(async move {
++            let mut drops: u64 = 0;
++            let mut drops_reported: Option<std::time::Instant> = None;
              while let Some(item) = snx_receiver.next().await {
                  let codec = esp_codec.clone();
-@@ -327,6 +463,13 @@ impl TunIPsecTunnel {
+                 let result =
+@@ -327,7 +512,14 @@ impl TunIPsecTunnel {
  
                  match result.await {
                      Ok(Ok(packet)) => {
+-                        let _ = match nat {
 +                        if let Some(gateway) = engine_keepalive
 +                            && is_engine_keepalive_reply(&packet, gateway)
 +                        {
@@ -918,10 +969,28 @@ index 2af3651..4892cb1 100644
 +                            *answered.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
 +                            continue;
 +                        }
-                         let _ = match nat {
++                        let sent = match nat {
                              Some(nat) => {
                                  let mut packet = packet
-@@ -433,14 +576,10 @@ impl TunIPsecTunnel {
+                                     .try_into_mut()
+@@ -337,6 +529,16 @@ impl TunIPsecTunnel {
+                             }
+                             None => tun_sender.send(&packet).await,
+                         };
++                        // UNIRAY: count what the device did not take, and say so
++                        // now and then rather than per packet or never.
++                        if let Err(e) = sent {
++                            drops += 1;
++                            if drops_reported.is_none_or(|at| at.elapsed() >= DEVICE_DROP_REPORT) {
++                                warn!("{} packet(s) from the tunnel dropped: {}", drops, e);
++                                drops = 0;
++                                drops_reported = Some(std::time::Instant::now());
++                            }
++                        }
+                     }
+                     Ok(Err(e)) => {
+                         error!("Failed to decode packet: {}", e);
+@@ -433,14 +635,10 @@ impl TunIPsecTunnel {
          };
          pin_mut!(command_fut);
  
@@ -937,7 +1006,7 @@ index 2af3651..4892cb1 100644
                  Arc::new(AtomicBool::new(false))
              } else {
                  ready.clone()
-@@ -452,17 +591,67 @@ impl TunIPsecTunnel {
+@@ -452,17 +650,67 @@ impl TunIPsecTunnel {
          let ka_run = keepalive_runner.run();
          pin_mut!(ka_run);
  

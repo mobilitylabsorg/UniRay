@@ -66,6 +66,7 @@
 #include <string>
 #include <thread>
 #if !defined(_WIN32)
+#include <sys/socket.h>
 #include <unistd.h>
 #endif
 
@@ -365,6 +366,12 @@ class Client : public ClientAPI::OpenVPNClient
 #if defined(_WIN32)
         return 0; // PacketTun has the socket
 #else
+        // Room for a burst each way. The engine sets the same on its socket,
+        // which this end shares; a datagram socket on macOS otherwise holds
+        // 4 KiB, two packets, and a write past that fails with ENOBUFS.
+        const int size = 4 << 20;
+        ::setsockopt(packet_fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
+        ::setsockopt(packet_fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
         return ::dup(packet_fd);
 #endif
     }
@@ -430,6 +437,23 @@ class Client : public ClientAPI::OpenVPNClient
 
     void log(const ClientAPI::LogInfo &info) override
     {
+        // The core reports each packet the packet socket did not take: a
+        // count every few seconds, not a line per packet.
+        if (info.text.rfind("TUN write", 0) == 0)
+        {
+            std::lock_guard<std::mutex> lock(tun_write_mutex);
+            ++tun_write_errors;
+            const auto now = std::chrono::steady_clock::now();
+            if (now - tun_write_reported < std::chrono::seconds(10))
+                return;
+            std::string text = info.text;
+            while (!text.empty() && text.back() == '\n')
+                text.pop_back();
+            std::cerr << "ovpn: " << text << " (" << tun_write_errors << " packet(s) since the last report)" << std::endl;
+            tun_write_errors = 0;
+            tun_write_reported = now;
+            return;
+        }
         std::cerr << "ovpn: " << info.text;
         if (info.text.empty() || info.text.back() != '\n')
             std::cerr << std::endl;
@@ -462,6 +486,9 @@ class Client : public ClientAPI::OpenVPNClient
     TunBuilderClient::ClientConfig::Ptr packet_factory;
 #endif
     int packet_fd;
+    std::mutex tun_write_mutex;
+    unsigned long tun_write_errors = 0;
+    std::chrono::steady_clock::time_point tun_write_reported;
     unsigned short packet_port;
     std::string token;
     TunBuilderCapture::Ptr capture;
