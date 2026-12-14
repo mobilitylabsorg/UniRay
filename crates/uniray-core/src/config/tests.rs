@@ -672,6 +672,21 @@ fn sniffing_keeps_the_engine_servers_address() {
 }
 
 #[test]
+fn sniffing_only_picks_the_route() {
+    // A sniffed name must not replace the address the app connected to: an
+    // RTSP `OPTIONS` (an HTTP method to the sniffer) carries an unrelated
+    // `Host`, and the connection would go there instead of the LAN host.
+    let server = parse_link(VLESS).unwrap();
+    let runtime = Runtime { tun: Some(Tun::Managed { name: "utun9".into(), ipv6: false }), ..proxy_runtime() };
+    let config = build(&server, &Settings::default(), &runtime).unwrap().config;
+    let inbounds = config["inbounds"].as_array().unwrap();
+    assert!(inbounds.iter().any(|inbound| inbound["tag"] == "tun"));
+    for inbound in inbounds.iter().filter(|inbound| inbound.get("sniffing").is_some()) {
+        assert_eq!(inbound["sniffing"]["routeOnly"], json!(true), "{}", inbound["tag"]);
+    }
+}
+
+#[test]
 fn engine_without_udp_blocks_it_last() {
     let runtime = Runtime { engine: Some(engine(true)), ..proxy_runtime() };
     let config = build(&engine_server(), &Settings::default(), &runtime).unwrap().config;

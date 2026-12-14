@@ -606,7 +606,12 @@ fn retarget_inbound_tags(rule: &mut Value, provider_tags: &[String], our_tags: &
 }
 
 fn inbounds(settings: &Settings, runtime: &Runtime) -> Vec<Value> {
-    let mut sniffing = json!({ "enabled": true, "destOverride": ["http", "tls", "quic"] });
+    // The sniffed name only picks the route; the connection keeps its address.
+    // Without `routeOnly` Xray would connect to whatever the first bytes name:
+    // a `Host` header or SNI that does not resolve to the address the app
+    // dialed (Moonlight's RTSP sends `OPTIONS rtsp://…` with the host's
+    // advertised, unrelated IP as `Host`) sends the connection elsewhere.
+    let mut sniffing = json!({ "enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true });
     if let Some(engine) = runtime.engine.as_ref().filter(|engine| !engine.sniff_excluded.is_empty()) {
         sniffing["domainsExcluded"] = engine.sniff_excluded.clone().into();
     }
