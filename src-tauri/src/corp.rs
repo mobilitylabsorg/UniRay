@@ -33,6 +33,9 @@ pub struct CorpView {
     /// OpenVPN: how the one-time code is used, and whether a key is saved.
     pub otp_mode: OtpMode,
     pub has_otp_secret: bool,
+    /// OpenVPN: the user's switch for a certificate on a hardware key (the
+    /// profile's own `pkcs11-*` lines are `info.hardware_key`).
+    pub hardware_key: bool,
     pub use_pushed: bool,
     pub routes: Vec<String>,
     pub domains: Vec<String>,
@@ -57,6 +60,7 @@ impl CorpView {
             has_password: !corp.password.is_empty(),
             otp_mode: corp.otp_mode,
             has_otp_secret: !corp.otp_secret.is_empty(),
+            hardware_key: corp.hardware_key,
             use_pushed: corp.use_pushed,
             routes: corp.routes.clone(),
             domains: corp.domains.clone(),
@@ -325,6 +329,9 @@ pub struct CorpUpdate {
     pub otp_mode: Option<OtpMode>,
     #[serde(default)]
     pub otp_secret: Option<String>,
+    /// OpenVPN: the certificate is on a hardware key; kept when `None`.
+    #[serde(default)]
+    pub hardware_key: Option<bool>,
 }
 
 /// The current one-time code of network `id` and the seconds it stays valid,
@@ -353,11 +360,22 @@ pub fn corp_otp_code(app: AppHandle, id: String) -> CmdResult<Option<OtpCode>> {
     Ok(Some(OtpCode { code, remaining }))
 }
 
-/// How long a connection waits for the user to type a one-time code.
+/// How long a connection waits for the user to type a one-time code or a
+/// PIN.
 const OTP_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
 
-/// The connections waiting for a typed code, by network id.
+/// The connections waiting for a typed code or PIN, by network id.
 static OTP_ASKED: std::sync::Mutex<Vec<(String, tokio::sync::oneshot::Sender<Option<String>>)>> = std::sync::Mutex::new(Vec::new());
+
+/// What the user is asked to type for a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Asked {
+    /// The one-time code of an OpenVPN login without a TOTP key.
+    Otp,
+    /// The PIN of the hardware key with the client certificate.
+    Pin,
+}
 
 /// What the window is told to ask for (`corp-otp`).
 #[derive(Clone, Debug, Serialize)]
@@ -365,12 +383,23 @@ static OTP_ASKED: std::sync::Mutex<Vec<(String, tokio::sync::oneshot::Sender<Opt
 struct OtpRequest {
     id: String,
     name: String,
+    kind: Asked,
 }
 
 /// The one-time code for network `corp`, typed by the user: the window is
 /// brought forward and asked (`corp-otp`), and the connection waits for
 /// [`corp_otp_answer`].
 pub(crate) async fn ask_otp(app: &AppHandle, corp: &CorpNetwork) -> CmdResult<String> {
+    ask(app, corp, Asked::Otp).await
+}
+
+/// The hardware key's PIN for network `corp`, asked at each connection as
+/// the one-time code is, and never stored.
+pub(crate) async fn ask_pin(app: &AppHandle, corp: &CorpNetwork) -> CmdResult<String> {
+    ask(app, corp, Asked::Pin).await
+}
+
+async fn ask(app: &AppHandle, corp: &CorpNetwork, kind: Asked) -> CmdResult<String> {
     let (answer, answered) = tokio::sync::oneshot::channel();
     {
         let mut asked = OTP_ASKED.lock().unwrap();
@@ -380,19 +409,27 @@ pub(crate) async fn ask_otp(app: &AppHandle, corp: &CorpNetwork) -> CmdResult<St
     }
     #[cfg(desktop)]
     crate::tray::show_main_window(app);
-    let _ = app.emit("corp-otp", OtpRequest { id: corp.id.clone(), name: corp.name.clone() });
-    logs::push(app, &format!("[Info] corp: {}: waiting for the one-time code", corp.name));
+    let _ = app.emit("corp-otp", OtpRequest { id: corp.id.clone(), name: corp.name.clone(), kind });
+    let what = match kind {
+        Asked::Otp => "the one-time code",
+        Asked::Pin => "the hardware key's PIN",
+    };
+    logs::push(app, &format!("[Info] corp: {}: waiting for {what}", corp.name));
     let code = tokio::time::timeout(OTP_WAIT, answered).await;
     OTP_ASKED.lock().unwrap().retain(|(id, answer)| *id != corp.id || !answer.is_closed());
+    let cancelled = match kind {
+        Asked::Otp => "otpCancelled",
+        Asked::Pin => "pinCancelled",
+    };
     match code {
         Ok(Ok(Some(code))) => Ok(code),
-        Ok(_) => Err(CmdError::new("otpCancelled", format!("{}: no one-time code entered", corp.name))),
-        Err(_) => Err(CmdError::new("otpCancelled", format!("{}: the one-time code was not entered in time", corp.name))),
+        Ok(_) => Err(CmdError::new(cancelled, format!("{}: {what} was not entered", corp.name))),
+        Err(_) => Err(CmdError::new(cancelled, format!("{}: {what} was not entered in time", corp.name))),
     }
 }
 
-/// The user's answer to `corp-otp` for network `id`: the code, or `None`
-/// to give up connecting.
+/// The user's answer to `corp-otp` for network `id`: the code or PIN, or
+/// `None` to give up connecting.
 #[tauri::command]
 pub fn corp_otp_answer(id: String, code: Option<String>) -> CmdResult<()> {
     let code = code.map(|code| code.split_whitespace().collect::<String>());
@@ -463,6 +500,9 @@ pub async fn corp_save(app: AppHandle, update: CorpUpdate) -> CmdResult<()> {
                 }
                 if let Some(secret) = update.otp_secret {
                     corp.otp_secret = secret.trim().to_owned();
+                }
+                if let Some(hardware_key) = update.hardware_key {
+                    corp.hardware_key = hardware_key;
                 }
             }
             if corp.kind == CorpKind::CheckPoint {
@@ -538,7 +578,8 @@ pub(crate) fn reconnect_file(app: &AppHandle, id: &str) -> std::path::PathBuf {
 /// Starts a new session of network `id`'s tunnel, the VPN and the other
 /// networks untouched: the engine takes the request from a file (it may run
 /// as root under the helper). A network that asks for a typed one-time code
-/// gets one first.
+/// gets one first, and one with a hardware key its PIN (on the file's
+/// second line).
 #[tauri::command]
 pub async fn corp_reconnect(app: AppHandle, id: String) -> CmdResult<()> {
     let corp = {
@@ -550,8 +591,12 @@ pub async fn corp_reconnect(app: AppHandle, id: String) -> CmdResult<()> {
         let store = state.store.lock().unwrap();
         store.data.corps.iter().find(|corp| corp.id == id).cloned().ok_or_else(|| CmdError::new("notFound", "no such corporate network"))?
     };
-    let code = if corp.asks_otp() { ask_otp(&app, &corp).await? } else { String::new() };
-    crate::state::write_private(&reconnect_file(&app, &id), code.as_bytes()).map_err(CmdError::io)?;
+    let mut request = if corp.asks_otp() { ask_otp(&app, &corp).await? } else { String::new() };
+    if corp.asks_pin() {
+        let pin = ask_pin(&app, &corp).await?;
+        request = format!("{request}\n{pin}");
+    }
+    crate::state::write_private(&reconnect_file(&app, &id), request.as_bytes()).map_err(CmdError::io)?;
     {
         let state = app.state::<App>();
         let mut connection = state.connection.lock().unwrap();
@@ -603,14 +648,32 @@ static RELEARNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// How long it waits for the other tunnels' reports.
 const RELEARN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// What the window is told while a hardware key waits for a touch
+/// (`corp-touch`).
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TouchRequest {
+    id: String,
+    name: String,
+    /// Waiting (`touch`), or done (`touched`).
+    on: bool,
+}
+
 /// Follows the engines' reports on the tunnels (engine/ovpn.go):
 /// `corp[<id>]: up {settings}`, `corp[<id>]: down <reason>`,
-/// `corp[<id>]: reconnecting`. When a server pushed other networks than the
-/// run was built with, they are kept and the connection is made again with
-/// them.
+/// `corp[<id>]: reconnecting`, and `touch` / `touched` around a hardware
+/// key's signature. When a server pushed other networks than the run was
+/// built with, they are kept and the connection is made again with them.
 pub fn on_log(app: &AppHandle, text: &str) {
     let Some((id, report)) = corp::report(text) else { return };
     let state = app.state::<App>();
+    if let on @ ("touch" | "touched") = report.trim() {
+        let name = state.store.lock().unwrap().data.corps.iter().find(|corp| corp.id == id).map(|corp| corp.name.clone());
+        if let Some(name) = name {
+            let _ = app.emit("corp-touch", TouchRequest { id: id.to_owned(), name, on: on == "touch" });
+        }
+        return;
+    }
     let status = if report.starts_with("up ") {
         let address = report
             .split_once("\"addresses\":[\"")

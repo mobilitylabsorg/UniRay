@@ -345,6 +345,9 @@ pub(crate) async fn prepare_corps(app: &AppHandle, server: Option<&Server>, sett
         if corp.asks_otp() {
             corp.otp_code = crate::corp::ask_otp(app, &corp).await?;
         }
+        if corp.asks_pin() {
+            corp.pin = crate::corp::ask_pin(app, &corp).await?;
+        }
         let named = |message: String| CmdError::new("corpVia", format!("{}: {message}", corp.name));
         let Some(binary) = crate::corp::binary(app, corp.kind) else {
             return Err(named("this build cannot run this corporate network".into()));

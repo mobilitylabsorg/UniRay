@@ -10,6 +10,7 @@ import CorpPowerButton from "./CorpPowerButton.vue";
 import CorpReconnectButton from "./CorpReconnectButton.vue";
 import ToggleSwitch from "./ToggleSwitch.vue";
 import { api, type CorpNetwork, type CorpVia, type OtpMode } from "../lib/api";
+import { corpErrorText } from "../lib/corpError";
 import { useAppStore } from "../stores/app";
 
 const store = useAppStore();
@@ -23,6 +24,7 @@ const fileTypes = computed(() =>
 const props = defineProps<{ corp: CorpNetwork }>();
 const corp = computed<CorpNetwork | null>(() => props.corp);
 const isCheckPoint = computed(() => corp.value?.kind === "checkPoint");
+const isOpenVpn = computed(() => corp.value?.kind === "openVpn");
 const status = computed(() => (store.status === "disconnected" ? null : (store.connection?.corps[props.corp.id] ?? null)));
 /** Servers that can stand in front of the corporate one: those Xray runs. */
 const fronts = computed(() => store.servers.filter((server) => !["wireguard", "amneziawg", "naive"].includes(server.protocol)));
@@ -81,6 +83,11 @@ const otpMode = ref<OtpMode>("off");
 const otpSecret = ref("");
 const OTP_MODES: OtpMode[] = ["off", "code", "append", "challenge"];
 
+// OpenVPN: the client certificate on a hardware key, by the user's switch;
+// a profile with pkcs11-* lines says so itself.
+const hardwareKey = ref(false);
+const keyFromProfile = computed(() => corp.value?.info?.hardwareKey === true);
+
 function fill(next: CorpNetwork | null) {
   if (!next) return;
   name.value = next.name;
@@ -89,6 +96,7 @@ function fill(next: CorpNetwork | null) {
   // A profile with a static-challenge wants the code as its answer.
   otpMode.value = next.otpMode === "off" && next.info?.staticChallenge != null && !next.hasOtpSecret ? "challenge" : next.otpMode;
   otpSecret.value = "";
+  hardwareKey.value = next.hardwareKey;
   usePushed.value = next.usePushed;
   routes.value = next.routes.join("\n");
   domains.value = next.domains.join("\n");
@@ -118,7 +126,7 @@ const dirty = computed(() => {
     lines(domains.value).join() !== saved.domains.join() ||
     lines(dns.value).join() !== saved.dns.join() ||
     via.value !== viaKey(saved.via) ||
-    (saved.kind === "openVpn" && (otpMode.value !== saved.otpMode || otpSecret.value.trim() !== "")) ||
+    (saved.kind === "openVpn" && (otpMode.value !== saved.otpMode || otpSecret.value.trim() !== "" || hardwareKey.value !== saved.hardwareKey)) ||
     (saved.kind === "checkPoint" && (gateway.value.trim() !== saved.gateway || cert.value !== null || certPassword.value !== ""))
   );
 });
@@ -152,7 +160,11 @@ async function save(enabled = corp.value?.enabled ?? true) {
       via: viaOf(via.value),
       ...(isCheckPoint.value
         ? { gateway: gateway.value, cert: cert.value, certPassword: certPassword.value === "" ? null : certPassword.value }
-        : { otpMode: otpMode.value, otpSecret: otpSecret.value.trim() === "" ? null : otpSecret.value.trim() }),
+        : {
+            otpMode: otpMode.value,
+            otpSecret: otpSecret.value.trim() === "" ? null : otpSecret.value.trim(),
+            hardwareKey: hardwareKey.value,
+          }),
     }),
   );
   saving.value = false;
@@ -187,9 +199,8 @@ const missingDomains = computed(() => {
 const errorText = computed(() => {
   const error = status.value?.error;
   if (!error) return null;
-  if (error.includes("AUTH_FAILED")) return t("corp.authFailed");
-  if (/mac verify failure|PKCS12/i.test(error)) return t("corp.certPasswordWrong");
-  return error;
+  const known = corpErrorText(error);
+  return known ? t(`corp.${known.key}`, known.params ?? {}) : error;
 });
 
 /** Where it connects, next to its name. */
@@ -389,6 +400,21 @@ onBeforeUnmount(() => clearInterval(otpTimer));
                 : t("corp.otpAskHint")
           }}</span>
         </template>
+      </div>
+
+      <div v-if="isOpenVpn && (store.isDesktop || keyFromProfile)" class="px-4 py-3">
+        <div class="flex items-center gap-3">
+          <div class="min-w-0 flex-1">
+            <div class="text-sm font-medium">{{ t("corp.hardwareKey") }}</div>
+            <div class="row-hint">{{ keyFromProfile ? t("corp.hardwareKeyProfile") : t("corp.hardwareKeyHint") }}</div>
+          </div>
+          <ToggleSwitch
+            :model-value="keyFromProfile || hardwareKey"
+            :disabled="keyFromProfile"
+            :label="t('corp.hardwareKey')"
+            @update:model-value="hardwareKey = $event"
+          />
+        </div>
       </div>
 
       <p v-if="isCheckPoint" class="row-hint px-4 py-3">{{ t("corp.directOnly") }}</p>
