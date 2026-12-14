@@ -38,6 +38,28 @@ XRAY_LOCATION_ASSET=$PWD/src-tauri/resources cargo test
 </details>
 
 <details>
+<summary><b>OpenVPN: сертификат на аппаратном ключе</b></summary>
+
+`uniray-ovpn` собран с External PKI ядра OpenVPN 3 (провайдер `xkey`, `ENABLE_EXTERNAL_PKI`) и с флагом `--external-pki` спрашивает сертификат и подписи у движка по своим stdout/stdin: `pki-cert` → `pki-cert <DER в base64>`, `pki-sign <алгоритм> <hashalg|-> <saltlen|-> <данные в base64>` → `pki-sig <base64>`, на ошибку — `pki-error <текст>`. С `hashalg` ядро передаёт само сообщение (DigestSign), хеш считает движок; подпись ECDSA — в DER. Статический `uniray-ovpn` (на Linux — musl) не может загрузить системные библиотеки, поэтому с брелоком работает движок (`engine/pki*.go`): на Linux — свой клиент протокола pcscd (`engine/pcsclite.go`) и команды PIV (`engine/piv.go`), на macOS — Security.framework через cgo, на Windows — CNG. PIN приходит в конфиге движка (как пароль) и живёт только в памяти; «touch» / «touched» в журнале движка — касание.
+
+Проверка:
+
+```sh
+(cd engine && go test ./...)          # PIV на модели карты, протокол pcscd на модели pcscd, pki-* по трубам, DER, PKCS #1, PSS
+# Настоящее ядро и сервер OpenVPN 2 с программной заменой брелока (без root, в своих namespace):
+bash scripts/build-ovpn.sh x86_64-unknown-linux-gnu /tmp/uniray-ovpn
+(cd engine && go test -c -o /tmp/engine.test . && UNIRAY_OVPN_BIN=/tmp/uniray-ovpn unshare -rn sh -c \
+  'ip link set lo up && /tmp/engine.test -test.run OVPNExternalPKI -test.v')
+# С настоящим брелоком: тестовый сервер, движок спрашивает PIN, notify-send перед каждым касанием
+bash engine/e2e/ovpn_hardware_key.sh          # движок сам
+bash engine/e2e/ovpn_hardware_key.sh --app    # сервер на 127.0.0.1 и профили для приложения в build/hwkey/
+```
+
+Без брелока сценарий можно прогнать с моделью pcscd: см. `TestServeFakePCSCD` в `engine/pcsclite_test.go`. Код для macOS (`engine/pki_darwin.go`, cgo) собирается только на Mac.
+
+</details>
+
+<details>
 <summary><b>Windows: кросс-сборка с Linux</b></summary>
 
 Нужны `cargo-xwin` (`cargo install cargo-xwin`; при первой сборке скачивает Windows SDK и CRT от Microsoft), `rustup target add x86_64-pc-windows-msvc` и `makensis` для установщика.
