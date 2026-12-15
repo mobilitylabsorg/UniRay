@@ -785,6 +785,25 @@ fn corporate_networks_without_the_vpn() {
 }
 
 #[test]
+fn without_the_vpn_names_resolve_through_the_direct_dns() {
+    // A router filling an address list from its DNS has to see the queries.
+    let settings = Settings { direct_dns: "192.168.10.1".into(), remote_dns: "https://1.1.1.1/dns-query".into(), ..Settings::default() };
+    let runtime = Runtime { corps: vec![corp(None)], ..proxy_runtime() };
+    let config = build_direct(&settings, &runtime).config;
+    let servers = config["dns"]["servers"].as_array().unwrap();
+    assert!(servers.iter().all(|server| !server.to_string().contains("1.1.1.1")), "{servers:?}");
+    assert_eq!(servers.last().unwrap(), &json!("192.168.10.1"));
+    let rules = config["routing"]["rules"].as_array().unwrap();
+    let dns_rules: Vec<_> = rules.iter().filter(|rule| rule["inboundTag"] == json!(["dns"]) && rule["ip"] == json!(["192.168.10.1"])).collect();
+    assert_eq!(dns_rules.len(), 1);
+    assert_eq!(dns_rules[0]["outboundTag"], "direct");
+    // With a server the remote DNS stays the default.
+    let server = parse_link(VLESS_IP).unwrap();
+    let config = build(&server, &settings, &runtime).unwrap().config;
+    assert_eq!(config["dns"]["servers"].as_array().unwrap().last().unwrap(), &json!("https://1.1.1.1/dns-query"));
+}
+
+#[test]
 fn two_corp_networks_at_once() {
     let server = parse_link(VLESS_IP).unwrap();
     let second = Corp {

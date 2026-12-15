@@ -204,10 +204,16 @@ pub struct Built {
 /// The config without a VPN server: only the corporate networks
 /// (`runtime.corps`) go anywhere but straight out. The main outbound is
 /// `freedom` under the proxy's tag, so the routing stays as with a server.
+///
+/// All names not of a corporate network resolve through the direct DNS (the
+/// network's own when [`Settings::direct_dns_from_network`]), not the remote
+/// one: there is no VPN for the remote DNS to stay behind, and a router that
+/// picks traffic by the names it resolved (an address list filled by its DNS)
+/// has to see the queries.
 pub fn build_direct(settings: &Settings, runtime: &Runtime) -> Built {
     let ip_strategy = if settings.ipv6 { "UseIP" } else { "UseIPv4" };
     // Fragmenting would apply to all the direct traffic, not to one server's.
-    let settings = Settings { tls_fragment: false, ..settings.clone() };
+    let settings = Settings { tls_fragment: false, remote_dns: settings.direct_dns.clone(), ..settings.clone() };
     let direct = json!({ "protocol": "freedom", "streamSettings": { "sockopt": { "domainStrategy": ip_strategy } } });
     from_outbound(&direct, &settings, runtime, None, &Plan::default())
 }
@@ -371,7 +377,10 @@ fn from_outbound(outbound: &Value, settings: &Settings, runtime: &Runtime, engin
         rules.extend(local_discovery_rules(TAG_BLOCK));
     }
     rules.push(dns_server_rule(&settings.direct_dns, TAG_DIRECT, TAG_DNS));
-    rules.push(dns_server_rule(&remote_dns, TAG_PROXY, TAG_DNS));
+    // The same host for both (no VPN server) goes direct by the rule above.
+    if dns_host(&remote_dns) != dns_host(&settings.direct_dns) {
+        rules.push(dns_server_rule(&remote_dns, TAG_PROXY, TAG_DNS));
+    }
     rules.extend(routing::rules_to(settings, &plan.targets));
     if engine.is_some_and(|engine| engine.block_udp) {
         // Last, so that UDP the user routes `direct` still goes there.
