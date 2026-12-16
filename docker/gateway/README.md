@@ -13,7 +13,7 @@ Xray собран из [форка UniRay](https://github.com/mobilitylabsorg/Xr
 | `uniray-gateway-amd64-lxc.tar.gz`, `-arm64-lxc.tar.gz` | **Шаблон LXC для Proxmox VE**, см. [ниже](#proxmox-lxc). |
 | `uniray-gateway-amd64.tar` | Docker на x86 или MikroTik на x86 (CHR). |
 | `uniray-gateway-armv7-lowmem.tar` | **Для лимита 64 МБ.** Движок AmneziaWG/WireGuard с ограниченными буферами: под нагрузкой ждёт, а не растёт. Скорость та же. |
-| `uniray-gateway-<arch>-openwrt.tar.gz` | **Шлюз на самой OpenWrt** (x86_64, aarch64, armv7), см. [openwrt/README.md](openwrt/README.md). |
+| `uniray-gateway-<arch>-openwrt.tar.gz` | **Шлюз на самой OpenWrt** (x86_64, aarch64, armv7), см. [ниже](#openwrt). |
 | `uniray-gateway-<arch>-geo[-lowmem\|-lxc\|-openwrt]…` | **Те же образы с базами geosite/geoip** (+10,7 МБ), для вкладки «Сервисы», см. [ниже](#сборки-с-базами-geo-и-без). |
 | `uniray-gateway-armv7.tar` | amneziawg-go как есть. Под быстрой загрузкой движок может занять 50+ МБ: только при лимите от 128 МБ. |
 
@@ -29,13 +29,13 @@ scripts/build-gateway.sh                 # linux/arm/v7 → build/uniray-gateway
 scripts/build-gateway.sh linux/arm64     # другие варианты: linux/arm64, linux/amd64
 ```
 
-Для amd64 и arm64 рядом появляется шаблон LXC `build/uniray-gateway-<arch>-lxc.tar.gz`. Xray собирается из форка (`scripts/build-xray.sh`, нужен Go; нужную версию `GOTOOLCHAIN=auto` скачает сам).
+Для amd64 и arm64 рядом появляется шаблон LXC `build/uniray-gateway-<arch>-lxc.tar.gz`, для каждой платформы — архив для OpenWrt `build/uniray-gateway-<arch>-openwrt.tar.gz` (в armv7 движок `lowmem`). Xray собирается из форка (`scripts/build-xray.sh`, нужен Go; нужную версию `GOTOOLCHAIN=auto` скачает сам).
 
 Нужны Docker с buildx, Go 1.25+ (движок), [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) (`cargo install cargo-zigbuild`), Zig (`pip install ziglang` или пакет из дистрибутива), `readelf` (binutils) и цели Rust: `rustup target add armv7-unknown-linux-musleabihf aarch64-unknown-linux-musl`.
 
 Каждая платформа даёт два образа: `build/uniray-gateway-<arch>.tar` и `build/uniray-gateway-<arch>-lowmem.tar`. `NAIVE=0 scripts/build-gateway.sh` собирает без `naive` и glibc (меньше на ~11 МБ, без Naive-серверов). Движок в `-lowmem` собирается с `ENGINE_LOWMEM=1` (тег `uniray_lowmem` нашего форка amneziawg-go: не больше 384 буферов на пул, см. `scripts/build-engine.sh`).
 
-Готовые образы для armv7, arm64 и amd64 и шаблоны LXC собирает CI (`.github/workflows/build.yml`): они лежат в артефакте `uniray-gateway` каждого запуска и в релизах.
+Готовые образы для armv7, arm64 и amd64, шаблоны LXC и архивы для OpenWrt собирает CI (`.github/workflows/build.yml`): они лежат в артефакте `uniray-gateway` каждого запуска и в релизах.
 
 ## Сборки с базами geo и без
 
@@ -171,6 +171,21 @@ lxc.environment.runtime: WEB_PASSWORD=...
 ```
 
 `bridge` — интерфейс локальной сети роутера. `send-redirects` — общая настройка роутера; redirect'ы полезны, только когда трафику выгодно обходить роутер, а в этой схеме он как раз должен идти через него.
+
+## OpenWrt
+
+Шлюз ставится на сам роутер, без контейнера: архив `uniray-gateway-<arch>-openwrt.tar.gz` распаковывается в `/opt/uniray`, запускает его init-скрипт procd, настройки лежат в `/etc/config/uniray-gateway` (`uci`). Установка по шагам, обновление и удаление — в [openwrt/README.md](openwrt/README.md).
+
+| Архитектура роутера | Архив |
+| --- | --- |
+| `aarch64_*` | `uniray-gateway-arm64-openwrt.tar.gz` |
+| `arm_cortex-a7`, `arm_cortex-a9` | `uniray-gateway-armv7-openwrt.tar.gz` |
+| `x86_64` | `uniray-gateway-amd64-openwrt.tar.gz` |
+
+- Нужны OpenWrt 22.03+ (fw4), ~45 МБ на диске (можно на USB) и ~35–50 МБ ОЗУ. Для MIPS сборки нет.
+- Чтобы устройства LAN ходили через VPN, нужна [зона фаервола для `uniray0`](openwrt/README.md#фаервол-пустить-сеть-в-туннель).
+- Kill switch нет: пока шлюз остановлен, трафик идёт мимо VPN, см. [«Что учесть»](openwrt/README.md#что-учесть).
+- Naive-серверы не работают (`naive` собран под glibc): для них нужен контейнер.
 
 ## Переменные
 
