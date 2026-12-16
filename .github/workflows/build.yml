@@ -591,6 +591,10 @@ jobs:
             "MikroTik%20%C2%B7%20armv7%2064%20%D0%9C%D0%91-293239" "mikrotik" "uniray-gateway-armv7-lowmem.tar" \
             "MikroTik%20%C2%B7%20armv7-293239" "mikrotik" "uniray-gateway-armv7.tar" \
             "MikroTik%20%C2%B7%20arm64-293239" "mikrotik" "uniray-gateway-arm64.tar"
+          row "Шлюз: OpenWrt" \
+            "OpenWrt%20%C2%B7%20arm64-00B5E2" "openwrt" "uniray-gateway-arm64-openwrt.tar.gz" \
+            "OpenWrt%20%C2%B7%20armv7-00B5E2" "openwrt" "uniray-gateway-armv7-openwrt.tar.gz" \
+            "OpenWrt%20%C2%B7%20amd64-00B5E2" "openwrt" "uniray-gateway-amd64-openwrt.tar.gz"
           row "Шлюз: Docker" \
             "Docker%20%C2%B7%20amd64-2496ED" "docker" "uniray-gateway-amd64.tar"
           printf '\nAndroid: arm64 — телефоны, armv7 — ТВ-приставки. Какой образ шлюза взять — в [README шлюза](https://github.com/%s/blob/%s/docker/gateway/README.md); остальные файлы — ниже, в Assets.\n\n' \

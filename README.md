@@ -22,7 +22,7 @@ VLESS · VMess · Trojan · Shadowsocks · Hysteria2 · WireGuard · AmneziaWG �
 | 🪟 **Windows** 10+ | ✅ прокси, TUN (Wintun) | ✅ | установщик, портативный zip |
 | 🍎 **macOS** | ✅ прокси, TUN | 🟡 | DMG (Apple Silicon, Intel) |
 | 🤖 **Android**, Android TV | ✅ VPN, Stealth (root) | ✅ в режиме VPN | APK (arm64, armv7) |
-| 📡 **Шлюз**: MikroTik, Proxmox, Docker | ✅ | — | контейнер, шаблон LXC — [подробнее](docker/gateway/README.md) |
+| 📡 **Шлюз**: MikroTik, Proxmox, OpenWrt, Docker | ✅ | — | контейнер, шаблон LXC, архив для [OpenWrt](docker/gateway/openwrt/README.md) — [подробнее](docker/gateway/README.md) |
 | 📱 iOS | ❌ | ❌ | — |
 
 ✅ проверено вживую · 🟡 собирается, вживую не проверено · ❌ нет
