@@ -722,7 +722,7 @@ fn corp_network_goes_ahead_of_the_preset() {
     assert_eq!(rules[4], json!({ "domain": ["domain:corp.test"], "outboundTag": "corp" }));
     let private = rules.iter().position(|rule| rule["ip"] == json!(["geoip:private"])).unwrap();
     assert!(private > 4);
-    assert_eq!(config["dns"]["servers"][0], json!({ "address": "10.8.0.1", "domains": ["domain:corp.test"], "skipFallback": true }));
+    assert_eq!(config["dns"]["servers"][0], json!({ "address": "10.8.0.1", "domains": ["domain:corp.test"], "skipFallback": true, "finalQuery": true }));
     // The engine's packets to the corporate server stay out of the TUN.
     let routes = config["inbounds"].as_array().unwrap().iter().find(|inbound| inbound["tag"] == "tun").unwrap()
         ["settings"]["autoSystemRoutingTable"].as_array().unwrap().clone();
@@ -859,7 +859,7 @@ fn two_corp_networks_at_once() {
     // looked up.
     assert_eq!(servers[0], json!({ "address": "https://8.8.8.8/dns-query", "domains": ["full:vpn.other.test"], "skipFallback": true, "tag": "dns-direct" }));
     assert_eq!(servers[1]["address"], "10.8.0.1");
-    assert_eq!(servers[2], json!({ "address": "10.11.33.18", "domains": ["domain:other.test"], "skipFallback": true }));
+    assert_eq!(servers[2], json!({ "address": "10.11.33.18", "domains": ["domain:other.test"], "skipFallback": true, "finalQuery": true }));
 }
 
 #[test]
@@ -895,11 +895,32 @@ fn nested_corp_networks_go_to_the_more_specific_one() {
     assert!(inner_domain < wide_domain);
     // Each network's DNS stays with its own domains, the specific one first.
     let servers = config["dns"]["servers"].as_array().unwrap();
-    assert_eq!(servers[0], json!({ "address": "10.5.0.53", "domains": ["domain:vpn.corp.test"], "skipFallback": true }));
-    assert_eq!(servers[1], json!({ "address": "10.0.0.53", "domains": ["domain:corp.test"], "skipFallback": true }));
+    assert_eq!(servers[0], json!({ "address": "10.5.0.53", "domains": ["domain:vpn.corp.test"], "skipFallback": true, "finalQuery": true }));
+    assert_eq!(servers[1], json!({ "address": "10.0.0.53", "domains": ["domain:corp.test"], "skipFallback": true, "finalQuery": true }));
     // Both still reach their own DNS servers through their own tunnels.
     at(json!({ "inboundTag": ["dns"], "ip": ["10.5.0.53/32"], "outboundTag": "corp-2" }));
     at(json!({ "inboundTag": ["dns"], "ip": ["10.0.0.53/32"], "outboundTag": "corp" }));
+}
+
+#[test]
+fn a_corp_domain_ends_at_the_last_of_its_dns_servers() {
+    let finals = |corps: Vec<Corp>| {
+        let config = build_direct(&Settings::default(), &Runtime { corps, ..proxy_runtime() }).config;
+        let servers = config["dns"]["servers"].as_array().unwrap().clone();
+        servers.iter().filter(|server| server["domains"] == json!(["domain:corp.test"]))
+            .map(|server| (server["address"].as_str().unwrap().to_owned(), server["finalQuery"] == true)).collect::<Vec<_>>()
+    };
+    // The second server still backs up the first.
+    let mut two_servers = corp(None);
+    two_servers.dns = vec!["10.8.0.1".parse().unwrap(), "10.8.0.2".parse().unwrap()];
+    assert_eq!(finals(vec![two_servers.clone()]), [("10.8.0.1".to_owned(), false), ("10.8.0.2".to_owned(), true)]);
+    // And a second network with the same domain the first one.
+    let mut other = corp(None);
+    other.dns = vec!["10.9.0.1".parse().unwrap()];
+    assert_eq!(
+        finals(vec![two_servers, other]),
+        [("10.8.0.1".to_owned(), false), ("10.8.0.2".to_owned(), false), ("10.9.0.1".to_owned(), true)]
+    );
 }
 
 #[test]

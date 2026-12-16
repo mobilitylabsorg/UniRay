@@ -896,7 +896,11 @@ pub fn corp_tags(index: usize) -> (String, String, String) {
 /// them (after the TUN's DNS hijack, ahead of everything else), and their DNS
 /// servers for their domains. Every network's way to its own server comes
 /// first, so that one's server inside another's networks still goes past it;
-/// where networks overlap, the earlier one in the list wins. `main` is the
+/// where networks overlap, the earlier one in the list wins. A network's
+/// domains are for its own DNS servers alone, whose last one is `finalQuery`:
+/// Xray would otherwise go on to the default server when they do not answer
+/// (the tunnel is still connecting) or do not know the name, and take the
+/// public answer for an internal name. `main` is the
 /// main server's outbound for a front through it; `None` leaves that to the
 /// provider's routing.
 fn apply_corps(config: &mut Value, settings: &Settings, corps: &[Corp], main: Option<&str>, direct: &str) {
@@ -979,8 +983,12 @@ fn apply_corps(config: &mut Value, settings: &Settings, corps: &[Corp], main: Op
             rules.push(json!({ "domain": corp.domains, "outboundTag": tag }));
         }
         if !corp.domains.is_empty() {
-            for ip in &corp.dns {
-                dns_servers.push(json!({ "address": ip.to_string(), "domains": corp.domains, "skipFallback": true }));
+            for (at, ip) in corp.dns.iter().enumerate() {
+                let mut server = json!({ "address": ip.to_string(), "domains": corp.domains, "skipFallback": true });
+                if at + 1 == corp.dns.len() {
+                    server["finalQuery"] = true.into();
+                }
+                dns_servers.push(server);
             }
         }
     }
@@ -989,6 +997,13 @@ fn apply_corps(config: &mut Value, settings: &Settings, corps: &[Corp], main: Op
     by_route.sort_by_key(|(len, _)| std::cmp::Reverse(*len));
     by_domain.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
     dns_by_domain.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
+    // Two networks may have the same domain: both are asked, the last one ends it.
+    for at in 0..dns_by_domain.len() {
+        let domains = dns_by_domain[at].1["domains"].clone();
+        if dns_by_domain[at + 1..].iter().all(|(_, later)| later["domains"] != domains) {
+            dns_by_domain[at].1["finalQuery"] = true.into();
+        }
+    }
     rules.extend(by_route.into_iter().map(|(_, rule)| rule));
     rules.extend(by_domain.into_iter().map(|(_, rule)| rule));
     dns_servers.extend(dns_by_domain.into_iter().map(|(_, server)| server));
