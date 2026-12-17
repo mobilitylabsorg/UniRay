@@ -329,7 +329,8 @@ fn corporate_names_never_resolve_through_the_networks_dns() {
         let settings = Settings { routing_preset: RoutingPreset::Global, direct_dns: "127.0.0.1".into(), ..Default::default() };
         let runtime = Runtime { corps: vec![corp], ..Default::default() };
         let mut config = build_direct(&settings, &runtime).config;
-        let port = free_port();
+        // Free for TCP and UDP, the inbound takes both.
+        let port = std::iter::repeat_with(free_port).find(|port| UdpSocket::bind((Ipv4Addr::LOCALHOST, *port)).is_ok()).unwrap();
         config["inbounds"] = json!([{
             "tag": "dns-in", "listen": "127.0.0.1", "port": port, "protocol": "tunnel",
             "settings": { "address": "1.1.1.1", "port": 53, "network": "tcp,udp" },
