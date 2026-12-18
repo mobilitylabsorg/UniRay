@@ -45,15 +45,15 @@ fn proxy_mode_config() {
     assert_eq!(
         config["dns"]["servers"],
         json!([
-            { "address": "https://8.8.8.8/dns-query", "domains": ["full:vpn.example.com"], "skipFallback": true },
-            "https://1.1.1.1/dns-query",
+            { "address": "https://8.8.8.8/dns-query", "domains": ["full:vpn.example.com"], "skipFallback": true, "tag": "dns-direct" },
+            { "address": "https://1.1.1.1/dns-query", "tag": "dns-remote" },
         ])
     );
     assert_eq!(
         config["routing"]["rules"],
         json!([
-            { "inboundTag": ["dns"], "ip": ["8.8.8.8"], "outboundTag": "direct" },
-            { "inboundTag": ["dns"], "ip": ["1.1.1.1"], "outboundTag": "proxy" },
+            { "inboundTag": ["dns-direct"], "outboundTag": "direct" },
+            { "inboundTag": ["dns-remote"], "outboundTag": "proxy" },
             { "domain": ["geosite:private"], "outboundTag": "direct" },
             { "ip": ["geoip:private"], "outboundTag": "direct" },
         ])
@@ -73,7 +73,7 @@ fn ip_server_needs_no_dns_bootstrap() {
     let settings = Settings { routing_preset: RoutingPreset::Global, ..Default::default() };
     let config = build(&server, &settings, &proxy_runtime()).unwrap().config;
     assert!(config["outbounds"][0]["streamSettings"].get("sockopt").is_none());
-    assert_eq!(config["dns"]["servers"], json!(["https://1.1.1.1/dns-query"]));
+    assert_eq!(config["dns"]["servers"], json!([{ "address": "https://1.1.1.1/dns-query", "tag": "dns-remote" }]));
 }
 
 #[test]
@@ -173,19 +173,6 @@ fn transparent_inbound_captures_with_tproxy_and_shares_the_routing() {
     );
 }
 
-#[test]
-fn dns_server_hosts() {
-    assert_eq!(dns_host("1.1.1.1"), "1.1.1.1");
-    assert_eq!(dns_host("tcp://8.8.8.8:53"), "8.8.8.8");
-    assert_eq!(dns_host("https://dns.example/dns-query"), "dns.example");
-    assert_eq!(dns_host("https://[2606:4700:4700::1111]/dns-query"), "2606:4700:4700::1111");
-    assert_eq!(dns_host("2606:4700:4700::1111"), "2606:4700:4700::1111");
-    assert_eq!(
-        dns_server_rule("https://dns.example/dns-query", "proxy", TAG_DNS),
-        json!({ "inboundTag": ["dns"], "domain": ["full:dns.example"], "outboundTag": "proxy" })
-    );
-}
-
 fn config_server(config: Value) -> Server {
     Server {
         id: new_id(),
@@ -233,15 +220,14 @@ fn full_config_keeps_provider_routing() {
             { "inboundTag": ["tun"], "ip": ["224.0.0.0/4", "255.255.255.255/32", "ff00::/8"], "outboundTag": "block" },
             { "inboundTag": ["tun"], "network": "udp", "port": "137,138,1900,5353,5355", "outboundTag": "block" },
             // The core resolves the servers through the direct DNS (DoH), directly.
-            { "inboundTag": ["dns"], "ip": ["8.8.8.8"], "outboundTag": "direct" },
+            { "inboundTag": ["dns-direct"], "outboundTag": "direct" },
             { "domain": ["geosite:google"], "outboundTag": "main" },
         ])
     );
     assert_eq!(
         config["dns"]["servers"][0],
-        json!({ "address": "https://8.8.8.8/dns-query", "domains": ["full:vpn.example.com", "full:b.example.com"], "skipFallback": true })
+        json!({ "address": "https://8.8.8.8/dns-query", "domains": ["full:vpn.example.com", "full:b.example.com"], "skipFallback": true, "tag": "dns-direct" })
     );
-    assert_eq!(config["dns"]["tag"], "dns");
     assert_eq!(config["outbounds"][0]["streamSettings"]["sockopt"]["domainStrategy"], "UseIPv4");
     assert_eq!(config["outbounds"][1]["streamSettings"]["sockopt"]["domainStrategy"], "UseIPv4");
     // Not a proxy, not touched.
@@ -693,19 +679,19 @@ fn engine_without_udp_blocks_it_last() {
     let rules = config["routing"]["rules"].as_array().unwrap();
     assert_eq!(rules.last().unwrap(), &json!({ "network": "udp", "outboundTag": "block" }));
     // The default remote DNS (DoH) needs no UDP.
-    assert_eq!(config["dns"]["servers"].as_array().unwrap().last().unwrap(), "https://1.1.1.1/dns-query");
+    assert_eq!(config["dns"]["servers"].as_array().unwrap().last().unwrap()["address"], "https://1.1.1.1/dns-query");
 
     // Plain DNS through the proxy goes over TCP then.
     for (remote, expected) in [("8.8.8.8", "tcp://8.8.8.8"), ("udp://9.9.9.9:53", "tcp://9.9.9.9:53"), ("tcp://1.0.0.1", "tcp://1.0.0.1")] {
         let settings = Settings { remote_dns: remote.into(), ..Settings::default() };
         let config = build(&engine_server(), &settings, &runtime).unwrap().config;
-        assert_eq!(config["dns"]["servers"].as_array().unwrap().last().unwrap(), expected);
+        assert_eq!(config["dns"]["servers"].as_array().unwrap().last().unwrap()["address"], expected);
     }
     // Not when UDP goes through.
     let settings = Settings { remote_dns: "8.8.8.8".into(), ..Settings::default() };
     let runtime = Runtime { engine: Some(engine(false)), ..proxy_runtime() };
     let config = build(&engine_server(), &settings, &runtime).unwrap().config;
-    assert_eq!(config["dns"]["servers"].as_array().unwrap().last().unwrap(), "8.8.8.8");
+    assert_eq!(config["dns"]["servers"].as_array().unwrap().last().unwrap()["address"], "8.8.8.8");
 }
 
 fn corp(front: Option<CorpFront>) -> Corp {
@@ -752,12 +738,41 @@ fn direct_dns_rule_is_emitted_once_with_a_corp_host() {
     let runtime = Runtime { tun: Some(Tun::Managed { name: "rmnet3".into(), ipv6: true }), corps: vec![with_host], ..proxy_runtime() };
     let config = build(&server, &Settings::default(), &runtime).unwrap().config;
     let rules = config["routing"]["rules"].as_array().unwrap();
-    let dns_direct = json!({ "inboundTag": ["dns"], "ip": ["8.8.8.8"], "outboundTag": "direct" });
+    let dns_direct = json!({ "inboundTag": ["dns-direct"], "outboundTag": "direct" });
     assert_eq!(rules.iter().filter(|rule| **rule == dns_direct).count(), 1);
     // The earliest one stays, ahead of the corporate DNS rule.
     let at = rules.iter().position(|rule| *rule == dns_direct).unwrap();
     let corp_dns = rules.iter().position(|rule| rule["outboundTag"] == "corp" && rule["ip"] == json!(["10.8.0.1/32"])).unwrap();
     assert!(at < corp_dns);
+}
+
+#[test]
+fn one_dns_address_both_ways_keeps_each_servers_way() {
+    // The direct and the remote DNS both `1.1.1.1` (or ours and the
+    // provider's): a rule by address sent every query the first rule's way,
+    // all the DNS straight out past the VPN. The servers' tags tell them apart.
+    let same = "https://1.1.1.1/dns-query";
+    let settings = Settings { direct_dns: same.into(), remote_dns: same.into(), ..Settings::default() };
+    let mut with_host = corp(None);
+    with_host.host = Some("vpn.corp.test".into());
+    let runtime = Runtime { corps: vec![with_host], ..proxy_runtime() };
+    let config = build(&parse_link(VLESS).unwrap(), &settings, &runtime).unwrap().config;
+    let rules = config["routing"]["rules"].as_array().unwrap();
+    assert!(rules.contains(&json!({ "inboundTag": ["dns-direct"], "outboundTag": "direct" })));
+    assert!(rules.contains(&json!({ "inboundTag": ["dns-remote"], "outboundTag": "proxy" })));
+    assert!(!rules.iter().any(|rule| rule.get("ip") == Some(&json!(["1.1.1.1"]))), "{rules:?}");
+
+    // A provider's own catch-all on that address keeps the provider's way.
+    let source = json!({
+        "dns": { "tag": "provider-dns", "servers": [same] },
+        "outbounds": [{ "protocol": "freedom", "tag": "out" }],
+    });
+    let config = build(&config_server(source), &settings, &runtime).unwrap().config;
+    let rules = config["routing"]["rules"].as_array().unwrap();
+    assert!(!rules.iter().any(|rule| rule["inboundTag"] == json!(["provider-dns"]) && rule["outboundTag"] == "direct-uniray"), "{rules:?}");
+    let servers = config["dns"]["servers"].as_array().unwrap();
+    assert_eq!(servers.last().unwrap(), &json!(same));
+    assert!(servers.iter().any(|server| server["tag"] == "dns-direct" && server["domains"] == json!(["full:vpn.corp.test"])));
 }
 
 #[test]
@@ -792,15 +807,18 @@ fn without_the_vpn_names_resolve_through_the_direct_dns() {
     let config = build_direct(&settings, &runtime).config;
     let servers = config["dns"]["servers"].as_array().unwrap();
     assert!(servers.iter().all(|server| !server.to_string().contains("1.1.1.1")), "{servers:?}");
-    assert_eq!(servers.last().unwrap(), &json!("192.168.10.1"));
+    assert_eq!(servers.last().unwrap()["address"], "192.168.10.1");
+    // The catch-all is the remote server's place: its tag goes the proxy's
+    // way, which is `freedom` here.
+    assert_eq!(servers.last().unwrap()["tag"], "dns-remote");
     let rules = config["routing"]["rules"].as_array().unwrap();
-    let dns_rules: Vec<_> = rules.iter().filter(|rule| rule["inboundTag"] == json!(["dns"]) && rule["ip"] == json!(["192.168.10.1"])).collect();
-    assert_eq!(dns_rules.len(), 1);
-    assert_eq!(dns_rules[0]["outboundTag"], "direct");
+    let proxy = config["outbounds"].as_array().unwrap().iter().find(|outbound| outbound["tag"] == "proxy").unwrap();
+    assert_eq!(proxy["protocol"], "freedom");
+    assert!(rules.contains(&json!({ "inboundTag": ["dns-remote"], "outboundTag": "proxy" })));
     // With a server the remote DNS stays the default.
     let server = parse_link(VLESS_IP).unwrap();
     let config = build(&server, &settings, &runtime).unwrap().config;
-    assert_eq!(config["dns"]["servers"].as_array().unwrap().last().unwrap(), &json!("https://1.1.1.1/dns-query"));
+    assert_eq!(config["dns"]["servers"].as_array().unwrap().last().unwrap()["address"], "https://1.1.1.1/dns-query");
 }
 
 #[test]
@@ -839,7 +857,7 @@ fn two_corp_networks_at_once() {
     // The second network's own server by the direct DNS, ahead of its own
     // DNS servers that resolve its domain: the tunnel is not up when it is
     // looked up.
-    assert_eq!(servers[0], json!({ "address": "https://8.8.8.8/dns-query", "domains": ["full:vpn.other.test"], "skipFallback": true }));
+    assert_eq!(servers[0], json!({ "address": "https://8.8.8.8/dns-query", "domains": ["full:vpn.other.test"], "skipFallback": true, "tag": "dns-direct" }));
     assert_eq!(servers[1]["address"], "10.8.0.1");
     assert_eq!(servers[2], json!({ "address": "10.11.33.18", "domains": ["domain:other.test"], "skipFallback": true }));
 }
@@ -953,8 +971,7 @@ fn provider_tags_route_openvpn_and_its_private_dns() {
         let expected = if has_direct { "bypass" } else { "direct-uniray" };
         let rules = config["routing"]["rules"].as_array().unwrap();
         assert_eq!(rules[0]["outboundTag"], expected);
-        assert_eq!(rules[1]["inboundTag"], json!(["provider-dns"]));
-        assert_eq!(rules[1]["outboundTag"], expected);
+        assert_eq!(rules[1], json!({ "inboundTag": ["dns-direct"], "outboundTag": expected }));
         assert_eq!(rules[2], json!({ "inboundTag": ["provider-dns"], "ip": ["10.8.0.1/32"], "outboundTag": "corp" }));
         assert_eq!(config["outbounds"][0]["protocol"], "trojan");
     }

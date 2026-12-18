@@ -20,6 +20,11 @@ pub const TAG_MIXED: &str = "mixed";
 pub const TAG_TUN: &str = "tun";
 /// Tag of the traffic produced by the built-in DNS client.
 pub const TAG_DNS: &str = "dns";
+/// Tags of our own DNS servers' queries, by the way they must go. Routing
+/// picks the outbound by these, not by the server's address: the direct and
+/// the remote DNS (or a provider's) may well be the same `1.1.1.1`.
+pub const TAG_DNS_DIRECT: &str = "dns-direct";
+pub const TAG_DNS_REMOTE: &str = "dns-remote";
 pub const TAG_FRAGMENT: &str = "fragment";
 pub const TAG_METRICS: &str = "metrics";
 /// Inbound feeding the metrics service from `Runtime::metrics_socket`; its
@@ -376,11 +381,8 @@ fn from_outbound(outbound: &Value, settings: &Settings, runtime: &Runtime, engin
     if runtime.tun.is_some() {
         rules.extend(local_discovery_rules(TAG_BLOCK));
     }
-    rules.push(dns_server_rule(&settings.direct_dns, TAG_DIRECT, TAG_DNS));
-    // The same host for both (no VPN server) goes direct by the rule above.
-    if dns_host(&remote_dns) != dns_host(&settings.direct_dns) {
-        rules.push(dns_server_rule(&remote_dns, TAG_PROXY, TAG_DNS));
-    }
+    rules.push(dns_server_rule(TAG_DNS_DIRECT, TAG_DIRECT));
+    rules.push(dns_server_rule(TAG_DNS_REMOTE, TAG_PROXY));
     rules.extend(routing::rules_to(settings, &plan.targets));
     if engine.is_some_and(|engine| engine.block_udp) {
         // Last, so that UDP the user routes `direct` still goes there.
@@ -395,14 +397,14 @@ fn from_outbound(outbound: &Value, settings: &Settings, runtime: &Runtime, engin
     if split.direct_by_default {
         // Direct is the rule: the remote DNS only serves what goes through the proxy.
         if !split.proxy.is_empty() {
-            dns_servers.push(json!({ "address": remote_dns, "domains": split.proxy, "skipFallback": true }));
+            dns_servers.push(json!({ "address": remote_dns, "domains": split.proxy, "skipFallback": true, "tag": TAG_DNS_REMOTE }));
         }
-        dns_servers.push(json!(settings.direct_dns));
+        dns_servers.push(json!({ "address": settings.direct_dns, "tag": TAG_DNS_DIRECT }));
     } else {
         if !direct_domains.is_empty() {
-            dns_servers.push(json!({ "address": settings.direct_dns, "domains": direct_domains, "skipFallback": true }));
+            dns_servers.push(json!({ "address": settings.direct_dns, "domains": direct_domains, "skipFallback": true, "tag": TAG_DNS_DIRECT }));
         }
-        dns_servers.push(json!(remote_dns));
+        dns_servers.push(json!({ "address": remote_dns, "tag": TAG_DNS_REMOTE }));
     }
 
     let mut config = json!({
@@ -495,20 +497,14 @@ fn from_config(source: &Value, settings: &Settings, runtime: &Runtime) -> Result
     }
     if !server_domains.is_empty() {
         let dns = object_entry(&mut config, "dns");
-        let dns_tag = dns
-            .entry("tag")
-            .or_insert_with(|| TAG_DNS.into())
-            .as_str()
-            .unwrap_or(TAG_DNS)
-            .to_owned();
         let servers = dns.entry("servers").or_insert_with(|| json!([]));
         if let Some(servers) = servers.as_array_mut() {
             servers.insert(
                 0,
-                json!({ "address": settings.direct_dns, "domains": server_domains, "skipFallback": true }),
+                json!({ "address": settings.direct_dns, "domains": server_domains, "skipFallback": true, "tag": TAG_DNS_DIRECT }),
             );
         }
-        leading_rules.push(dns_server_rule(&settings.direct_dns, &direct, &dns_tag));
+        leading_rules.push(dns_server_rule(TAG_DNS_DIRECT, &direct));
     }
     // Our inbounds replace the provider's. Rules that select traffic by the
     // provider's inbound tags (e.g. "socks" -> balancer) are pointed at ours,
@@ -926,8 +922,8 @@ fn apply_corps(config: &mut Value, settings: &Settings, corps: &[Corp], main: Op
         TAG_DNS.to_owned()
     };
     if !hosts.is_empty() {
-        rules.push(dns_server_rule(&settings.direct_dns, direct, &dns_tag));
-        dns_servers.push(json!({ "address": settings.direct_dns, "domains": hosts, "skipFallback": true }));
+        rules.push(dns_server_rule(TAG_DNS_DIRECT, direct));
+        dns_servers.push(json!({ "address": settings.direct_dns, "domains": hosts, "skipFallback": true, "tag": TAG_DNS_DIRECT }));
     }
     for (index, corp) in corps.iter().enumerate() {
         let (tag, front_tag, via_tag) = corp_tags(index);
@@ -1059,26 +1055,12 @@ fn bypass_rule(bypass: &Bypass, direct: &str) -> Value {
     })
 }
 
-/// Sends the built-in DNS client's own queries to `server` through `outbound`.
-fn dns_server_rule(server: &str, outbound: &str, dns_tag: &str) -> Value {
-    let host = dns_host(server);
-    let matcher = if host.parse::<IpAddr>().is_ok() { "ip" } else { "domain" };
-    let value = if matcher == "ip" { host } else { format!("full:{host}") };
-    json!({ "inboundTag": [dns_tag], matcher: [value], "outboundTag": outbound })
-}
-
-/// Host of a DNS server address such as `1.1.1.1`, `tcp://8.8.8.8:53` or
-/// `https://dns.example/dns-query`.
-fn dns_host(address: &str) -> String {
-    let rest = address.split_once("://").map_or(address, |(_, rest)| rest);
-    let authority = rest.split('/').next().unwrap_or_default();
-    if let Some(v6) = authority.strip_prefix('[') {
-        return v6.split(']').next().unwrap_or_default().to_owned();
-    }
-    if authority.parse::<IpAddr>().is_ok() {
-        return authority.to_owned();
-    }
-    authority.rsplit_once(':').map_or(authority, |(host, _)| host).to_owned()
+/// Sends the queries of the DNS servers tagged `server_tag` through
+/// `outbound`. By the server's tag, not its address: one address may serve
+/// both ways (`1.1.1.1` as the direct and the remote DNS, or as ours and the
+/// provider's), and an address rule would send all of them the first way.
+fn dns_server_rule(server_tag: &str, outbound: &str) -> Value {
+    json!({ "inboundTag": [server_tag], "outboundTag": outbound })
 }
 
 /// Turns a provider's config into "everything through the proxy", for the
