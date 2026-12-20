@@ -21,8 +21,9 @@ set -euo pipefail
 
 XRAY_REPO="https://github.com/mobilitylabsorg/Xray-core.git"
 # Branch uniray-v26.11.9: Xray-core v26.11.9 + go1.27.5 + loss handling in TUN
-# + a DoH connection that stops answering is dropped after one query.
-XRAY_COMMIT="a10f330fe8f220f456178fae122051d74b312bfa"
+# + a DoH connection that stops answering is dropped after one query
+# + failed DNS answers are not cached, DNS has a UDP flow of its own in TUN.
+XRAY_COMMIT="d05949382bc294484bb0a086ae909446d99714c4"
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 target="$1" out="$2"
