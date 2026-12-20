@@ -1,8 +1,8 @@
-// The ready services and games of the routes' custom profile.
+// The ready services and game launchers of the routes' custom profile.
 // The ids are the keys of `Settings.serviceRoutes` and must match the catalog
 // in `crates/uniray-core/src/services.rs`, which holds the actual domains.
 
-export type ServiceCategory = "video" | "social" | "ai" | "tools" | "game" | "adult";
+export type ServiceCategory = "video" | "social" | "ai" | "tools" | "game" | "adult" | "anime";
 
 export interface ServiceInfo {
   id: string;
@@ -10,7 +10,7 @@ export interface ServiceInfo {
   category: ServiceCategory;
 }
 
-export const SERVICE_CATEGORIES: ServiceCategory[] = ["video", "social", "ai", "tools", "game", "adult"];
+export const SERVICE_CATEGORIES: ServiceCategory[] = ["video", "anime", "social", "ai", "tools", "game", "adult"];
 
 export const SERVICES: ServiceInfo[] = [
   { id: "youtube", name: "YouTube", category: "video" },
@@ -18,6 +18,15 @@ export const SERVICES: ServiceInfo[] = [
   { id: "tiktok", name: "TikTok", category: "video" },
   { id: "disney", name: "Disney+", category: "video" },
   { id: "twitch", name: "Twitch", category: "video" },
+  { id: "crunchyroll", name: "Crunchyroll", category: "anime" },
+  { id: "hidive", name: "HIDIVE", category: "anime" },
+  { id: "bilibili", name: "Bilibili", category: "anime" },
+  { id: "myanimelist", name: "MyAnimeList", category: "anime" },
+  { id: "anilist", name: "AniList", category: "anime" },
+  { id: "anilibria", name: "AniLibria / AniLiberty", category: "anime" },
+  { id: "shikimori", name: "Shikimori", category: "anime" },
+  { id: "jutsu", name: "Jut.su", category: "anime" },
+  { id: "animego", name: "AnimeGO", category: "anime" },
   { id: "telegram", name: "Telegram", category: "social" },
   { id: "twitter", name: "X (Twitter)", category: "social" },
   { id: "instagram", name: "Instagram", category: "social" },
