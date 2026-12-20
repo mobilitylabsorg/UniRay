@@ -8,7 +8,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use serde_json::{json, Map, Value};
 
 use crate::error::{Error, Result};
-use crate::model::{Server, ServerSource, Settings};
+use crate::model::{RuleAction, Server, ServerSource, Settings};
 use crate::nodes::{self, Plan};
 use crate::{routes, routing};
 
@@ -541,6 +541,9 @@ fn from_config(source: &Value, settings: &Settings, runtime: &Runtime) -> Result
     }
     config["inbounds"] = ours.into();
 
+    if let Some(user_rules) = provider_user_rules(&mut config, settings) {
+        leading_rules.extend(user_rules);
+    }
     if !leading_rules.is_empty() {
         let routing = object_entry(&mut config, "routing");
         let rules = routing.entry("rules").or_insert_with(|| json!([]));
@@ -597,6 +600,68 @@ fn direct_quic_before_block(rules: &[Value], freedom_tags: &[String], block_tags
         out.push(rule.clone());
     }
     out
+}
+
+/// The user's rules for a provider's config ([`routing::provider_rules`]),
+/// adding a direct or block outbound if one is needed and missing; `None`
+/// when there are none.
+fn provider_user_rules(config: &mut Value, settings: &Settings) -> Option<Vec<Value>> {
+    let wanted = settings.custom_rules.iter().filter(|rule| rule.enabled && !rule.value.trim().is_empty());
+    let needs = |action: RuleAction| wanted.clone().any(|rule| rule.action == action);
+    if wanted.clone().next().is_none() {
+        return None;
+    }
+    let outbounds = config.get_mut("outbounds").and_then(Value::as_array_mut)?;
+    let mut tag_of = |protocols: &[&str], preferred: &str, protocol: &str, needed: bool| -> String {
+        let found = outbounds
+            .iter()
+            .find(|outbound| outbound["protocol"].as_str().is_some_and(|p| protocols.contains(&p)))
+            .and_then(|outbound| outbound["tag"].as_str().map(str::to_owned));
+        match found {
+            Some(tag) => tag,
+            None if needed => {
+                let tag = free_outbound_tag(outbounds, preferred);
+                outbounds.push(json!({ "tag": tag, "protocol": protocol }));
+                tag
+            }
+            None => preferred.to_owned(),
+        }
+    };
+    let direct = tag_of(&["freedom", "direct"], TAG_DIRECT, "freedom", needs(RuleAction::Direct));
+    let block = tag_of(&["blackhole", "block"], TAG_BLOCK, "blackhole", needs(RuleAction::Block));
+    let proxy = provider_proxy_route(config, &direct, &block);
+    let tags = routing::ProviderTags {
+        direct: &direct,
+        block: &block,
+        proxy: proxy.as_ref().map(|(key, tag)| (*key, tag.as_str())),
+    };
+    Some(routing::provider_rules(settings, &tags))
+}
+
+/// Where a provider's config sends the traffic no rule of its own picks: its
+/// last rule if that matches everything (`network` at most) and proxies, else
+/// the first outbound, which Xray uses when nothing matches, if it proxies.
+fn provider_proxy_route(config: &Value, direct: &str, block: &str) -> Option<(&'static str, String)> {
+    const NOT_MATCHERS: [&str; 5] = ["type", "network", "ruleTag", "outboundTag", "balancerTag"];
+    let last = config.pointer("/routing/rules").and_then(Value::as_array).and_then(|rules| rules.last());
+    if let Some(rule) = last.and_then(Value::as_object) {
+        if rule.keys().all(|key| NOT_MATCHERS.contains(&key.as_str())) {
+            if let Some(tag) = rule.get("balancerTag").and_then(Value::as_str) {
+                return Some(("balancerTag", tag.to_owned()));
+            }
+            if let Some(tag) = rule.get("outboundTag").and_then(Value::as_str) {
+                if tag != direct && tag != block {
+                    return Some(("outboundTag", tag.to_owned()));
+                }
+            }
+        }
+    }
+    let first = config["outbounds"].as_array()?.first()?;
+    let proxies = !matches!(
+        first["protocol"].as_str(),
+        Some("freedom" | "direct" | "blackhole" | "block" | "dns" | "loopback")
+    );
+    proxies.then(|| first["tag"].as_str().map(|tag| ("outboundTag", tag.to_owned()))).flatten()
 }
 
 fn free_outbound_tag(outbounds: &[Value], preferred: &str) -> String {
