@@ -1103,4 +1103,21 @@ fn provider_config_without_user_rules_is_unchanged_by_them() {
     let rules = rules_of(&built.config);
     assert_eq!(rules.last(), Some(&json!({ "domain": ["geosite:google"], "outboundTag": "main" })));
     assert!(!built.config["outbounds"].as_array().unwrap().iter().any(|outbound| outbound["protocol"] == "blackhole"));
+#[test]
+fn provider_config_with_fakedns_keeps_sniffing_it() {
+    let outbound = json!({ "tag": "main", "protocol": "vless", "settings": { "address": "vpn.example.com", "port": 443, "id": "x", "encryption": "none" } });
+    let with_fake = json!({ "outbounds": [outbound.clone()], "dns": { "servers": ["fakedns", "1.1.1.1"] } });
+    let plain = json!({ "outbounds": [outbound], "dns": { "servers": ["1.1.1.1"] } });
+    let runtime = Runtime { tun: Some(Tun::External { name: "rmnet3".into() }), ..proxy_runtime() };
+    let overrides = |source: Value| -> Vec<Value> {
+        let built = build(&config_server(source), &Settings::default(), &runtime).unwrap();
+        built.config["inbounds"].as_array().unwrap().iter()
+            .map(|inbound| inbound["sniffing"]["destOverride"].clone()).collect()
+    };
+    for value in overrides(with_fake) {
+        assert_eq!(value, json!(["fakedns", "http", "tls", "quic"]));
+    }
+    for value in overrides(plain) {
+        assert_eq!(value, json!(["http", "tls", "quic"]));
+    }
 }
