@@ -628,6 +628,8 @@ impl App {
             rows.truncate(connections::ROWS);
             rows
         };
+        // The router has no processes to name: the device is the label.
+        let devices = std::fs::read_to_string(connections::LEASES).map(|text| connections::devices_of(&rows, &connections::parse_leases(&text))).unwrap_or_default();
         let state = self.state.lock().unwrap();
         let rows: Vec<Value> = rows
             .into_iter()
@@ -642,6 +644,7 @@ impl App {
             "enabled": self.options.access_log,
             "running": state.status == Status::Running,
             "connections": rows,
+            "devices": devices,
             "rules": state.rules.len(),
             "applying": self.applying(),
         })

@@ -451,7 +451,7 @@ function renderConnections() {
   const data = connections;
   if (!data) return;
   const q = $("conn-search").value.trim().toLowerCase();
-  const found = q ? data.connections.filter(c => c.host.includes(q) || c.sources.some(s => s.includes(q))) : data.connections;
+  const found = q ? data.connections.filter(c => c.host.includes(q) || c.sources.some(s => s.includes(q) || (data.devices?.[s] || "").toLowerCase().includes(q))) : data.connections;
   $("conn-count").textContent = T.count(found.length) + (data.applying ? `  ·  ${T.applying}` : "");
   $("conn-hint").textContent = `${T.connHint} ${applyNote()}`;
   if (!data.connections.length || !found.length) {
@@ -466,7 +466,8 @@ function renderConnections() {
     name.append(el("span", `tag ${c.route}`, T.route[c.route] || c.route));
     if (c.rule) name.append(el("span", "tag rule", T.hasRule));
     const others = c.sources.filter(s => s !== "127.0.0.1" && s !== "::1");
-    const who = (others.length ? others : c.sources).slice(0, 2).join(", ") + (others.length > 2 ? "…" : "");
+    const devices = data.devices || {};
+    const who = (others.length ? others : c.sources).slice(0, 2).map(s => devices[s] || s).join(", ") + (others.length > 2 ? "…" : "");
     text.append(name, el("span", "row-meta mono", `${c.network}:${c.port} · ${T.times(c.count)} · ${who} · ${new Date(c.last).toLocaleTimeString()}`));
     // The rule of its own decides what is pressed; without one nothing is.
     item.append(text, segmented(c.rule, ["direct", "proxy", "block"], c.host, action => chooseRule(c, action)));
