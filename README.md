@@ -22,7 +22,7 @@ VLESS · VMess · Trojan · Shadowsocks · Hysteria2 · WireGuard · AmneziaWG �
 | 🪟 **Windows** 10+ | ✅ прокси, TUN (Wintun) | ✅ | установщик, портативный zip |
 | 🍎 **macOS** | ✅ прокси, TUN | 🟡 | DMG (Apple Silicon, Intel) |
 | 🤖 **Android**, Android TV | ✅ VPN, Stealth (root) | ✅ в режиме VPN | APK (arm64, armv7) |
-| 📡 **Шлюз**: MikroTik, Proxmox, Docker | ✅ | — | контейнер, шаблон LXC — [подробнее](docker/gateway/README.md) |
+| 📡 **Шлюз**: MikroTik, Proxmox, OpenWrt, Docker | ✅ | — | контейнер, шаблон LXC, архив для [OpenWrt](docker/gateway/openwrt/README.md) — [подробнее](docker/gateway/README.md) |
 | 📱 iOS | ❌ | ❌ | — |
 
 ✅ проверено вживую · 🟡 собирается, вживую не проверено · ❌ нет
@@ -47,7 +47,7 @@ VLESS · VMess · Trojan · Shadowsocks · Hysteria2 · WireGuard · AmneziaWG �
 - **Windows** — установщик или портативный zip; TUN запрашивает права администратора.
 - **macOS** — перетащите в «Программы». Приложение не подписано сертификатом Apple: при первом запуске откройте его через контекстное меню «Открыть» или выполните `xattr -cr /Applications/UniRay.app`.
 - <a id="android"></a>**Android** — `UniRay-android-arm64.apk` для телефонов, `armv7` для большинства ТВ-приставок (у них 32-битный Android). Сборка для Google Play (`dev.uniray.app.play`) ставится рядом и не содержит stealth и блокировки рекламы — их не допускают правила Play. На ТВ подписку удобно отправить с телефона по QR-коду из «Серверы → Добавить».
-- **Шлюз для сети** — [docker/gateway/README.md](docker/gateway/README.md).
+- **Шлюз для сети** — MikroTik, Proxmox и Docker: [docker/gateway/README.md](docker/gateway/README.md); на самом роутере с OpenWrt (`uniray-gateway-<arch>-openwrt.tar.gz`): [docker/gateway/openwrt/README.md](docker/gateway/openwrt/README.md).
 
 ## Корпоративные сети
 
