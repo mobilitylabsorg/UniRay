@@ -25,7 +25,14 @@ android {
     compileSdk = 37
     namespace = "dev.uniray.app"
     defaultConfig {
-        manifestPlaceholders["usesCleartextTraffic"] = "false"
+        // The server delay test (DelayProbe.httpRequest) GETs the probe URL,
+        // `http://cp.cloudflare.com/generate_204` by default, through the
+        // core's SOCKS inbound with HttpURLConnection, which Android refuses
+        // for plain HTTP unless this is on: every server then showed "no
+        // answer" in release builds while debug builds worked. Only the
+        // app's Java/Kotlin HTTP is concerned; the core and the Rust side
+        // were never limited by it.
+        manifestPlaceholders["usesCleartextTraffic"] = "true"
         applicationId = if (playStore) "dev.uniray.app.play" else "dev.uniray.app"
         buildConfigField("boolean", "PLAY_STORE", playStore.toString())
         minSdk = 24
