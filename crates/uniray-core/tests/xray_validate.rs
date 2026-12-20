@@ -249,7 +249,9 @@ fn xray_accepts_generated_configs() {
     for (runtime_index, runtime) in runtimes.iter().enumerate() {
         let runtime = Runtime { engine: Some(engine.clone()), ..runtime.clone() };
         let built = build(&naive, &plain_dns, &runtime).unwrap();
-        assert_eq!(built.config["dns"]["servers"][0], "tcp://8.8.8.8");
+        // Our DNS servers carry a tag, so routing can pick them out by it (7ef6df8).
+        assert_eq!(built.config["dns"]["servers"][0]["address"], "tcp://8.8.8.8");
+        assert_eq!(built.config["dns"]["servers"][0]["tag"], "dns-remote");
         xray_accepts(&xray, &dir, &format!("naive (runtime #{runtime_index})"), &built.config);
         checked += 1;
     }
