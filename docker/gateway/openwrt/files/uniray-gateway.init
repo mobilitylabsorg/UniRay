@@ -70,6 +70,9 @@ start_service() {
 	items=""
 	config_list_foreach main srv add_item
 	env_opt SRV "$items"
+	items=""
+	config_list_foreach main tun_client add_item
+	env_opt TUN_CLIENTS "$items"
 	env_opt WEB_PORT "$web_port"
 	env_opt WEB_PASSWORD "$web_password"
 	env_opt MIXED_PORT "$mixed_port"

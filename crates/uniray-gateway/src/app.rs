@@ -433,7 +433,9 @@ impl App {
             IpAddr::V4(ip) => Some(ip),
             IpAddr::V6(_) => None,
         }));
-        let routes = net::tunnel_routes(&excluded);
+        // With `TUN_CLIENTS` Xray installs no routes: only those devices are
+        // sent into the tunnel, by policy routing (see `net`).
+        let routes = if self.options.tun_clients.is_empty() { net::tunnel_routes(&excluded) } else { Vec::new() };
         let settings = Settings {
             custom_rules: self.custom_rules(),
             mode: Mode::Tun,
@@ -517,6 +519,12 @@ impl App {
             None => None,
         };
 
+        if self.options.tun && !self.options.tun_clients.is_empty() {
+            match net::apply_client_routing(&self.options.tun_name, &self.options.tun_clients) {
+                Ok(()) => self.log(format!("uniray: tunnel for {} only", self.options.tun_clients.join(", "))),
+                Err(err) => self.log(format!("uniray: client routing: {err}")),
+            }
+        }
         self.log(format!("uniray: connected to {}", server.name));
         let hot = api_port.map(|api_port| Hot { server: server.clone(), settings, runtime, api_port, config: built.config });
         *self.core.lock().unwrap() = Some(Core { child, hot, engine, metrics_port, proxy_tags: built.proxy_tags });
@@ -528,6 +536,9 @@ impl App {
 
     pub fn stop_core(&self) {
         let Some(mut core) = self.core.lock().unwrap().take() else { return };
+        if self.options.tun && !self.options.tun_clients.is_empty() {
+            net::clear_client_routing();
+        }
         terminate(&mut core.child);
         if let Some(engine) = core.engine.as_mut() {
             engine.stop();
