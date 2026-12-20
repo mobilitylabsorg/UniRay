@@ -344,6 +344,8 @@ export interface LogLine {
   time: number;
   level: "debug" | "info" | "warning" | "error" | "access";
   text: string;
+  /** The app that made the connection (access lines, desktop): its process name. */
+  app?: string;
 }
 
 export interface InstalledApp {

@@ -32,7 +32,12 @@ export interface Connection {
   last: number;
   /** The devices that asked for it. */
   sources: string[];
+  /** The apps that made it, when the system told (desktop); else empty. */
+  apps: string[];
 }
+
+/** The key of connections with no known app in a filter. */
+export const NO_APP = "";
 
 /** `host:port` or `[v6]:port` -> the two parts. */
 function splitPort(value: string): [string, number] | null {
@@ -103,6 +108,7 @@ export function connectionsOf(lines: LogLine[]): Connection[] {
     if (known) {
       known.count += 1;
       if (!known.sources.includes(entry.source)) known.sources.push(entry.source);
+      if (line.app && !known.apps.includes(line.app)) known.apps.push(line.app);
       if (line.time >= known.last) {
         Object.assign(known, { last: line.time, port: entry.port, network: entry.network, outbound: entry.outbound, route: routeOf(entry.outbound) });
       }
@@ -117,15 +123,63 @@ export function connectionsOf(lines: LogLine[]): Connection[] {
         count: 1,
         last: line.time,
         sources: [entry.source],
+        apps: line.app ? [line.app] : [],
       });
     }
   }
   return [...byHost.values()].sort((a, b) => b.last - a.last);
 }
 
+/** The apps in the rows with how many rows each has, most first. */
+export function appsIn(rows: Connection[]): { app: string; count: number }[] {
+  const counts = new Map<string, number>();
+  for (const row of rows) for (const app of row.apps) counts.set(app, (counts.get(app) ?? 0) + 1);
+  return [...counts].map(([app, count]) => ({ app, count })).sort((a, b) => b.count - a.count || a.app.localeCompare(b.app));
+}
+
+/** The rows of one app; `NO_APP` is the rows without one. An empty `app` means all. */
+export function ofApp(rows: Connection[], app: string | null): Connection[] {
+  if (app === null) return rows;
+  return rows.filter((row) => (app === NO_APP ? row.apps.length === 0 : row.apps.includes(app)));
+}
+
+/** The rows sorted by app (those without one last), the latest first within an app. */
+export function sortByApp(rows: Connection[]): Connection[] {
+  const key = (row: Connection) => (row.apps.length ? [...row.apps].sort((a, b) => a.localeCompare(b))[0].toLowerCase() : null);
+  return [...rows].sort((a, b) => {
+    const [x, y] = [key(a), key(b)];
+    if (x === y) return b.last - a.last;
+    if (x === null) return 1;
+    if (y === null) return -1;
+    return x.localeCompare(y);
+  });
+}
+
+export interface AppGroup {
+  /** `NO_APP` for the connections whose app is unknown. */
+  app: string;
+  items: Connection[];
+}
+
+/** The rows in groups by app, groups by name with the unknown last. A row made
+ * by several apps is in each of their groups. */
+export function groupByApp(rows: Connection[]): AppGroup[] {
+  const groups = new Map<string, Connection[]>();
+  for (const row of rows) {
+    for (const app of row.apps.length ? row.apps : [NO_APP]) {
+      const group = groups.get(app);
+      if (group) group.push(row);
+      else groups.set(app, [row]);
+    }
+  }
+  return [...groups]
+    .map(([app, items]) => ({ app, items }))
+    .sort((a, b) => (a.app === NO_APP ? 1 : b.app === NO_APP ? -1 : a.app.localeCompare(b.app, undefined, { sensitivity: "base" })));
+}
+
 /** The rule made for this host from the list, if there is one. */
 export function ruleFor(rules: Rule[], connection: Pick<Connection, "host" | "kind">): Rule | undefined {
-  return rules.find((rule) => rule.kind === connection.kind && rule.value.trim().toLowerCase() === connection.host);
+  return rules.find((rule) => rule.kind === connection.kind && rule.value.trim().toLowerCase() === connection.host.toLowerCase());
 }
 
 /** The rules with this host sent to `action`: its rule changed in place, or a
