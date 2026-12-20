@@ -134,6 +134,43 @@ pub fn dns_split(settings: &Settings) -> DnsSplit {
     split
 }
 
+/// Where the user's rules go in a provider's JSON config, which has its own
+/// tags: its direct and block outbounds, and the route of its catch-all
+/// (`("outboundTag", tag)` or `("balancerTag", tag)`) for `Proxy`.
+pub struct ProviderTags<'a> {
+    pub direct: &'a str,
+    pub block: &'a str,
+    pub proxy: Option<(&'a str, &'a str)>,
+}
+
+/// The user's own rules for a provider's JSON config. Its routing stays, but
+/// these come first, as they do on top of the routes everywhere else: a
+/// "this app directly" rule would otherwise do nothing with most servers of
+/// a subscription. Services and the routes' categories are left to the
+/// provider. A `Proxy` rule with no known proxy route is left out.
+pub fn provider_rules(settings: &Settings, tags: &ProviderTags) -> Vec<Value> {
+    settings
+        .custom_rules
+        .iter()
+        .filter(|rule| rule.enabled && !rule.value.trim().is_empty())
+        .filter(|rule| rule.kind != RuleKind::Process || !cfg!(target_os = "android"))
+        .filter_map(|rule| {
+            let (key, tag) = match rule.action {
+                RuleAction::Direct => ("outboundTag", tags.direct),
+                RuleAction::Block => ("outboundTag", tags.block),
+                RuleAction::Proxy => tags.proxy?,
+            };
+            // `custom_rule` names our own direct and block tags: the
+            // provider's are put in their place.
+            let mut value = custom_rule(rule, tag);
+            let object = value.as_object_mut()?;
+            object.remove("outboundTag");
+            object.insert(key.to_owned(), tag.into());
+            Some(value)
+        })
+        .collect()
+}
+
 fn custom_rule(rule: &Rule, proxy_tag: &str) -> Value {
     let outbound = match rule.action {
         RuleAction::Proxy => proxy_tag,

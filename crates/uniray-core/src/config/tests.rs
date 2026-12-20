@@ -1023,3 +1023,84 @@ fn a_provider_quic_block_spares_its_direct_destinations() {
     let targeted = vec![json!({ "ip": ["9.9.9.9"], "network": "udp", "port": "443", "outboundTag": "block" }), rules[2].clone()];
     assert_eq!(super::direct_quic_before_block(&targeted, &["direct".into()], &["block".into()]), targeted);
 }
+
+fn user_rule(kind: RuleKind, value: &str, action: RuleAction) -> Rule {
+    Rule { id: new_id(), kind, value: value.into(), action, enabled: true, target: None }
+}
+
+fn rules_of(config: &Value) -> Vec<Value> {
+    config["routing"]["rules"].as_array().cloned().unwrap_or_default()
+}
+
+#[test]
+fn provider_config_gets_the_users_rules_first() {
+    let source = json!({
+        "outbounds": [
+            { "tag": "main", "protocol": "vless", "settings": { "address": "vpn.example.com", "port": 443, "id": "x", "encryption": "none" } },
+            { "tag": "free", "protocol": "freedom" },
+        ],
+        "routing": { "rules": [{ "domain": ["geosite:category-ru"], "outboundTag": "free" }] },
+    });
+    let settings = Settings {
+        custom_rules: vec![
+            user_rule(RuleKind::Process, "curl", RuleAction::Direct),
+            user_rule(RuleKind::Domain, "example.ru", RuleAction::Proxy),
+            user_rule(RuleKind::Ip, "203.0.113.9", RuleAction::Block),
+        ],
+        ..Settings::default()
+    };
+    let built = build(&config_server(source), &settings, &proxy_runtime()).unwrap();
+    let rules = rules_of(&built.config);
+    let at = |needle: &Value| rules.iter().position(|rule| rule == needle);
+    let process = at(&json!({ "process": ["curl"], "outboundTag": "free" }));
+    let proxy = at(&json!({ "domain": ["domain:example.ru"], "outboundTag": "main" }));
+    let provider = at(&json!({ "domain": ["geosite:category-ru"], "outboundTag": "free" }));
+    if cfg!(target_os = "android") {
+        assert!(process.is_none());
+    } else {
+        assert!(process.unwrap() < provider.unwrap());
+    }
+    // `Proxy` goes where the provider sends the rest: its first outbound.
+    assert!(proxy.unwrap() < provider.unwrap());
+    // No blackhole in the provider's config: one is added for the rule.
+    let block = built.config["outbounds"].as_array().unwrap().iter()
+        .find(|outbound| outbound["protocol"] == "blackhole").unwrap()["tag"].as_str().unwrap().to_owned();
+    assert!(at(&json!({ "ip": ["203.0.113.9"], "outboundTag": block })).unwrap() < provider.unwrap());
+}
+
+#[test]
+fn provider_config_proxy_rule_follows_its_catch_all_balancer() {
+    let source = json!({
+        "outbounds": [
+            { "tag": "direct", "protocol": "freedom" },
+            { "tag": "a", "protocol": "vless", "settings": { "address": "a.example.com", "port": 443, "id": "x", "encryption": "none" } },
+            { "tag": "b", "protocol": "vless", "settings": { "address": "b.example.com", "port": 443, "id": "x", "encryption": "none" } },
+        ],
+        "routing": {
+            "balancers": [{ "tag": "fast", "selector": ["a", "b"] }],
+            "rules": [
+                { "ip": ["geoip:private"], "outboundTag": "direct" },
+                { "network": "tcp,udp", "balancerTag": "fast" },
+            ],
+        },
+    });
+    let settings = Settings {
+        custom_rules: vec![user_rule(RuleKind::Domain, "ya.ru", RuleAction::Proxy)],
+        ..Settings::default()
+    };
+    let built = build(&config_server(source), &settings, &proxy_runtime()).unwrap();
+    assert!(rules_of(&built.config).contains(&json!({ "domain": ["domain:ya.ru"], "balancerTag": "fast" })));
+}
+
+#[test]
+fn provider_config_without_user_rules_is_unchanged_by_them() {
+    let source = json!({
+        "outbounds": [{ "tag": "main", "protocol": "vless", "settings": { "address": "vpn.example.com", "port": 443, "id": "x", "encryption": "none" } }],
+        "routing": { "rules": [{ "domain": ["geosite:google"], "outboundTag": "main" }] },
+    });
+    let built = build(&config_server(source), &Settings::default(), &proxy_runtime()).unwrap();
+    // Only the bootstrap DNS rule of the server's own domain comes first.
+    let rules = rules_of(&built.config);
+    assert_eq!(rules.last(), Some(&json!({ "domain": ["geosite:google"], "outboundTag": "main" })));
+    assert!(!built.config["outbounds"].as_array().unwrap().iter().any(|outbound| outbound["protocol"] == "blackhole"));
+}
