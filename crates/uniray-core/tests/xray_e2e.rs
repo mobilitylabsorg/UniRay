@@ -338,8 +338,10 @@ fn corporate_names_never_resolve_through_the_networks_dns() {
         config["outbounds"].as_array_mut().unwrap().push(json!({ "tag": "dns-out", "protocol": "dns" }));
         config["routing"]["rules"].as_array_mut().unwrap().insert(0, json!({ "inboundTag": ["dns-in"], "outboundTag": "dns-out" }));
         let servers = config["dns"]["servers"].as_array_mut().unwrap();
-        assert_eq!(servers.last().unwrap(), "127.0.0.1");
-        *servers.last_mut().unwrap() = json!({ "address": "127.0.0.1", "port": network_dns });
+        // The default server, tagged since 7ef6df8: only its port changes, the tag routes it.
+        let last = servers.last_mut().unwrap();
+        assert_eq!(last["address"], "127.0.0.1");
+        last["port"] = json!(network_dns);
         let client = start_xray(&xray, &dir, name, &config);
         wait_for_port(port);
         (client, port)
