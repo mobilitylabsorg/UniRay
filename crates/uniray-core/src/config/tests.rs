@@ -1023,3 +1023,22 @@ fn a_provider_quic_block_spares_its_direct_destinations() {
     let targeted = vec![json!({ "ip": ["9.9.9.9"], "network": "udp", "port": "443", "outboundTag": "block" }), rules[2].clone()];
     assert_eq!(super::direct_quic_before_block(&targeted, &["direct".into()], &["block".into()]), targeted);
 }
+
+#[test]
+fn provider_config_with_fakedns_keeps_sniffing_it() {
+    let outbound = json!({ "tag": "main", "protocol": "vless", "settings": { "address": "vpn.example.com", "port": 443, "id": "x", "encryption": "none" } });
+    let with_fake = json!({ "outbounds": [outbound.clone()], "dns": { "servers": ["fakedns", "1.1.1.1"] } });
+    let plain = json!({ "outbounds": [outbound], "dns": { "servers": ["1.1.1.1"] } });
+    let runtime = Runtime { tun: Some(Tun::External { name: "rmnet3".into() }), ..proxy_runtime() };
+    let overrides = |source: Value| -> Vec<Value> {
+        let built = build(&config_server(source), &Settings::default(), &runtime).unwrap();
+        built.config["inbounds"].as_array().unwrap().iter()
+            .map(|inbound| inbound["sniffing"]["destOverride"].clone()).collect()
+    };
+    for value in overrides(with_fake) {
+        assert_eq!(value, json!(["fakedns", "http", "tls", "quic"]));
+    }
+    for value in overrides(plain) {
+        assert_eq!(value, json!(["http", "tls", "quic"]));
+    }
+}

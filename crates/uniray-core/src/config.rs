@@ -539,6 +539,12 @@ fn from_config(source: &Value, settings: &Settings, runtime: &Runtime) -> Result
         let quic_direct = direct_quic_before_block(rules, &freedom_tags, &block_tags);
         *rules = quic_direct;
     }
+    let mut ours = ours;
+    if uses_fakedns(&config) {
+        for inbound in &mut ours {
+            sniff_fakedns(inbound);
+        }
+    }
     config["inbounds"] = ours.into();
 
     if !leading_rules.is_empty() {
@@ -658,6 +664,26 @@ fn retarget_inbound_tags(rule: &mut Value, provider_tags: &[String], our_tags: &
         }
     }
     rule["inboundTag"] = retargeted.into();
+}
+
+/// Whether a provider's config answers names with fake addresses: a
+/// `fakedns` pool, or `fakedns` among its DNS servers.
+fn uses_fakedns(config: &Value) -> bool {
+    let is_fake = |server: &Value| server == "fakedns" || server["address"] == "fakedns";
+    config.get("fakedns").is_some()
+        || config["dns"]["servers"].as_array().is_some_and(|servers| servers.iter().any(is_fake))
+}
+
+/// Our inbounds replace the provider's, which sniffed `fakedns`: without it
+/// a connection to a fake address (198.18.0.0/15) goes to the server as that
+/// address, which leads nowhere, and nothing loads through the TUN. Xray
+/// puts the real name back for `fakedns` even with `routeOnly`.
+fn sniff_fakedns(inbound: &mut Value) {
+    if let Some(overrides) = inbound["sniffing"]["destOverride"].as_array_mut() {
+        if !overrides.iter().any(|value| value == "fakedns") {
+            overrides.insert(0, "fakedns".into());
+        }
+    }
 }
 
 fn inbounds(settings: &Settings, runtime: &Runtime) -> Vec<Value> {
