@@ -16,6 +16,8 @@ mod monitor;
 mod panel;
 mod pins;
 mod network;
+#[cfg(desktop)]
+mod owner;
 mod nodes;
 mod processes;
 mod state;
