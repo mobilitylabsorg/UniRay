@@ -1300,9 +1300,29 @@ pub fn probe_outbound(server: &Server, tag: &str, settings: &Settings) -> Result
 /// (see [`build_probe_config`]) instead of one outbound of it: a provider's
 /// config is a set of outbounds that depend on each other (dialer chains,
 /// balancers), and its first outbound alone is often not a server at all.
+/// A config that is one server on its own (its first outbound is a proxy that
+/// names no other outbound, and nothing is balanced) still shares a batch
+/// core: most providers' configs are like that, and a core per server makes
+/// a check of hundreds of them several times slower.
 pub fn probe_needs_own_core(server: &Server, all: &[Server], settings: &Settings) -> bool {
-    matches!(server.source, ServerSource::Config(_))
-        && !(settings.advanced_nodes && nodes::chain(server, all).is_ok_and(|links| links.len() > 1))
+    let ServerSource::Config(config) = &server.source else {
+        return false;
+    };
+    !(settings.advanced_nodes && nodes::chain(server, all).is_ok_and(|links| links.len() > 1))
+        && !config_is_one_server(config)
+}
+
+fn config_is_one_server(config: &Value) -> bool {
+    let balanced = config["routing"]["balancers"].as_array().is_some_and(|balancers| !balancers.is_empty());
+    let Some(first) = config["outbounds"].as_array().and_then(|outbounds| outbounds.first()) else {
+        return false;
+    };
+    let proxy = !matches!(
+        first["protocol"].as_str(),
+        None | Some("freedom" | "direct" | "blackhole" | "block" | "dns" | "loopback")
+    );
+    let chained = first["streamSettings"]["sockopt"]["dialerProxy"].is_string() || first["proxySettings"]["tag"].is_string();
+    !balanced && proxy && !chained
 }
 
 /// The delay probe of a provider-config server: the provider's own outbounds,
