@@ -141,7 +141,7 @@ impl Running {
 
         #[cfg(any(target_os = "macos", windows))]
         let policy = if settings.kill_switch {
-            if !tun { return Err(CmdError::core("Kill Switch requires TUN mode")); }
+            if !tun { return Err(CmdError::new("killSwitchNeedsTun", "Kill Switch requires TUN mode")); }
             let peers = runtime.engines().flat_map(|engine| engine.bypass.iter().map(|bypass| bypass.addr)).collect();
             let hosts: Vec<_> = runtime.corps.iter().filter_map(|corp| {
                 Some((corp.host.clone()?, corp.engine.bypass.first()?.addr.ip()))

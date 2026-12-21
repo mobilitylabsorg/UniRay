@@ -528,6 +528,9 @@ export const events = {
   /** Auto-failover switched the server, went back, stopped or found nothing. */
   failover: (handler: (notice: FailoverNotice) => void): Promise<UnlistenFn> =>
     listen<FailoverNotice>("failover", (event) => handler(event.payload)),
+  /** A one-line notice for the user: "killSwitchTun" (the mode was switched to TUN). */
+  notice: (handler: (kind: string) => void): Promise<UnlistenFn> =>
+    listen<string>("notice", (event) => handler(event.payload)),
   /** A connection waits for the one-time code of an OpenVPN network without a
    * key, or for the PIN of its hardware key. */
   corpOtp: (handler: (request: CorpAsk) => void): Promise<UnlistenFn> =>

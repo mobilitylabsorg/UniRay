@@ -649,7 +649,11 @@ const en: typeof ru = {
     breaker: "Automatic switching did not help and is stopped. Choose a server yourself",
     noCandidates: "{from} does not answer and no other server does either",
   },
+  notices: {
+    killSwitchTun: "Kill Switch needs TUN mode, so the mode was switched to TUN",
+  },
   errors: {
+    killSwitchNeedsTun: "The Kill Switch works only in TUN mode",
     noCorp: "No corporate network is on",
     update: "Could not update",
     updateManual: "This copy does not update itself: download the new version",

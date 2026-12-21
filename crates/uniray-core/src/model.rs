@@ -553,6 +553,19 @@ fn default_wg_mtu() -> u16 {
 }
 
 impl Settings {
+    /// The Kill Switch works only on top of the TUN interface, and only where
+    /// the platform has it (`supported`: macOS and Windows). The UI keeps the
+    /// two apart, but an old state.json or a hand edit can hold proxy mode
+    /// with the switch on. The protection is what the user asked for, so the
+    /// mode gives way: returns whether it was changed.
+    pub fn enforce_kill_switch_mode(&mut self, supported: bool) -> bool {
+        if supported && self.kill_switch && self.mode != Mode::Tun {
+            self.mode = Mode::Tun;
+            return true;
+        }
+        false
+    }
+
     /// What the routing does now: the template's choices, or the custom ones.
     pub fn routes(&self) -> Routes {
         self.routing_preset.routes().unwrap_or(self.custom_routes)
@@ -664,5 +677,38 @@ mod theme_tests {
         assert_eq!(json["colorMode"], "dark");
         let back: Settings = serde_json::from_value(json).unwrap();
         assert_eq!((back.theme, back.color_mode), (Theme::Anime, ColorMode::Dark));
+    }
+}
+
+#[cfg(test)]
+mod kill_switch_mode_tests {
+    use super::*;
+
+    #[test]
+    fn proxy_mode_with_the_kill_switch_becomes_tun() {
+        let mut settings = Settings { mode: Mode::Proxy, kill_switch: true, ..Settings::default() };
+        assert!(settings.enforce_kill_switch_mode(true));
+        assert_eq!(settings.mode, Mode::Tun);
+        assert!(settings.kill_switch, "the protection is kept");
+        assert!(!settings.enforce_kill_switch_mode(true), "second pass changes nothing");
+    }
+
+    #[test]
+    fn other_combinations_are_left_alone() {
+        let mut off = Settings { mode: Mode::Proxy, kill_switch: false, ..Settings::default() };
+        assert!(!off.enforce_kill_switch_mode(true));
+        assert_eq!(off.mode, Mode::Proxy);
+        let mut tun = Settings { mode: Mode::Tun, kill_switch: true, ..Settings::default() };
+        assert!(!tun.enforce_kill_switch_mode(true));
+        let mut linux = Settings { mode: Mode::Proxy, kill_switch: true, ..Settings::default() };
+        assert!(!linux.enforce_kill_switch_mode(false), "no Kill Switch on this platform");
+        assert_eq!(linux.mode, Mode::Proxy);
+    }
+
+    #[test]
+    fn an_old_state_file_is_normalized() {
+        let mut settings: Settings = serde_json::from_str(r#"{"mode":"proxy","killSwitch":true}"#).unwrap();
+        assert!(settings.enforce_kill_switch_mode(true));
+        assert_eq!(settings.mode, Mode::Tun);
     }
 }
