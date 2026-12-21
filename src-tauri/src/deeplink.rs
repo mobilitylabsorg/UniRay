@@ -53,17 +53,53 @@ struct Pending(Mutex<Vec<DeepLink>>);
 
 pub fn install(app: &AppHandle) {
     app.manage(Pending::default());
-    // An AppImage or the portable zip is not installed: register the scheme
-    // for this user at runtime (a .desktop file, a registry key).
     #[cfg(any(windows, target_os = "linux"))]
-    if let Err(err) = app.deep_link().register_all() {
-        eprintln!("uniray: uniray:// links not registered: {err}");
-    }
+    register(app);
     if let Ok(Some(urls)) = app.deep_link().get_current() {
         queue(app, &urls);
     }
     let handle = app.clone();
     app.deep_link().on_open_url(move |event| queue(&handle, &event.urls()));
+}
+
+/// An AppImage or the portable zip is not installed: the scheme is registered
+/// for this user at runtime (a .desktop file, a registry key). Packages (deb,
+/// rpm, the installers) declare it themselves.
+///
+/// On Linux the registration is touched only when it is missing or stale:
+/// it needs an AppImage to run from (a development build or a package has no
+/// stable path to write), it is skipped when the user's handler already starts
+/// this very AppImage, and `UNIRAY_NO_URL_HANDLER=1` turns it off.
+#[cfg(any(windows, target_os = "linux"))]
+fn register(app: &AppHandle) {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("UNIRAY_NO_URL_HANDLER").is_some_and(|v| !v.is_empty() && v != "0")
+        || app.env().appimage.is_none()
+        || linux_registered(app)
+    {
+        return;
+    }
+    #[cfg(windows)]
+    if app.deep_link().is_registered("uniray").unwrap_or(false) {
+        return;
+    }
+    if let Err(err) = app.deep_link().register_all() {
+        eprintln!("uniray: uniray:// links not registered: {err}");
+    }
+}
+
+/// The handler entry exists, starts this AppImage, and is the default for the
+/// scheme: what `register` would write is already there.
+#[cfg(target_os = "linux")]
+fn linux_registered(app: &AppHandle) -> bool {
+    let (Some(appimage), Ok(data_dir), Ok(exe)) = (app.env().appimage, app.path().data_dir(), tauri::utils::platform::current_exe()) else {
+        return false;
+    };
+    let Some(name) = exe.file_name() else { return false };
+    let entry = data_dir.join("applications").join(format!("{}-handler.desktop", name.to_string_lossy()));
+    let want = format!("Exec=\"{}\" %u", appimage.to_string_lossy());
+    let Ok(text) = std::fs::read_to_string(entry) else { return false };
+    text.lines().any(|line| line.trim() == want) && app.deep_link().is_registered("uniray").unwrap_or(false)
 }
 
 fn queue(app: &AppHandle, urls: &[Url]) {
