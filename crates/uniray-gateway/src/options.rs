@@ -18,6 +18,11 @@ pub struct Options {
     /// Capture forwarded LAN traffic with a TUN interface.
     pub tun: bool,
     pub tun_name: String,
+    /// `TUN_CLIENTS`: only these LAN devices (addresses or IPv4 prefixes,
+    /// separated by spaces or commas) go through the TUN, by policy routing;
+    /// the router and every other device keep the normal routes. Empty: the
+    /// whole LAN, as before.
+    pub tun_clients: Vec<String>,
     pub send_hwid: bool,
     pub hwid: Option<String>,
     pub device_model: String,
@@ -83,6 +88,9 @@ impl Options {
             mixed_port: var("MIXED_PORT").and_then(|port| port.parse().ok()).unwrap_or(1080),
             tun: flag("TUN", true),
             tun_name: var("TUN_NAME").unwrap_or_else(|| "uniray0".into()),
+            tun_clients: var("TUN_CLIENTS")
+                .map(|value| value.split([' ', ',']).filter(|item| !item.is_empty()).map(str::to_owned).collect())
+                .unwrap_or_default(),
             send_hwid: flag("SEND_HWID", true),
             hwid: var("HWID"),
             device_model: var("DEVICE_MODEL").unwrap_or_else(|| "MikroTik".into()),
