@@ -284,6 +284,9 @@ const ENGINE_PROBES_AT_ONCE: usize = 4;
 pub(crate) async fn probe_engines(app: &AppHandle, servers: &[Server], on_result: &(impl Fn(&str, i64) + Sync)) {
     let settings = app.state::<App>().store.lock().unwrap().data.settings.clone();
     for batch in servers.chunks(ENGINE_PROBES_AT_ONCE) {
+        if crate::app::test_cancelled(app) {
+            return;
+        }
         futures_util::future::join_all(batch.iter().map(|server| async {
             let delay = match prepare_engine(app, server, &settings).await {
                 Ok(Some(run)) => run_engine_probe(app, &run, &settings.probe_url).await,

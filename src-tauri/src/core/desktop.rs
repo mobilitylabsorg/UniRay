@@ -907,6 +907,9 @@ pub async fn measure_delays(
             return Ok(());
         }
         for batch in servers.chunks(PROBE_BATCH) {
+            if crate::app::test_cancelled(app) {
+                break;
+            }
             join_all(batch.iter().map(|server| async {
                 let delay = super::tcp_rtt(&server.address, server.port, super::PROBE_TIMEOUT).await;
                 on_result(&server.id, delay);
@@ -919,7 +922,27 @@ pub async fn measure_delays(
     let (servers, engine_servers): (Vec<Server>, Vec<Server>) =
         servers.into_iter().partition(|server| server.source.is_xray());
     super::probe_engines(app, &engine_servers, &on_result).await;
+    // A provider's config runs as a whole, in a core of its own (see
+    // `config::build_probe_config`); the rest share a core per batch.
+    let all_servers = app.state::<App>().store.lock().unwrap().data.servers.clone();
+    let (own_core, servers): (Vec<Server>, Vec<Server>) =
+        servers.into_iter().partition(|server| config::probe_needs_own_core(server, &all_servers, &settings));
+    for batch in own_core.chunks(OWN_CORE_PROBES_AT_ONCE) {
+        if crate::app::test_cancelled(app) {
+            return Ok(());
+        }
+        join_all(batch.iter().map(|server| async {
+            if let Err(err) = probe_own_core(app, server, &settings, &on_result).await {
+                logs::push(app, &format!("[Warning] delay test of {}: {}", server.name, err.message));
+                on_result(&server.id, -1);
+            }
+        }))
+        .await;
+    }
     for batch in servers.chunks(PROBE_BATCH) {
+        if crate::app::test_cancelled(app) {
+            return Ok(());
+        }
         if let Err(err) = probe_batch(app, batch, &settings, &on_result).await {
             logs::push(app, &format!("[Warning] delay test failed: {}", err.message));
             // One server whose config the core refuses (an unencrypted vless to a
@@ -958,6 +981,9 @@ async fn tcp_delays_past_kill_switch(app: &AppHandle, servers: &[Server], on_res
     };
     let mut warned = false;
     for batch in servers.chunks(PROBE_BATCH) {
+        if crate::app::test_cancelled(app) {
+            return;
+        }
         // At most two addresses per server (the helper takes 64 per request).
         let resolved = join_all(batch.iter().map(|server| async {
             let found = tokio::time::timeout(PROBE_TIMEOUT, tokio::net::lookup_host((server.address.as_str(), server.port))).await;
@@ -1062,6 +1088,26 @@ fn helper_tcp_rtt(
     }
     let delays: Vec<Option<u32>> = serde_json::from_slice(&output.stdout).map_err(|err| err.to_string())?;
     (delays.len() == targets.len()).then_some(delays).ok_or_else(|| "unexpected helper answer".into())
+}
+
+/// Provider configs probed at once: each is a core with its own balancer.
+const OWN_CORE_PROBES_AT_ONCE: usize = 6;
+
+/// The delay of a provider-config server through a core running its whole
+/// config, see [`config::build_probe_config`]. `-1` is reported when the core
+/// starts but the request fails.
+async fn probe_own_core(
+    app: &AppHandle, server: &Server, settings: &Settings, on_result: &(impl Fn(&str, i64) + Sync),
+) -> CmdResult<()> {
+    let port = free_port()?;
+    let probe = config::build_probe_config(server, port, settings)?;
+    let (core, mut exited) = ProbeCore::start(app, probe, &format!("probe-{port}.json"), true).await?;
+    let ready = wait_ready(&[port], &mut exited, READY_TIMEOUT, None).await;
+    if ready.is_ok() {
+        on_result(&server.id, probe_delay(port, &settings.probe_url).await);
+    }
+    core.stop().await;
+    ready.map_err(CmdError::core)
 }
 
 async fn probe_batch(

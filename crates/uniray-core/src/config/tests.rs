@@ -1122,4 +1122,71 @@ fn provider_config_with_fakedns_keeps_sniffing_it() {
     for value in overrides(plain) {
         assert_eq!(value, json!(["http", "tls", "quic"]));
     }
+
+/// A synthetic provider config shaped like a balancer subscription: the first
+/// outbound is `direct`, the proxies chain through a dialer, a leastLoad
+/// balancer takes what the provider's "socks" inbound sends, DNS has FakeDNS.
+fn provider_balancer_config() -> Value {
+    json!({
+        "inbounds": [
+            { "tag": "socks", "port": 10808, "protocol": "socks" },
+            { "tag": "api", "port": 10085, "protocol": "dokodemo-door" },
+        ],
+        "outbounds": [
+            { "tag": "direct", "protocol": "freedom" },
+            { "tag": "block", "protocol": "blackhole" },
+            { "tag": "relay", "protocol": "vless", "settings": { "address": "r.example.com", "port": 443, "id": "x", "encryption": "none" } },
+            { "tag": "proxy-1", "protocol": "vless", "settings": { "address": "a.example.com", "port": 443, "id": "x", "encryption": "none" },
+              "streamSettings": { "network": "xhttp", "sockopt": { "dialerProxy": "relay" } } },
+            { "tag": "proxy-2", "protocol": "vless", "settings": { "address": "b.example.com", "port": 443, "id": "x", "encryption": "none" },
+              "streamSettings": { "network": "xhttp" } },
+        ],
+        "dns": { "servers": ["fakedns", { "address": "77.88.8.8", "domains": ["geosite:category-ru"] }, "1.1.1.1"] },
+        "fakedns": [{ "ipPool": "198.18.0.0/15", "poolSize": 65535 }],
+        "observatory": { "subjectSelector": ["proxy-"], "probeUrl": "https://www.gstatic.com/generate_204", "probeInterval": "1m" },
+        "routing": {
+            "domainStrategy": "IPIfNonMatch",
+            "balancers": [{ "tag": "Balancer_Exp", "selector": ["proxy-"], "strategy": { "type": "leastLoad" }, "fallbackTag": "direct" }],
+            "rules": [
+                { "inboundTag": ["api"], "outboundTag": "api" },
+                { "domain": ["geosite:category-ru"], "outboundTag": "direct" },
+                { "ip": ["geoip:private"], "outboundTag": "direct" },
+                { "inboundTag": ["socks"], "balancerTag": "Balancer_Exp" },
+            ],
+        },
+        "api": { "tag": "api", "services": ["StatsService"] },
+    })
+}
+
+#[test]
+fn provider_config_probe_runs_the_whole_config_through_its_balancer() {
+    let server = config_server(provider_balancer_config());
+    assert!(probe_needs_own_core(&server, &[], &Settings::default()));
+    let probe = build_probe_config(&server, 20001, &Settings::default()).unwrap();
+    // All the outbounds stay, so the dialer chain and the balancer resolve.
+    assert_eq!(tags(&probe, "outbounds"), ["direct", "block", "relay", "proxy-1", "proxy-2"]);
+    assert_eq!(probe["inbounds"], json!([{ "tag": "probe-in", "listen": "127.0.0.1", "port": 20001, "protocol": "mixed" }]));
+    assert_eq!(probe["routing"]["rules"][0], json!({ "inboundTag": ["probe-in"], "balancerTag": "Balancer_Exp" }));
+    // The fallback does not leave through `direct`; the observatory stays.
+    assert_eq!(probe["routing"]["balancers"][0]["fallbackTag"], "relay");
+    assert!(probe.get("observatory").is_some());
+    assert!(probe.get("api").is_none());
+    // No geo data is needed to run it.
+    assert!(!probe.to_string().contains("geosite:") && !probe.to_string().contains("geoip:"));
+    // The old probe took `outbounds[0]`: the provider's `direct`.
+    assert_eq!(probe_outbound(&server, "o", &Settings::default()).unwrap()["protocol"], "freedom");
+}
+
+#[test]
+fn provider_config_probe_without_balancer_uses_the_first_proxy() {
+    let mut config = provider_balancer_config();
+    config["routing"] = json!({ "rules": [] });
+    let probe = build_probe_config(&config_server(config), 20001, &Settings::default()).unwrap();
+    assert_eq!(probe["routing"]["rules"][0], json!({ "inboundTag": ["probe-in"], "outboundTag": "relay" }));
+}
+
+#[test]
+fn provider_config_probe_refuses_a_config_without_proxies() {
+    let config = json!({ "outbounds": [{ "tag": "direct", "protocol": "freedom" }] });
+    assert!(build_probe_config(&config_server(config), 20001, &Settings::default()).is_err());
 }

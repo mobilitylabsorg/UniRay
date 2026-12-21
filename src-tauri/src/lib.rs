@@ -220,6 +220,7 @@ pub fn run() {
             commands::connect,
             commands::disconnect,
             commands::test_delays,
+            commands::cancel_delay_test,
             commands::check_connection,
             commands::list_apps,
             commands::system_colors,

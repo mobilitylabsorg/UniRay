@@ -86,6 +86,8 @@ export default {
     testAll: "Проверить задержку",
     test: "Пинг",
     testing: "Проверка…",
+    testingProgress: "Проверка… {done}/{total}",
+    cancelTest: "Отменить",
     timeout: "нет ответа",
     ms: "мс",
     share: "Поделиться",

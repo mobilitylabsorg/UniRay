@@ -354,6 +354,14 @@ fn xray_accepts_generated_configs() {
     fragment_settings.tls_fragment = true;
     xray_accepts(&xray, &dir, "delay probe with fragment", &build_probe(&refs, &ports, &fragment_settings).unwrap());
 
+    // A provider's config probed as a whole, with and without the fragment.
+    for server in servers.iter().filter(|server| matches!(server.source, uniray_core::model::ServerSource::Config(_))) {
+        for (index, settings) in [Settings::default(), fragment_settings.clone()].iter().enumerate() {
+            let probe = config::build_probe_config(server, 29500 + index as u16, settings).unwrap();
+            xray_accepts(&xray, &dir, "delay probe of a provider config", &probe);
+        }
+    }
+
     std::fs::remove_dir_all(&dir).ok();
     eprintln!("xray accepted {checked} configs and the probe configs");
 }

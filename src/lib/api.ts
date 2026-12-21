@@ -321,6 +321,9 @@ export interface Snapshot {
   /** Android TV / Google TV: the remote-control layout. */
   tv: boolean;
   testing: boolean;
+  /** Progress of the delay test: servers done and servers in all. */
+  testDone: number;
+  testTotal: number;
   /** What this edition offers: the Google Play one has no stealth mode and
    * no ad blocking (src-tauri/src/edition.rs). */
   features: { stealth: boolean; adBlock: boolean; updates: boolean };
@@ -468,6 +471,7 @@ export const api = {
   connect: () => invoke<void>("connect"),
   disconnect: () => invoke<void>("disconnect"),
   testDelays: (ids?: string[]) => invoke<void>("test_delays", { ids: ids ?? null }),
+  cancelDelayTest: () => invoke<void>("cancel_delay_test"),
   checkConnection: () => invoke<CheckResult>("check_connection"),
   listApps: () => invoke<InstalledApp[]>("list_apps"),
   /** Desktop: the running apps, one per executable name (the app picker of the routing rules). */

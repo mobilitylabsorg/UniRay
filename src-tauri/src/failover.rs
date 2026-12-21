@@ -215,6 +215,7 @@ mod desktop {
         if state.testing.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return None;
         }
+        state.test_cancel.store(false, Ordering::SeqCst);
         let servers: Vec<_> = {
             let store = state.store.lock().unwrap();
             store.data.servers.iter().filter(|server| ids.contains(&server.id)).cloned().collect()

@@ -88,6 +88,8 @@ const en: typeof ru = {
     testAll: "Test delay",
     test: "Ping",
     testing: "Testing…",
+    testingProgress: "Testing… {done}/{total}",
+    cancelTest: "Cancel",
     timeout: "no reply",
     ms: "ms",
     share: "Share",

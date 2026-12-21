@@ -250,6 +250,9 @@ pub async fn test_delays(app: AppHandle, ids: Option<Vec<String>>) -> CmdResult<
         }
         store.data.servers.iter().filter(|server| wanted(server)).cloned().collect::<Vec<_>>()
     };
+    state.test_done.store(0, Ordering::Relaxed);
+    state.test_total.store(servers.len(), Ordering::Relaxed);
+    state.test_cancel.store(false, Ordering::Relaxed);
     emit_state(&app);
 
     let measured = core::measure_delays(&app, servers, |id, delay| {
@@ -259,15 +262,26 @@ pub async fn test_delays(app: AppHandle, ids: Option<Vec<String>>) -> CmdResult<
                 server.delay_ms = Some(delay);
             }
         }
+        state.test_done.fetch_add(1, Ordering::Relaxed);
         emit_state(&app);
     })
     .await;
 
+    // Servers a cancelled test did not reach go back to "not measured".
+    state.test_total.store(0, Ordering::Relaxed);
+    state.test_done.store(0, Ordering::Relaxed);
     state.testing.store(false, Ordering::SeqCst);
     let saved = state.store.lock().unwrap().save();
     emit_state(&app);
     measured?;
     saved.map_err(CmdError::io)
+}
+
+/// Stops the running delay test before its next batch; servers already being
+/// measured finish.
+#[tauri::command]
+pub fn cancel_delay_test(app: AppHandle) {
+    app.state::<App>().test_cancel.store(true, Ordering::SeqCst);
 }
 
 /// The system color palette for the UI (Material You on Android 12+), or null
