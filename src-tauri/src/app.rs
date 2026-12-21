@@ -74,6 +74,9 @@ pub struct App {
     pub paths: Paths,
     /// Direct HTTP client, ignoring any proxy environment.
     pub http: reqwest::Client,
+    /// Notices from before the window listened (`notice` events), handed to
+    /// the frontend once by `take_notices`.
+    pub pending_notices: Mutex<Vec<String>>,
 }
 
 impl App {
@@ -101,6 +104,7 @@ impl App {
                 .timeout(Duration::from_secs(30))
                 .build()
                 .expect("static HTTP client configuration"),
+            pending_notices: Mutex::new(Vec::new()),
         }
     }
 

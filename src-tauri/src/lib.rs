@@ -114,7 +114,8 @@ pub fn run() {
             let mut store = Store::load(data_dir.join("state.json"));
             edition::restrict(&mut store.data.settings);
             // Proxy mode with the Kill Switch (an old state file) would fail at the connect.
-            if store.data.settings.enforce_kill_switch_mode(cfg!(any(target_os = "macos", windows))) {
+            let switched_to_tun = store.data.settings.enforce_kill_switch_mode(cfg!(any(target_os = "macos", windows)));
+            if switched_to_tun {
                 eprintln!("uniray: the Kill Switch needs TUN mode: the mode is switched to TUN");
                 let _ = store.save();
             }
@@ -141,6 +142,10 @@ pub fn run() {
                 cp: sidecar("uniray-cp")?,
             };
             app.manage(App::new(store, device, paths));
+            if switched_to_tun {
+                // No window listens yet: the frontend takes it at its start.
+                app.state::<App>().pending_notices.lock().unwrap().push("killSwitchTun".into());
+            }
             app.manage(updater::Updates::default());
             updater::spawn_checks(handle.clone());
             deeplink::install(&handle);
@@ -226,6 +231,7 @@ pub fn run() {
             corp::corp_reconnect,
             commands::connect,
             commands::disconnect,
+            commands::take_notices,
             commands::test_delays,
             commands::cancel_delay_test,
             commands::check_connection,
