@@ -1122,6 +1122,7 @@ fn provider_config_with_fakedns_keeps_sniffing_it() {
     for value in overrides(plain) {
         assert_eq!(value, json!(["http", "tls", "quic"]));
     }
+}
 
 /// A synthetic provider config shaped like a balancer subscription: the first
 /// outbound is `direct`, the proxies chain through a dialer, a leastLoad
