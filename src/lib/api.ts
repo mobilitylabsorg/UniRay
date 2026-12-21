@@ -467,6 +467,8 @@ export const api = {
   corpOtpCode: (id: string) => invoke<{ code: string; remaining: number } | null>("corp_otp_code", { id }),
   connect: () => invoke<void>("connect"),
   disconnect: () => invoke<void>("disconnect"),
+  /** Notices raised before the window listened ("killSwitchTun"), once. */
+  takeNotices: () => invoke<string[]>("take_notices"),
   testDelays: (ids?: string[]) => invoke<void>("test_delays", { ids: ids ?? null }),
   checkConnection: () => invoke<CheckResult>("check_connection"),
   listApps: () => invoke<InstalledApp[]>("list_apps"),

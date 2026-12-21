@@ -229,6 +229,12 @@ pub async fn connect(app: AppHandle) -> CmdResult<()> {
     core::connect(&app).await
 }
 
+/// The notices raised before the frontend listened, once.
+#[tauri::command]
+pub fn take_notices(app: AppHandle) -> Vec<String> {
+    std::mem::take(&mut *app.state::<App>().pending_notices.lock().unwrap())
+}
+
 #[tauri::command]
 pub async fn disconnect(app: AppHandle) {
     core::disconnect(&app).await;
