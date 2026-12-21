@@ -1367,9 +1367,18 @@ pub fn build_probe_config(server: &Server, port: u16, settings: &Settings) -> Re
         }
     }
     proxy_everything(&mut config, &settings.direct_dns);
+    // Xray refuses a rule with nothing to match (what a rule that had only an
+    // inbound is now): "any network" says what it was.
+    if let Some(rules) = config.pointer_mut("/routing/rules").and_then(Value::as_array_mut) {
+        for rule in rules.iter_mut().filter_map(Value::as_object_mut) {
+            if rule.keys().all(|key| matches!(key.as_str(), "type" | "ruleTag" | "outboundTag" | "balancerTag")) {
+                rule.insert("network".into(), "tcp,udp".into());
+            }
+        }
+    }
 
     // Where the provider sends everything: its unconditional rule, if one is left.
-    let narrowing = ["domain", "ip", "source", "sourcePort", "port", "protocol", "inboundTag", "network", "user", "attrs"];
+    let narrowing = ["domain", "ip", "source", "sourcePort", "port", "protocol", "inboundTag", "user", "attrs", "localIP", "localPort"];
     let catch_all = config["routing"]["rules"]
         .as_array()
         .into_iter()

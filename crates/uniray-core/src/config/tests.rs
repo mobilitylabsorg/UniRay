@@ -1190,3 +1190,14 @@ fn provider_config_probe_refuses_a_config_without_proxies() {
     let config = json!({ "outbounds": [{ "tag": "direct", "protocol": "freedom" }] });
     assert!(build_probe_config(&config_server(config), 20001, &Settings::default()).is_err());
 }
+
+#[test]
+fn provider_config_probe_follows_a_network_catch_all_to_the_balancer() {
+    let mut config = provider_balancer_config();
+    config["routing"]["rules"] = json!([
+        { "domain": ["geosite:category-ru"], "outboundTag": "direct" },
+        { "type": "field", "network": "tcp,udp", "balancerTag": "Balancer_Exp" },
+    ]);
+    let probe = build_probe_config(&config_server(config), 20001, &Settings::default()).unwrap();
+    assert_eq!(probe["routing"]["rules"][0], json!({ "inboundTag": ["probe-in"], "balancerTag": "Balancer_Exp" }));
+}
