@@ -321,6 +321,9 @@ export interface Snapshot {
   /** Android TV / Google TV: the remote-control layout. */
   tv: boolean;
   testing: boolean;
+  /** Progress of the delay test: servers done and servers in all. */
+  testDone: number;
+  testTotal: number;
   /** What this edition offers: the Google Play one has no stealth mode and
    * no ad blocking (src-tauri/src/edition.rs). */
   features: { stealth: boolean; adBlock: boolean; updates: boolean };
@@ -344,6 +347,8 @@ export interface LogLine {
   time: number;
   level: "debug" | "info" | "warning" | "error" | "access";
   text: string;
+  /** The app that made the connection (access lines, desktop): its process name. */
+  app?: string;
 }
 
 export interface InstalledApp {
@@ -465,7 +470,10 @@ export const api = {
   corpOtpCode: (id: string) => invoke<{ code: string; remaining: number } | null>("corp_otp_code", { id }),
   connect: () => invoke<void>("connect"),
   disconnect: () => invoke<void>("disconnect"),
+  /** Notices raised before the window listened ("killSwitchTun"), once. */
+  takeNotices: () => invoke<string[]>("take_notices"),
   testDelays: (ids?: string[]) => invoke<void>("test_delays", { ids: ids ?? null }),
+  cancelDelayTest: () => invoke<void>("cancel_delay_test"),
   checkConnection: () => invoke<CheckResult>("check_connection"),
   listApps: () => invoke<InstalledApp[]>("list_apps"),
   /** Desktop: the running apps, one per executable name (the app picker of the routing rules). */
@@ -526,6 +534,9 @@ export const events = {
   /** Auto-failover switched the server, went back, stopped or found nothing. */
   failover: (handler: (notice: FailoverNotice) => void): Promise<UnlistenFn> =>
     listen<FailoverNotice>("failover", (event) => handler(event.payload)),
+  /** A one-line notice for the user: "killSwitchTun" (the mode was switched to TUN). */
+  notice: (handler: (kind: string) => void): Promise<UnlistenFn> =>
+    listen<string>("notice", (event) => handler(event.payload)),
   /** A connection waits for the one-time code of an OpenVPN network without a
    * key, or for the PIN of its hardware key. */
   corpOtp: (handler: (request: CorpAsk) => void): Promise<UnlistenFn> =>

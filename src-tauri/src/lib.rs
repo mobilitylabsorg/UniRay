@@ -16,6 +16,8 @@ mod monitor;
 mod panel;
 mod pins;
 mod network;
+#[cfg(desktop)]
+mod owner;
 mod nodes;
 mod processes;
 mod state;
@@ -111,6 +113,12 @@ pub fn run() {
 
             let mut store = Store::load(data_dir.join("state.json"));
             edition::restrict(&mut store.data.settings);
+            // Proxy mode with the Kill Switch (an old state file) would fail at the connect.
+            let switched_to_tun = store.data.settings.enforce_kill_switch_mode(cfg!(any(target_os = "macos", windows)));
+            if switched_to_tun {
+                eprintln!("uniray: the Kill Switch needs TUN mode: the mode is switched to TUN");
+                let _ = store.save();
+            }
             let device = device::detect(&mut store, &app.package_info().version.to_string());
             #[cfg(desktop)]
             let mixed_port = store.data.settings.mixed_port;
@@ -134,6 +142,10 @@ pub fn run() {
                 cp: sidecar("uniray-cp")?,
             };
             app.manage(App::new(store, device, paths));
+            if switched_to_tun {
+                // No window listens yet: the frontend takes it at its start.
+                app.state::<App>().pending_notices.lock().unwrap().push("killSwitchTun".into());
+            }
             app.manage(updater::Updates::default());
             updater::spawn_checks(handle.clone());
             deeplink::install(&handle);
@@ -154,6 +166,8 @@ pub fn run() {
                 // go on proxying and hold the port.
                 #[cfg(unix)]
                 tauri::async_runtime::spawn(async move { core::reap_stale_core(&stale_run_dir).await });
+                #[cfg(unix)]
+                spawn_signal_quit(handle.clone());
             }
             #[cfg(desktop)]
             subscriptions::spawn_auto_update(handle);
@@ -217,7 +231,9 @@ pub fn run() {
             corp::corp_reconnect,
             commands::connect,
             commands::disconnect,
+            commands::take_notices,
             commands::test_delays,
+            commands::cancel_delay_test,
             commands::check_connection,
             commands::list_apps,
             commands::system_colors,
@@ -264,6 +280,34 @@ pub fn run() {
             #[cfg(mobile)]
             let _ = (app, event);
         });
+}
+
+/// SIGTERM, SIGINT and SIGHUP (logout, `kill`, a terminal closed) quit the way
+/// the tray's Quit does: `exit` ends in RunEvent::Exit, which stops the core and
+/// restores the system proxy. Without it the proxy stayed on a dead port until
+/// the next launch. The startup restore (sysproxy::reset_if_stale) remains for
+/// SIGKILL and crashes. A second signal during the cleanup ends the process at
+/// once, so a stuck teardown cannot make the app unkillable.
+#[cfg(all(desktop, unix))]
+fn spawn_signal_quit(app: tauri::AppHandle) {
+    use tokio::signal::unix::{signal, SignalKind};
+    tauri::async_runtime::spawn(async move {
+        let (Ok(mut term), Ok(mut int), Ok(mut hup)) =
+            (signal(SignalKind::terminate()), signal(SignalKind::interrupt()), signal(SignalKind::hangup()))
+        else {
+            eprintln!("uniray: cannot listen for termination signals");
+            return;
+        };
+        for attempt in 0..2 {
+            tokio::select! { _ = term.recv() => {}, _ = int.recv() => {}, _ = hup.recv() => {} }
+            if attempt == 0 {
+                eprintln!("uniray: terminating signal, cleaning up");
+                app.exit(0);
+            } else {
+                std::process::exit(1);
+            }
+        }
+    });
 }
 
 /// Path of a bundled sidecar binary: it sits next to the app executable.

@@ -118,6 +118,13 @@ export const useAppStore = defineStore("app", () => {
       const { t } = i18n.global;
       toast(t(`failover.${notice.kind}`, { from: notice.from, to: notice.to }), notice.kind === "switched" || notice.kind === "recovered" ? "info" : "error");
     });
+    const showNotice = (kind: string) => {
+      const { t, te } = i18n.global;
+      if (te(`notices.${kind}`)) toast(t(`notices.${kind}`), "info");
+    };
+    await events.notice(showNotice);
+    // Raised at the start, before this listener: the mode switched on load.
+    for (const kind of await api.takeNotices().catch(() => [] as string[])) showNotice(kind);
     await events.log((line) => {
       logs.value.push(line);
       if (logs.value.length > MAX_LOG_LINES) {
@@ -158,6 +165,7 @@ export const useAppStore = defineStore("app", () => {
       const title = t("errors.coreChain", { chains });
       return detail ? `${title}: ${detail}` : title;
     }
+    if (error.code === "tunDnsChain") return t("errors.tunDnsChain", { chains: error.message });
     const key = `errors.${error.code}`;
     const title = te(key) ? t(key) : t("errors.other");
     const detailed = ["update", "corpVia", "core", "coreStopped", "teardown", "network", "http", "invalidLink", "invalidConfig", "invalidSettings", "other", "io"];

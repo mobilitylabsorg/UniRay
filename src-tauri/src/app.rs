@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -55,6 +55,12 @@ pub struct App {
     pub generation: AtomicU64,
     pub logs: Mutex<VecDeque<LogLine>>,
     pub testing: AtomicBool,
+    /// Servers of the running delay test that have a result, and how many it
+    /// has (both 0 when none runs).
+    pub test_done: AtomicUsize,
+    pub test_total: AtomicUsize,
+    /// The user cancelled the running delay test: no batch starts after this.
+    pub test_cancel: AtomicBool,
     /// Running on a TV (Android TV / Google TV): the frontend switches to its
     /// remote-control layout. Set once the device info is in.
     pub tv: AtomicBool,
@@ -68,6 +74,9 @@ pub struct App {
     pub paths: Paths,
     /// Direct HTTP client, ignoring any proxy environment.
     pub http: reqwest::Client,
+    /// Notices from before the window listened (`notice` events), handed to
+    /// the frontend once by `take_notices`.
+    pub pending_notices: Mutex<Vec<String>>,
 }
 
 impl App {
@@ -80,6 +89,9 @@ impl App {
             generation: AtomicU64::new(0),
             logs: Mutex::new(VecDeque::new()),
             testing: AtomicBool::new(false),
+            test_done: AtomicUsize::new(0),
+            test_total: AtomicUsize::new(0),
+            test_cancel: AtomicBool::new(false),
             tv: AtomicBool::new(false),
             handoff: Mutex::new(None),
             traffic: Mutex::new(Traffic::default()),
@@ -92,6 +104,7 @@ impl App {
                 .timeout(Duration::from_secs(30))
                 .build()
                 .expect("static HTTP client configuration"),
+            pending_notices: Mutex::new(Vec::new()),
         }
     }
 
@@ -127,6 +140,9 @@ pub struct Snapshot {
     pub platform: &'static str,
     /// A delay test is in progress.
     pub testing: bool,
+    /// Progress of the delay test: servers done and servers in all.
+    pub test_done: usize,
+    pub test_total: usize,
     /// A TV: remote-control layout.
     pub tv: bool,
     /// What this edition offers (the Google Play one has no stealth mode).
@@ -158,6 +174,8 @@ pub fn snapshot(app: &AppHandle) -> Snapshot {
         version: device.app_version.clone(),
         platform: std::env::consts::OS,
         testing: state.testing.load(Ordering::Relaxed),
+        test_done: state.test_done.load(Ordering::Relaxed),
+        test_total: state.test_total.load(Ordering::Relaxed),
         tv: state.tv.load(Ordering::Relaxed),
         features: crate::edition::FEATURES,
         corps: store.data.corps.iter().map(crate::corp::CorpView::of).collect(),
@@ -175,4 +193,10 @@ pub fn emit_state(app: &AppHandle) {
     let _ = app.emit(STATE_EVENT, snapshot(app));
     #[cfg(desktop)]
     crate::tray::refresh(app);
+}
+
+/// Whether the user cancelled the running delay test; the test stops before
+/// its next batch.
+pub fn test_cancelled(app: &AppHandle) -> bool {
+    app.state::<App>().test_cancel.load(Ordering::Relaxed)
 }

@@ -3,6 +3,7 @@ package dev.uniray.app
 import android.content.Context
 import android.net.Network
 import android.os.ParcelFileDescriptor
+import android.util.Log
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.InetAddress
@@ -246,8 +247,16 @@ object DelayProbe {
       connection.instanceFollowRedirects = false
       val code = connection.responseCode
       (connection.errorStream ?: connection.inputStream).use { it.readBytes() }
-      if (code in 200..299) (System.nanoTime() - started) / 1_000_000L else -1L
+      if (code in 200..299) {
+        (System.nanoTime() - started) / 1_000_000L
+      } else {
+        Log.w("DelayProbe", "probe through port $port answered HTTP $code")
+        -1L
+      }
     } catch (e: Exception) {
+      // Not silent: a failure of every server at once (as with plain HTTP
+      // refused by the network security policy) must be findable in logcat.
+      Log.w("DelayProbe", "probe through port $port failed: $e")
       -1L
     }
   }

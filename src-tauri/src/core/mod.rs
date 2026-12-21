@@ -284,6 +284,9 @@ const ENGINE_PROBES_AT_ONCE: usize = 4;
 pub(crate) async fn probe_engines(app: &AppHandle, servers: &[Server], on_result: &(impl Fn(&str, i64) + Sync)) {
     let settings = app.state::<App>().store.lock().unwrap().data.settings.clone();
     for batch in servers.chunks(ENGINE_PROBES_AT_ONCE) {
+        if crate::app::test_cancelled(app) {
+            return;
+        }
         futures_util::future::join_all(batch.iter().map(|server| async {
             let delay = match prepare_engine(app, server, &settings).await {
                 Ok(Some(run)) => run_engine_probe(app, &run, &settings.probe_url).await,
@@ -500,6 +503,17 @@ async fn start(app: &AppHandle, with_server: bool, corps: Vec<String>) -> CmdRes
     let state = app.state::<App>();
     let mut running = state.running.lock().await;
     crate::monitor::stop(app);
+
+    // The mode may disagree with the Kill Switch (an old state, autoConnect):
+    // fix it before the connect, and say so.
+    let normalized = state
+        .update(|store| store.data.settings.enforce_kill_switch_mode(cfg!(any(target_os = "macos", windows))))
+        .unwrap_or(false);
+    if normalized {
+        logs::push(app, "[Warning] the Kill Switch needs TUN mode: the mode is switched to TUN");
+        let _ = tauri::Emitter::emit(app, "notice", "killSwitchTun");
+        emit_state(app);
+    }
 
     let (server, settings, corps) = {
         let store = state.store.lock().unwrap();

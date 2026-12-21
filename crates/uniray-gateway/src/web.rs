@@ -10,6 +10,7 @@
 //! GET  /api/logs      the last log lines
 //! GET  /api/connections   recent connections, one row per address
 //! POST /api/rule      {"host": "...", "action": "proxy"|"direct"|"block"|"default"}
+//! POST /api/ru-direct {"enabled": true|false}   local networks and RU directly
 //! GET  /api/services  the services catalog with the choices made
 //! POST /api/service   {"id": "...", "action": "default"|"proxy"|"direct"|"block"}
 //! POST /api/password  {"action": "generate"|"dismiss"}
@@ -104,6 +105,13 @@ fn handle(app: &'static App, mut request: Request) {
                 _ => Err("missing host or action".to_owned()),
             },
             None => Err("bad request".to_owned()),
+        },
+        (Method::Post, "/api/ru-direct") => match read_json(&mut request).and_then(|body| body["enabled"].as_bool()) {
+            Some(on) => {
+                app.set_ru_direct(on);
+                Ok(json!({ "ok": true }))
+            }
+            None => Err("missing enabled".to_owned()),
         },
         (Method::Get, "/api/services") => Ok(app.services()),
         (Method::Post, "/api/service") => match read_json(&mut request) {

@@ -46,10 +46,10 @@ const select = (server: Server) => store.run(() => api.selectServer(server.id));
       <button
         v-if="store.isTv"
         class="btn-outline"
-        :disabled="testing || store.servers.length === 0"
-        @click="store.run(() => api.testDelays())"
+        :disabled="!testing && store.servers.length === 0"
+        @click="testing ? api.cancelDelayTest() : store.run(() => api.testDelays())"
       >
-        <AppIcon name="zap" :size="16" :class="testing ? 'animate-pulse' : ''" />{{ testing ? t("servers.testing") : t("servers.testAllShort") }}
+        <AppIcon :name="testing ? 'close' : 'zap'" :size="16" :class="testing ? 'animate-pulse' : ''" />{{ testing ? t("servers.cancelTest") : t("servers.testAllShort") }}
       </button>
       <RouterLink v-if="store.servers.length" :to="{ name: 'servers' }" class="all">
         {{ t("servers.all", { n: store.servers.length }) }}<AppIcon name="chevron" :size="14" />
