@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { LogLine, Rule } from "./api";
-import { connectionsOf, parseAccess, routeOf, ruleFor, withRule } from "./connections";
+import { appsIn, connectionsOf, groupByApp, NO_APP, ofApp, parseAccess, routeOf, ruleFor, sortByApp, withRule } from "./connections";
 
 const line = (id: number, text: string, level: LogLine["level"] = "access"): LogLine => ({ id, time: 1000 + id, level, text });
 
@@ -90,5 +90,41 @@ describe("withRule", () => {
     const next = withRule(rules, { host: "10.1.2.3", kind: "ip" }, "proxy", "new");
     expect(next[0]).toEqual({ id: "new", kind: "ip", value: "10.1.2.3", action: "proxy", enabled: true });
     expect(next).toHaveLength(2);
+  });
+});
+
+describe("apps", () => {
+  const withApp = (id: number, text: string, app?: string): LogLine => ({ ...line(id, text), app });
+  const rows = connectionsOf([
+    withApp(1, "from 127.0.0.1:1 accepted tcp:a.com:443 [mixed -> proxy]", "chrome.exe"),
+    withApp(2, "from 127.0.0.1:2 accepted tcp:b.com:443 [mixed -> direct]", "Telegram"),
+    withApp(3, "from 127.0.0.1:3 accepted tcp:c.com:443 [mixed -> direct]"),
+    withApp(4, "from 127.0.0.1:4 accepted tcp:a.com:443 [mixed -> proxy]", "Telegram"),
+    withApp(5, "from 127.0.0.1:5 accepted tcp:a.com:443 [mixed -> proxy]", "chrome.exe"),
+  ]);
+
+  it("collects the apps of a host without repeats", () => {
+    expect(rows.find((row) => row.host === "a.com")?.apps).toEqual(["chrome.exe", "Telegram"]);
+    expect(rows.find((row) => row.host === "c.com")?.apps).toEqual([]);
+  });
+
+  it("counts, filters, sorts and groups by app", () => {
+    expect(appsIn(rows)).toEqual([
+      { app: "Telegram", count: 2 },
+      { app: "chrome.exe", count: 1 },
+    ].sort((a, b) => b.count - a.count || a.app.localeCompare(b.app)));
+    expect(ofApp(rows, "Telegram").map((row) => row.host).sort()).toEqual(["a.com", "b.com"]);
+    expect(ofApp(rows, NO_APP).map((row) => row.host)).toEqual(["c.com"]);
+    expect(ofApp(rows, null)).toHaveLength(3);
+    expect(sortByApp(rows).map((row) => row.host)).toEqual(["a.com", "b.com", "c.com"]);
+    const groups = groupByApp(rows);
+    expect(groups.map((group) => group.app)).toEqual(["chrome.exe", "Telegram", NO_APP]);
+    expect(groups[1].items.map((row) => row.host).sort()).toEqual(["a.com", "b.com"]);
+  });
+
+  it("matches an app's rule regardless of case", () => {
+    const rule: Rule = { id: "r", kind: "process", value: "Telegram", action: "proxy", enabled: true };
+    expect(ruleFor([rule], { host: "telegram", kind: "process" })).toBe(rule);
+    expect(withRule([rule], { host: "Telegram", kind: "process" }, "direct", "n")[0].action).toBe("direct");
   });
 });

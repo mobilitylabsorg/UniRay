@@ -122,6 +122,30 @@ fn own(access: &Access) -> bool {
     matches!(access.outbound.as_str(), "dns-out" | "metrics" | "dns")
 }
 
+/// Where dnsmasq on OpenWrt keeps the DHCP leases.
+pub const LEASES: &str = "/tmp/dhcp.leases";
+
+/// The names of the devices from dnsmasq's lease file, one lease per line:
+/// `expiry mac ip hostname clientid`. A device that gave no name has `*`.
+/// Returns address -> hostname.
+pub fn parse_leases(text: &str) -> HashMap<String, String> {
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let (_expiry, _mac, ip, name) = (fields.next()?, fields.next()?, fields.next()?, fields.next()?);
+            (name != "*" && ip.parse::<IpAddr>().is_ok()).then(|| (ip.to_owned(), name.to_owned()))
+        })
+        .collect()
+}
+
+/// The names for the devices (addresses) the rows were made by.
+pub fn devices_of(rows: &[Connection], leases: &HashMap<String, String>) -> HashMap<String, String> {
+    rows.iter()
+        .flat_map(|row| row.sources.iter())
+        .filter_map(|source| leases.get(source).map(|name| (source.clone(), name.clone())))
+        .collect()
+}
+
 /// One row per host, the latest first. `lines` are `(unix ms, text)`, oldest first.
 pub fn summarize<'a>(lines: impl IntoIterator<Item = (u64, &'a str)>) -> Vec<Connection> {
     let mut by_host: HashMap<String, Connection> = HashMap::new();
@@ -229,5 +253,22 @@ mod tests {
         assert_eq!((a.count, a.port, a.route, a.last), (2, 80, "direct", 3));
         assert_eq!(a.sources, ["10.0.0.2", "10.0.0.3"]);
         assert_eq!((rows[0].kind, a.kind), ("ip", "domain"));
+    }
+
+    #[test]
+    fn leases_give_device_names() {
+        let leases = parse_leases(
+            "1734800000 aa:bb:cc:dd:ee:01 192.168.8.101 iPhone-Denis 01:aa:bb:cc:dd:ee:01\n\
+             1734800001 aa:bb:cc:dd:ee:02 192.168.8.102 * *\n\
+             garbage\n\
+             1734800002 aa:bb:cc:dd:ee:03 192.168.8.103 laptop\n",
+        );
+        assert_eq!(leases.len(), 2);
+        assert_eq!(leases["192.168.8.101"], "iPhone-Denis");
+        assert_eq!(leases["192.168.8.103"], "laptop");
+        let rows = summarize([(1, "from 192.168.8.101:5 accepted tcp:a.com:443 [tun -> proxy]"), (2, "from 192.168.8.102:5 accepted tcp:b.com:443 [tun -> proxy]")]);
+        let devices = devices_of(&rows, &leases);
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices["192.168.8.101"], "iPhone-Denis");
     }
 }

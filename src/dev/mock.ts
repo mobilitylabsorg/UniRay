@@ -144,6 +144,8 @@ const snapshot = {
   platform: params.has("phone") ? "android" : "macos",
   tv: params.has("tv"),
   testing: false,
+  testDone: 0,
+  testTotal: 0,
   features: { stealth: true, adBlock: true, updates: true },
   corps: [corp("office", "Офис"), corp("lab", "Тестовый стенд")],
   corpAvailable: true,

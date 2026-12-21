@@ -261,6 +261,15 @@ function updated(subscription: Subscription): string {
     : t("servers.never");
 }
 
+/** "Testing… 148/563" while a test of several servers runs. */
+const testProgress = computed(() => {
+  const snapshot = store.snapshot;
+  if (!testing.value) return "";
+  return snapshot && snapshot.testTotal > 1
+    ? t("servers.testingProgress", { done: snapshot.testDone, total: snapshot.testTotal })
+    : t("servers.testing");
+});
+
 function testAll() {
   return store.run(() => api.testDelays());
 }
@@ -345,14 +354,15 @@ async function confirm() {
       </button>
       <button
         class="btn-outline"
-        :disabled="testing || store.servers.length === 0"
-        :aria-label="t('servers.testAll')"
-        :title="t('servers.testAll')"
-        @click="testAll"
+        :disabled="!testing && store.servers.length === 0"
+        :aria-label="testing ? t('servers.cancelTest') : t('servers.testAll')"
+        :title="testing ? t('servers.cancelTest') : t('servers.testAll')"
+        @click="testing ? api.cancelDelayTest() : testAll()"
       >
-        <AppIcon name="zap" :size="16" :class="testing ? 'animate-pulse' : ''" />
-        <span class="max-[480px]:hidden">{{ testing ? t("servers.testing") : t("servers.testAllShort") }}</span>
+        <AppIcon :name="testing ? 'close' : 'zap'" :size="16" :class="testing ? 'animate-pulse' : ''" />
+        <span class="max-[480px]:hidden">{{ testing ? t("servers.cancelTest") : t("servers.testAllShort") }}</span>
       </button>
+      <span v-if="testing" class="text-muted text-sm tabular-nums" aria-live="polite">{{ testProgress }}</span>
       <button class="btn-outline add" @click="importing = true">
         <AppIcon name="plus" :size="16" />{{ t("servers.import") }}
       </button>

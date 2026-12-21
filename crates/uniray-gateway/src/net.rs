@@ -32,6 +32,80 @@ pub fn tunnel_routes(also_exclude: &[Ipv4Addr]) -> Vec<String> {
     routes::all_but(false, &holes)
 }
 
+/// The routing table and rule priority of `TUN_CLIENTS`.
+const CLIENT_TABLE: &str = "7417";
+const CLIENT_PRIORITY: &str = "7417";
+
+/// Whether `value` is an IPv4 address or prefix, as `TUN_CLIENTS` takes.
+pub fn valid_client(value: &str) -> bool {
+    let (ip, len) = value.split_once('/').unwrap_or((value, "32"));
+    ip.parse::<Ipv4Addr>().is_ok() && len.parse::<u8>().is_ok_and(|len| len <= 32)
+}
+
+/// The `ip` commands that send `clients` into `tun` and nothing else: one
+/// rule per client to a table of its own whose default is the tunnel, the
+/// local ranges thrown back to the main table so the LAN and the router
+/// stay reachable. If the tunnel goes away its route goes with it, and the
+/// clients fall through to the normal routes (direct), never to nothing.
+pub fn client_routing_commands(tun: &str, clients: &[String]) -> Vec<Vec<String>> {
+    let mut commands = vec![vec!["route", "replace", "default", "dev", tun, "table", CLIENT_TABLE]];
+    for local in LOCAL_V4 {
+        commands.push(vec!["route", "replace", "throw", local, "table", CLIENT_TABLE]);
+    }
+    let mut commands: Vec<Vec<String>> =
+        commands.into_iter().map(|command| command.into_iter().map(str::to_owned).collect()).collect();
+    for client in clients.iter().filter(|client| valid_client(client)) {
+        commands.push(
+            ["rule", "add", "from", client, "lookup", CLIENT_TABLE, "priority", CLIENT_PRIORITY]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        );
+    }
+    commands
+}
+
+fn ip(args: &[String]) -> Result<(), String> {
+    let output = std::process::Command::new("ip").args(args).output().map_err(|err| format!("ip: {err}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!("ip {}: {}", args.join(" "), String::from_utf8_lossy(&output.stderr).trim()))
+    }
+}
+
+/// Removes what [`client_routing_commands`] added; harmless when nothing is.
+pub fn clear_client_routing() {
+    let delete: Vec<String> = ["rule", "del", "priority", CLIENT_PRIORITY].into_iter().map(str::to_owned).collect();
+    // One rule per client, all at our priority.
+    for _ in 0..256 {
+        if ip(&delete).is_err() {
+            break;
+        }
+    }
+    let _ = ip(&["route", "flush", "table", CLIENT_TABLE].map(str::to_owned));
+}
+
+/// Sends `clients` into `tun` once Xray has created it (see
+/// [`client_routing_commands`]). Replies from the tunnel to a client come in
+/// on `tun` from addresses the main table routes elsewhere, so strict
+/// reverse path filtering is relaxed there.
+pub fn apply_client_routing(tun: &str, clients: &[String]) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !std::path::Path::new(&format!("/sys/class/net/{tun}")).exists() {
+        if Instant::now() >= deadline {
+            return Err(format!("{tun} did not appear"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    clear_client_routing();
+    let _ = std::fs::write(format!("/proc/sys/net/ipv4/conf/{tun}/rp_filter"), b"2");
+    for command in client_routing_commands(tun, clients) {
+        ip(&command)?;
+    }
+    Ok(())
+}
+
 /// Nameservers of the container (`dns=` of the RouterOS container).
 pub fn system_nameservers() -> Vec<Ipv4Addr> {
     std::fs::read_to_string("/etc/resolv.conf")
@@ -178,6 +252,24 @@ pub fn tcp_ping(host: &str, port: u16, iface: Option<&str>, timeout: Duration) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clients_get_a_table_of_their_own_and_skip_bad_entries() {
+        let clients = ["192.168.8.225".to_owned(), "10.1.2.0/24".to_owned(), "tv".to_owned(), "1.2.3.4/40".to_owned()];
+        let commands: Vec<String> = client_routing_commands("uniray0", &clients).iter().map(|c| c.join(" ")).collect();
+        assert_eq!(commands[0], "route replace default dev uniray0 table 7417");
+        assert!(commands.contains(&"route replace throw 192.168.0.0/16 table 7417".to_owned()));
+        let rules: Vec<&String> = commands.iter().filter(|c| c.starts_with("rule ")).collect();
+        assert_eq!(
+            rules,
+            [
+                "rule add from 192.168.8.225 lookup 7417 priority 7417",
+                "rule add from 10.1.2.0/24 lookup 7417 priority 7417",
+            ]
+        );
+        // The rules come last: the table is ready before anything uses it.
+        assert!(commands.last().unwrap().starts_with("rule "));
+    }
 
     fn covered(routes: &[String], ip: &str) -> bool {
         routes.iter().any(|route| routes::covers(route, ip.parse().unwrap()))

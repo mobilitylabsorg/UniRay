@@ -63,6 +63,9 @@ pub struct State {
     pub rules: Vec<Rule>,
     /// What the Services page chose; a missing id is `Default`.
     pub services: BTreeMap<String, ServiceAction>,
+    /// Local networks and Russian sites go directly (see
+    /// `uniray_core::routing::local_and_ru_direct_rules`).
+    pub ru_direct: bool,
 }
 
 /// What it takes to build the core's config again with other rules, so that
@@ -108,6 +111,9 @@ struct Saved {
     rules: Vec<Rule>,
     #[serde(deserialize_with = "lenient_services")]
     services: BTreeMap<String, ServiceAction>,
+    /// The page's choice for "local and RU directly"; absent until it is made,
+    /// then `RU_DIRECT` no longer counts.
+    ru_direct: Option<bool>,
 }
 
 /// The service map without the entries whose action this build does not know.
@@ -154,6 +160,7 @@ impl App {
             subscriptions: saved.subscriptions.clone(),
             rules: saved.rules.clone(),
             services: saved.services.clone(),
+            ru_direct: saved.ru_direct.unwrap_or(options.ru_direct),
             ..State::default()
         };
         state.selected = saved
@@ -433,7 +440,9 @@ impl App {
             IpAddr::V4(ip) => Some(ip),
             IpAddr::V6(_) => None,
         }));
-        let routes = net::tunnel_routes(&excluded);
+        // With `TUN_CLIENTS` Xray installs no routes: only those devices are
+        // sent into the tunnel, by policy routing (see `net`).
+        let routes = if self.options.tun_clients.is_empty() { net::tunnel_routes(&excluded) } else { Vec::new() };
         let settings = Settings {
             custom_rules: self.custom_rules(),
             mode: Mode::Tun,
@@ -517,6 +526,12 @@ impl App {
             None => None,
         };
 
+        if self.options.tun && !self.options.tun_clients.is_empty() {
+            match net::apply_client_routing(&self.options.tun_name, &self.options.tun_clients) {
+                Ok(()) => self.log(format!("uniray: tunnel for {} only", self.options.tun_clients.join(", "))),
+                Err(err) => self.log(format!("uniray: client routing: {err}")),
+            }
+        }
         self.log(format!("uniray: connected to {}", server.name));
         let hot = api_port.map(|api_port| Hot { server: server.clone(), settings, runtime, api_port, config: built.config });
         *self.core.lock().unwrap() = Some(Core { child, hot, engine, metrics_port, proxy_tags: built.proxy_tags });
@@ -528,6 +543,9 @@ impl App {
 
     pub fn stop_core(&self) {
         let Some(mut core) = self.core.lock().unwrap().take() else { return };
+        if self.options.tun && !self.options.tun_clients.is_empty() {
+            net::clear_client_routing();
+        }
         terminate(&mut core.child);
         if let Some(engine) = core.engine.as_mut() {
             engine.stop();
@@ -628,6 +646,8 @@ impl App {
             rows.truncate(connections::ROWS);
             rows
         };
+        // The router has no processes to name: the device is the label.
+        let devices = std::fs::read_to_string(connections::LEASES).map(|text| connections::devices_of(&rows, &connections::parse_leases(&text))).unwrap_or_default();
         let state = self.state.lock().unwrap();
         let rows: Vec<Value> = rows
             .into_iter()
@@ -642,7 +662,10 @@ impl App {
             "enabled": self.options.access_log,
             "running": state.status == Status::Running,
             "connections": rows,
+            "devices": devices,
             "rules": state.rules.len(),
+            "ruleList": state.rules.iter().map(|rule| json!({ "host": rule.value, "kind": rule.kind, "action": rule.action })).collect::<Vec<_>>(),
+            "ruDirect": { "enabled": state.ru_direct, "geoSite": self.geo.site, "geoIp": self.geo.ip },
             "applying": self.applying(),
         })
     }
@@ -664,7 +687,7 @@ impl App {
     /// Sends one address to `action` from now on; `None` takes its rule away.
     pub fn set_rule(&'static self, host: &str, action: Option<RuleAction>) -> Result<(), String> {
         let host = host.trim().to_ascii_lowercase();
-        let kind = valid_host(&host)?;
+        let kind = valid_host(&host, self.geo)?;
         {
             let mut state = self.state.lock().unwrap();
             let known = state.rules.iter().position(|rule| rule.kind == kind && rule.value.eq_ignore_ascii_case(&host));
@@ -706,6 +729,18 @@ impl App {
         Ok(())
     }
 
+    /// Turns "local and RU directly" on or off.
+    pub fn set_ru_direct(&'static self, on: bool) {
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.ru_direct == on {
+                return;
+            }
+            state.ru_direct = on;
+        }
+        self.changed();
+    }
+
     /// Saves the rules and applies them once the changes stop coming.
     fn changed(&'static self) {
         self.save();
@@ -720,11 +755,18 @@ impl App {
         });
     }
 
-    /// The user's rules first, then the services they chose (see catalog.rs).
+    /// The user's rules first, then the services they chose (see catalog.rs),
+    /// then, if it is on, the "local and RU directly" preset: the services are
+    /// the more specific choice, and the preset still comes before everything
+    /// a provider's own config says (the core puts these rules in front of
+    /// its routing), so it works for config servers too.
     fn custom_rules(&self) -> Vec<Rule> {
         let state = self.state.lock().unwrap();
         let mut rules = state.rules.clone();
         rules.extend(catalog::rules(&state.services, self.geo));
+        if state.ru_direct {
+            rules.extend(uniray_core::routing::local_and_ru_direct_rules(self.geo.site, self.geo.ip));
+        }
         rules
     }
 
@@ -941,6 +983,7 @@ impl App {
                 subscriptions: state.subscriptions.clone(),
                 rules: state.rules.clone(),
                 services: state.services.clone(),
+                ru_direct: Some(state.ru_direct),
             }
         };
         write_saved(&self.options, &saved);
@@ -1115,20 +1158,50 @@ fn rule_kind(kind: &str) -> RuleKind {
     if kind == "ip" { RuleKind::Ip } else { RuleKind::Domain }
 }
 
-/// What a rule from the page may name: a domain made of plain characters or
-/// an IP address. Nothing that Xray reads as another kind of matcher
-/// (`geosite:`, `regexp:`, a CIDR) gets through, since the page's rules are
-/// meant for single addresses.
-fn valid_host(host: &str) -> Result<RuleKind, String> {
+/// What a rule from the page may name: a domain made of plain characters, an
+/// IP address, an IPv4 or IPv6 subnet (`10.0.0.0/8`), or `geoip:xx` /
+/// `geosite:name`, the last two only when Xray has the database. The other
+/// matchers Xray reads (`regexp:`, `keyword:`, `ext:`, `full:`, `domain:`)
+/// do not get through: a regular expression or a substring can catch far
+/// more than its author means, and the page is not the place for them.
+fn valid_host(host: &str, geo: Geo) -> Result<RuleKind, String> {
     if connections::is_ip(host) {
         return Ok(RuleKind::Ip);
+    }
+    if let Some((address, prefix)) = host.split_once('/') {
+        let max = match address.parse::<IpAddr>() {
+            Ok(IpAddr::V4(_)) => 32,
+            Ok(IpAddr::V6(_)) => 128,
+            Err(_) => return Err("not a subnet: expected 10.0.0.0/8 or 2001:db8::/32".into()),
+        };
+        // A prefix of 0 is "the whole internet", not what a rule for a subnet means.
+        let in_range = prefix.bytes().all(|byte| byte.is_ascii_digit()) && prefix.parse::<u8>().is_ok_and(|bits| (1..=max).contains(&bits));
+        return if in_range { Ok(RuleKind::Ip) } else { Err(format!("the prefix must be from 1 to {max}")) };
+    }
+    if let Some(code) = host.strip_prefix("geoip:") {
+        let plain = !code.is_empty() && code.len() <= 32 && code.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_');
+        return match (plain, geo.ip) {
+            (false, _) => Err("geoip: takes a country code such as ru, or private".into()),
+            (true, false) => Err("geoip.dat is not installed (see the README)".into()),
+            (true, true) => Ok(RuleKind::Ip),
+        };
+    }
+    if let Some(name) = host.strip_prefix("geosite:") {
+        // `name`, or `name@attribute` (`geosite:google@cn`), as Xray spells them.
+        let part = |text: &str| !text.is_empty() && text.len() <= 64 && text.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_' | b'!' | b'.'));
+        let (list, attribute) = name.split_once('@').map_or((name, None), |(list, attribute)| (list, Some(attribute)));
+        return match (part(list) && attribute.is_none_or(part), geo.site) {
+            (false, _) => Err("geosite: takes a list name such as category-ru".into()),
+            (true, false) => Err("geosite.dat is not installed (see the README)".into()),
+            (true, true) => Ok(RuleKind::Domain),
+        };
     }
     let plain = host.len() <= 253
         && host.contains('.')
         && !host.starts_with(['.', '-'])
         && !host.ends_with(['.', '-'])
         && host.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-' || byte == b'_');
-    if plain { Ok(RuleKind::Domain) } else { Err("not a domain name or an IP address".into()) }
+    if plain { Ok(RuleKind::Domain) } else { Err("not a domain name, IP address, subnet or geoip:/geosite: list".into()) }
 }
 
 pub fn now_millis() -> u64 {
@@ -1174,13 +1247,39 @@ mod tests {
     }
 
     #[test]
-    fn rules_from_the_page_name_single_addresses() {
-        assert_eq!(valid_host("example.com"), Ok(RuleKind::Domain));
-        assert_eq!(valid_host("10.0.0.1"), Ok(RuleKind::Ip));
-        assert_eq!(valid_host("2001:db8::1"), Ok(RuleKind::Ip));
-        for bad in ["", "geosite:google", "regexp:.*", "a b.com", "10.0.0.0/8", "localhost", ".com", "domain:x.com", "x.com\n"] {
-            assert!(valid_host(bad).is_err(), "{bad}");
+    fn rules_from_the_page_name_addresses_subnets_and_geo_lists() {
+        let both = Geo { site: true, ip: true };
+        assert_eq!(valid_host("example.com", both), Ok(RuleKind::Domain));
+        assert_eq!(valid_host("10.0.0.1", both), Ok(RuleKind::Ip));
+        assert_eq!(valid_host("2001:db8::1", both), Ok(RuleKind::Ip));
+        for subnet in ["10.0.0.0/8", "213.180.192.0/19", "192.168.1.5/32", "2001:db8::/32", "fe80::/10"] {
+            assert_eq!(valid_host(subnet, both), Ok(RuleKind::Ip), "{subnet}");
         }
+        assert_eq!(valid_host("geoip:ru", both), Ok(RuleKind::Ip));
+        assert_eq!(valid_host("geoip:private", both), Ok(RuleKind::Ip));
+        assert_eq!(valid_host("geosite:category-ru", both), Ok(RuleKind::Domain));
+        assert_eq!(valid_host("geosite:google@cn", both), Ok(RuleKind::Domain));
+        assert_eq!(valid_host("geosite:geolocation-!cn", both), Ok(RuleKind::Domain));
+        let bad = [
+            "", "a b.com", "localhost", ".com", "domain:x.com", "x.com\n", "regexp:.*", "keyword:ads", "ext:file.dat:tag", "full:x.com",
+            "10.0.0.0/33", "10.0.0.0/0", "10.0.0.0/", "10.0.0.0/-8", "10.0.0.0/+8", "10.0.0.0/8/8", "example.com/24", "2001:db8::/129", "/8",
+            "geoip:", "geoip:RU", "geoip:r u", "geoip:ru,us", "geosite:", "geosite:a@", "geosite:@cn", "geosite:a b", "geosite:regexp:x", "geosite:a/b",
+        ];
+        for bad in bad {
+            assert!(valid_host(bad, both).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn geo_matchers_need_their_databases() {
+        let none = Geo::default();
+        assert!(valid_host("geoip:ru", none).unwrap_err().contains("geoip.dat"));
+        assert!(valid_host("geosite:category-ru", none).unwrap_err().contains("geosite.dat"));
+        assert!(valid_host("geoip:ru", Geo { site: true, ip: false }).is_err());
+        assert!(valid_host("geosite:category-ru", Geo { site: false, ip: true }).is_err());
+        // Nothing else needs a database.
+        assert_eq!(valid_host("10.0.0.0/8", none), Ok(RuleKind::Ip));
+        assert_eq!(valid_host("example.com", none), Ok(RuleKind::Domain));
     }
 
     #[test]

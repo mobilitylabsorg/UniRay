@@ -22,6 +22,10 @@ pub struct LogLine {
     /// `debug`, `info`, `warning`, `error` or `access`.
     pub level: &'static str,
     pub text: String,
+    /// The app that made the connection (access lines, desktop): the process
+    /// name, when the system told it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -97,6 +101,7 @@ fn push_line(app: &AppHandle, raw: &str, to_file: bool) {
         time: now_millis(),
         level,
         text: text.to_owned(),
+        app: if level == "access" { owner_of(text) } else { None },
     };
     {
         let state = app.state::<App>();
@@ -114,6 +119,16 @@ fn push_line(app: &AppHandle, raw: &str, to_file: bool) {
     let _ = to_file;
     let _ = app.emit(EVENT, line);
     crate::corp::on_log(app, raw);
+}
+
+#[cfg(desktop)]
+fn owner_of(text: &str) -> Option<String> {
+    crate::owner::of_access_line(text)
+}
+
+#[cfg(not(desktop))]
+fn owner_of(_text: &str) -> Option<String> {
+    None
 }
 
 /// The outbound an access log line says a connection to one of `targets`
@@ -331,7 +346,7 @@ mod tests {
 
     #[test]
     fn last_problem_prefers_errors() {
-        let line = |id, level, text: &str| LogLine { id, time: 0, level, text: text.into() };
+        let line = |id, level, text: &str| LogLine { id, time: 0, level, text: text.into(), app: None };
         let logs: VecDeque<LogLine> = [
             line(1, "error", "the real cause"),
             line(2, "warning", "a later warning"),

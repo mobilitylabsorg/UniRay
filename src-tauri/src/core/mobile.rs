@@ -701,6 +701,9 @@ pub async fn measure_delays(
     if settings.delay_test_mode == uniray_core::model::DelayTestMode::Tcp {
         const BATCH_SIZE: usize = 40;
         for batch in servers.chunks(BATCH_SIZE) {
+            if crate::app::test_cancelled(app) {
+                break;
+            }
             let answer = call::<DelayResponse>(
                 app,
                 "measureTcp",
@@ -752,8 +755,40 @@ pub async fn measure_delays(
     // The plugin runs the core and times through it, connected too: it binds
     // the core's sockets to the real network under the VPN, so these are the
     // servers' delays, not the tunnel's.
+    // A provider's config runs as a whole, one core for each (see
+    // `config::build_probe_config`).
+    let (own_core, valid_servers): (Vec<&Server>, Vec<&Server>) =
+        valid_servers.into_iter().partition(|server| config::probe_needs_own_core(server, &all_servers, &settings));
+    for server in own_core {
+        if crate::app::test_cancelled(app) {
+            return Ok(());
+        }
+        let port = super::free_port();
+        let answer = match port.as_ref().map(|port| config::build_probe_config(server, *port, &settings)) {
+            Ok(Ok(probe)) => {
+                call::<DelayResponse>(
+                    app,
+                    "measureDelays",
+                    json!({
+                        "config": probe.to_string(),
+                        "ports": [port.as_ref().ok()],
+                        "url": settings.probe_url,
+                        "timeout": super::PROBE_TIMEOUT.as_secs(),
+                    }),
+                )
+                .await
+                .ok()
+                .and_then(|resp| resp.delays.first().copied())
+            }
+            _ => None,
+        };
+        on_result(&server.id, answer.unwrap_or(-1));
+    }
     const HTTP_BATCH: usize = 5;
     for batch in valid_servers.chunks(HTTP_BATCH) {
+        if crate::app::test_cancelled(app) {
+            return Ok(());
+        }
         let ports = batch.iter().map(|_| super::free_port()).collect::<CmdResult<Vec<u16>>>();
         let probe = ports.as_ref().ok().and_then(|ports| config::build_probe_in(batch, &all_servers, ports, &settings).ok());
         let batch_result = match (&ports, probe) {

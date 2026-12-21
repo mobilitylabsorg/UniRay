@@ -47,20 +47,70 @@ fn pf(args: &[&str], rules: Option<&str>) -> io::Result<String> {
     }
 }
 
+/// The lock file is a mutex between helper processes (`flock`) and holds the
+/// pid of the session allowed to put the idle block back (see `Session`). It
+/// carries no firewall state: the anchor, the token and the boot marker are
+/// what keep the Kill Switch armed, so removing or emptying it never lets
+/// traffic out, even after a crash.
 fn lock() -> io::Result<File> {
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(LOCK)?;
-    // SAFETY: the owned descriptor stays open for the lifetime of this lock.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(io::Error::last_os_error());
+    lock_at(Path::new(LOCK))
+}
+
+fn lock_at(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::MetadataExt;
+    loop {
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        // SAFETY: the owned descriptor stays open for the lifetime of this lock.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Whoever held the lock before may have removed the file: a lock on a
+        // deleted inode excludes nobody, so take the new file instead.
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.ino() == file.metadata()?.ino() => return Ok(file),
+            _ => continue,
+        }
     }
-    Ok(file)
+}
+
+fn pid_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// What the lock file's content says about its owner: a session that is gone
+/// (or a damaged or empty file) owns nothing.
+fn owner_is_stale(owner: &str, alive: &dyn Fn(u32) -> bool) -> bool {
+    owner.trim().parse::<u32>().map_or(true, |pid| !alive(pid))
+}
+
+/// Removes the lock file under the lock, if nothing live is recorded in it.
+/// The caller holds `file`, the lock on `path`.
+fn drop_stale_lock(file: &mut File, path: &Path, alive: &dyn Fn(u32) -> bool) -> io::Result<bool> {
+    let mut owner = String::new();
+    file.read_to_string(&mut owner)?;
+    if !owner_is_stale(&owner, alive) {
+        return Ok(false);
+    }
+    std::fs::remove_file(path)?;
+    Ok(true)
+}
+
+/// At the daemon's start: a lock left by a helper that crashed or was killed.
+/// The anchor and the marker are not touched.
+pub fn clean_stale_lock() {
+    let result = lock().and_then(|mut file| drop_stale_lock(&mut file, Path::new(LOCK), &pid_alive));
+    if let Err(error) = result {
+        eprintln!("uniray-helper: cannot tidy the Kill Switch lock: {error}");
+    }
 }
 
 /// The tunnel's own subnet, from a `gateway` entry such as `172.19.0.1/30`.
@@ -255,7 +305,15 @@ impl Drop for Session {
             let mut lock = lock()?;
             let mut owner = String::new();
             lock.read_to_string(&mut owner)?;
-            close_session(self.0, &owner, Path::new(STATE), &pf)
+            close_session(self.0, &owner, Path::new(STATE), &pf)?;
+            // This session is over: its pid must not stay behind as the owner.
+            if owner == self.0.to_string() {
+                lock.set_len(0)?;
+                if !Path::new(STATE).exists() {
+                    let _ = std::fs::remove_file(LOCK);
+                }
+            }
+            Ok(())
         };
         if let Err(error) = close() {
             eprintln!("uniray-helper: closing Kill Switch tunnel exceptions: {error}");
@@ -432,7 +490,11 @@ fn release_locked(state: &Path, marker: &Path, pf: &Pf<'_>) -> io::Result<()> {
 
 pub fn release() -> io::Result<()> {
     let _lock = lock()?;
-    release_locked(Path::new(STATE), Path::new(MARKER), &pf)
+    release_locked(Path::new(STATE), Path::new(MARKER), &pf)?;
+    // Disarmed: nobody is left whose exit the lock's owner would decide.
+    // Removed under the lock; `lock_at` makes a waiter reopen the file.
+    let _ = std::fs::remove_file(LOCK);
+    Ok(())
 }
 
 /// The system ruleset, which com.apple.pfctl loads at boot.
@@ -486,6 +548,7 @@ pub fn stamp() -> u128 {
 /// few pfctl calls. For a minute after the block is in, a watchdog checks
 /// that the system's own start-up has not flushed it.
 pub fn restore_after_boot() {
+    clean_stale_lock();
     if !Path::new(MARKER).exists() {
         return;
     }
@@ -527,6 +590,35 @@ pub fn restore_after_boot() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lock_of_a_dead_session_is_stale() {
+        let dead = |_: u32| false;
+        let live = |_: u32| true;
+        assert!(owner_is_stale("1521", &dead));
+        assert!(!owner_is_stale("1521", &live));
+        assert!(owner_is_stale("", &live), "an empty lock owns nothing");
+        assert!(owner_is_stale("garbage", &live));
+        assert!(!owner_is_stale(&std::process::id().to_string(), &pid_alive));
+    }
+
+    #[test]
+    fn only_a_stale_lock_file_is_removed() {
+        let path = std::env::temp_dir().join(format!("uniray-pf-lock-test-{}", std::process::id()));
+        std::fs::write(&path, "1521").unwrap();
+        let mut file = lock_at(&path).unwrap();
+        assert!(!drop_stale_lock(&mut file, &path, &|_| true).unwrap());
+        assert!(path.exists());
+        file.rewind().unwrap();
+        assert!(drop_stale_lock(&mut file, &path, &|_| false).unwrap());
+        assert!(!path.exists());
+        // The next lock makes a fresh file instead of using the removed one.
+        drop(file);
+        let again = lock_at(&path).unwrap();
+        assert!(path.exists());
+        drop(again);
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn fail_closed_across_core_exit_and_reconnect_until_explicit_release() {

@@ -18,6 +18,11 @@ pub struct Options {
     /// Capture forwarded LAN traffic with a TUN interface.
     pub tun: bool,
     pub tun_name: String,
+    /// `TUN_CLIENTS`: only these LAN devices (addresses or IPv4 prefixes,
+    /// separated by spaces or commas) go through the TUN, by policy routing;
+    /// the router and every other device keep the normal routes. Empty: the
+    /// whole LAN, as before.
+    pub tun_clients: Vec<String>,
     pub send_hwid: bool,
     pub hwid: Option<String>,
     pub device_model: String,
@@ -50,6 +55,9 @@ pub struct Options {
     /// restarts. Off: every change restarts, and needs no spare memory for
     /// the helper process that talks to the API.
     pub hot_rules: bool,
+    /// `RU_DIRECT`: the initial state of the "local and RU directly" switch
+    /// (the page's choice, once made, is kept in `DATA_DIR` and wins).
+    pub ru_direct: bool,
 }
 
 impl Options {
@@ -83,6 +91,9 @@ impl Options {
             mixed_port: var("MIXED_PORT").and_then(|port| port.parse().ok()).unwrap_or(1080),
             tun: flag("TUN", true),
             tun_name: var("TUN_NAME").unwrap_or_else(|| "uniray0".into()),
+            tun_clients: var("TUN_CLIENTS")
+                .map(|value| value.split([' ', ',']).filter(|item| !item.is_empty()).map(str::to_owned).collect())
+                .unwrap_or_default(),
             send_hwid: flag("SEND_HWID", true),
             hwid: var("HWID"),
             device_model: var("DEVICE_MODEL").unwrap_or_else(|| "MikroTik".into()),
@@ -101,6 +112,7 @@ impl Options {
             access_lines: var("ACCESS_LINES").and_then(|n| n.parse().ok()).map_or(1000, |n: usize| n.clamp(50, 10_000)),
             asset_dir: var("XRAY_LOCATION_ASSET").map(PathBuf::from),
             hot_rules: flag("HOT_RULES", true),
+            ru_direct: flag("RU_DIRECT", false),
             direct_dns: var("DIRECT_DNS").unwrap_or_else(|| "localhost".into()),
         }
     }

@@ -45,6 +45,21 @@ pub static CATALOG: &[Service] = &[
     service("tiktok", &["geosite:tiktok"], &[]),
     service("disney", &["geosite:disney"], &[]),
     service("twitch", &["geosite:twitch"], &[]),
+    // Anime. The geo database has no anime lists but bilibili, so the sites
+    // are named by their domains: they then work without the database too.
+    service("crunchyroll", &["domain:crunchyroll.com", "domain:vrv.co"], &[]),
+    service("hidive", &["domain:hidive.com"], &[]),
+    service(
+        "bilibili",
+        &["geosite:bilibili", "domain:bilibili.com", "domain:bilibili.tv", "domain:hdslb.com", "domain:biliapi.net"],
+        &[],
+    ),
+    service("myanimelist", &["domain:myanimelist.net"], &[]),
+    service("anilist", &["domain:anilist.co"], &[]),
+    service("anilibria", &["domain:anilibria.tv", "domain:aniliberty.top"], &[]),
+    service("shikimori", &["domain:shikimori.one", "domain:shikimori.me"], &[]),
+    service("jutsu", &["domain:jut.su"], &[]),
+    service("animego", &["domain:animego.org"], &[]),
     // Social
     service("telegram", &["geosite:telegram"], &["geoip:telegram"]),
     service("twitter", &["geosite:twitter"], &["geoip:twitter"]),
@@ -62,7 +77,7 @@ pub static CATALOG: &[Service] = &[
     service("github", &["geosite:github"], &[]),
     service("spotify", &["geosite:spotify"], &[]),
     service("google", &["geosite:google"], &[]),
-    // Games
+    // Game launchers
     service("steam", &["geosite:steam"], &[]),
     service("epic", &["geosite:epicgames"], &[]),
     service("riot", &["geosite:riot"], &[]),

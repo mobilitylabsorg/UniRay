@@ -20,7 +20,7 @@ VLESS · VMess · Trojan · Shadowsocks · Hysteria2 · WireGuard · AmneziaWG �
 | --- | :---: | :---: | --- |
 | 🐧 **Linux** | ✅ прокси, TUN | ✅ | AppImage |
 | 🪟 **Windows** 10+ | ✅ прокси, TUN (Wintun) | ✅ | установщик, портативный zip |
-| 🍎 **macOS** | ✅ прокси, TUN | 🟡 | DMG (Apple Silicon, Intel) |
+| 🍎 **macOS** | ✅ прокси, TUN | ✅ OpenVPN · 🟡 Check Point | DMG (Apple Silicon, Intel) |
 | 🤖 **Android**, Android TV | ✅ VPN, Stealth (root) | ✅ в режиме VPN | APK (arm64, armv7) |
 | 📡 **Шлюз**: MikroTik, Proxmox, OpenWrt, Docker | ✅ | — | контейнер, шаблон LXC, архив для [OpenWrt](docker/gateway/openwrt/README.md) — [подробнее](docker/gateway/README.md) |
 | 📱 iOS | ❌ | ❌ | — |
@@ -94,7 +94,7 @@ claude mcp add --transport http uniray http://127.0.0.1:10819/mcp --header "Auth
 
 - **TUN на macOS** (интерфейс — первый свободный `utunN`, DNS сетевых служб на время подключения направляется в туннель и потом возвращается) на Mac ещё не проверялся.
 - **Linux без systemd-resolved.** В TUN системный DNS остаётся на DNS сети, мимо туннеля, и внутренние домены корпоративных сетей не находятся: в журнале будет «no systemd-resolved». Обход — режим прокси.
-- **Корпоративные сети на macOS**. Встроенный OpenVPN проверен на локальном стенде с LDAP, TOTP и передачей UDP. Подключение к рабочему шлюзу и фильтрация трафика при реальном обрыве TUN требуют отдельной проверки.
+- **Корпоративные сети на macOS**. OpenVPN проверен в ежедневной работе: два рабочих шлюза одновременно в режиме TUN с Kill Switch, часовая смена ключей и переподключение после обрывов. Check Point на macOS вживую не проверен.
 - **Корпоративные сети на Android** — только в режиме VPN, не в stealth.
 - **Check Point** проверен на одном шлюзе (Endpoint Security, сертификат + пароль). Подключается только напрямую, не через сервер VPN. Другие способы входа (SAML, MFA) не проверялись.
 - **OpenVPN**: для входа с LDAP и TOTP выберите «Пароль + код», если сервер ждёт их в одном поле, или «Ответ на запрос сервера», если код запрашивается отдельно. Профили с `auth-user-pass` могут работать без клиентского сертификата. Стенд macOS можно повторить командой `python3 engine/e2e/ovpn_macos.py` после сборки sidecar-программ и установки Homebrew-пакетов `openvpn` (2.7+) и `openldap`.

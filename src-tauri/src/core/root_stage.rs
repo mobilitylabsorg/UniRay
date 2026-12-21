@@ -23,6 +23,8 @@ pub const SCRIPT: &str = r#"set -eu
 D=$1; S=$2; M=$3; H=$4; shift 4
 umask 077
 rm -rf -- "$D"
+# The parents are made by root here, so only root can write along the path.
+mkdir -p -m 755 -- "${D%/*}"
 mkdir -m 755 -- "$D" "$D/assets"
 printf '%s\n' "$M" | while read -r sum rel mode; do
   if [ ! -f "$S/$rel" ] || [ -L "$S/$rel" ]; then echo "uniray: $rel is not a regular file" >&2; exit 1; fi
@@ -66,9 +68,12 @@ pub struct Staged {
     pub manifest: String,
 }
 
-/// Where root keeps its copies for the user `uid`.
+/// Where root keeps its copies for the user `uid`. Not under `/run`: it is
+/// mounted `noexec` on Debian, Ubuntu and others, and the helper could not be
+/// started from there ("Permission denied"). `/var/lib` is on the root file
+/// system, which allows execution, and only root writes to it.
 pub fn root_dir(uid: u32) -> PathBuf {
-    PathBuf::from(format!("/run/uniray-{uid}"))
+    PathBuf::from(format!("/var/lib/uniray/run/uniray-{uid}"))
 }
 
 /// Writes the items into `dir` (private to the user, replaced on every run)
@@ -160,6 +165,21 @@ mod tests {
         std::fs::write(stage_dir.join("uniray-helper"), "evil").unwrap();
         let again = run(&root, &stage_dir, &staged.manifest);
         assert!(!again.status.success(), "the swapped helper must be refused");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_root_directory_is_made_with_its_parents_outside_run() {
+        // `/run` is `noexec` on most distributions: the helper must not be run there.
+        assert!(!root_dir(1000).starts_with("/run"));
+        let base = temp("parents");
+        std::fs::write(base.join("helper"), "#!/bin/sh\necho ok\n").unwrap();
+        let stage_dir = base.join("stage");
+        let staged = stage(&stage_dir, &items(&base.join("helper"))).unwrap();
+        let root = base.join("var/lib/uniray/run/uniray-1000");
+        let out = run(&root, &stage_dir, &staged.manifest);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n");
         std::fs::remove_dir_all(&base).unwrap();
     }
 

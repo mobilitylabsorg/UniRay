@@ -8,7 +8,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use serde_json::{json, Map, Value};
 
 use crate::error::{Error, Result};
-use crate::model::{Server, ServerSource, Settings};
+use crate::model::{RuleAction, Server, ServerSource, Settings};
 use crate::nodes::{self, Plan};
 use crate::{routes, routing};
 
@@ -539,8 +539,17 @@ fn from_config(source: &Value, settings: &Settings, runtime: &Runtime) -> Result
         let quic_direct = direct_quic_before_block(rules, &freedom_tags, &block_tags);
         *rules = quic_direct;
     }
+    let mut ours = ours;
+    if uses_fakedns(&config) {
+        for inbound in &mut ours {
+            sniff_fakedns(inbound);
+        }
+    }
     config["inbounds"] = ours.into();
 
+    if let Some(user_rules) = provider_user_rules(&mut config, settings) {
+        leading_rules.extend(user_rules);
+    }
     if !leading_rules.is_empty() {
         let routing = object_entry(&mut config, "routing");
         let rules = routing.entry("rules").or_insert_with(|| json!([]));
@@ -597,6 +606,68 @@ fn direct_quic_before_block(rules: &[Value], freedom_tags: &[String], block_tags
         out.push(rule.clone());
     }
     out
+}
+
+/// The user's rules for a provider's config ([`routing::provider_rules`]),
+/// adding a direct or block outbound if one is needed and missing; `None`
+/// when there are none.
+fn provider_user_rules(config: &mut Value, settings: &Settings) -> Option<Vec<Value>> {
+    let wanted = settings.custom_rules.iter().filter(|rule| rule.enabled && !rule.value.trim().is_empty());
+    let needs = |action: RuleAction| wanted.clone().any(|rule| rule.action == action);
+    if wanted.clone().next().is_none() {
+        return None;
+    }
+    let outbounds = config.get_mut("outbounds").and_then(Value::as_array_mut)?;
+    let mut tag_of = |protocols: &[&str], preferred: &str, protocol: &str, needed: bool| -> String {
+        let found = outbounds
+            .iter()
+            .find(|outbound| outbound["protocol"].as_str().is_some_and(|p| protocols.contains(&p)))
+            .and_then(|outbound| outbound["tag"].as_str().map(str::to_owned));
+        match found {
+            Some(tag) => tag,
+            None if needed => {
+                let tag = free_outbound_tag(outbounds, preferred);
+                outbounds.push(json!({ "tag": tag, "protocol": protocol }));
+                tag
+            }
+            None => preferred.to_owned(),
+        }
+    };
+    let direct = tag_of(&["freedom", "direct"], TAG_DIRECT, "freedom", needs(RuleAction::Direct));
+    let block = tag_of(&["blackhole", "block"], TAG_BLOCK, "blackhole", needs(RuleAction::Block));
+    let proxy = provider_proxy_route(config, &direct, &block);
+    let tags = routing::ProviderTags {
+        direct: &direct,
+        block: &block,
+        proxy: proxy.as_ref().map(|(key, tag)| (*key, tag.as_str())),
+    };
+    Some(routing::provider_rules(settings, &tags))
+}
+
+/// Where a provider's config sends the traffic no rule of its own picks: its
+/// last rule if that matches everything (`network` at most) and proxies, else
+/// the first outbound, which Xray uses when nothing matches, if it proxies.
+fn provider_proxy_route(config: &Value, direct: &str, block: &str) -> Option<(&'static str, String)> {
+    const NOT_MATCHERS: [&str; 5] = ["type", "network", "ruleTag", "outboundTag", "balancerTag"];
+    let last = config.pointer("/routing/rules").and_then(Value::as_array).and_then(|rules| rules.last());
+    if let Some(rule) = last.and_then(Value::as_object) {
+        if rule.keys().all(|key| NOT_MATCHERS.contains(&key.as_str())) {
+            if let Some(tag) = rule.get("balancerTag").and_then(Value::as_str) {
+                return Some(("balancerTag", tag.to_owned()));
+            }
+            if let Some(tag) = rule.get("outboundTag").and_then(Value::as_str) {
+                if tag != direct && tag != block {
+                    return Some(("outboundTag", tag.to_owned()));
+                }
+            }
+        }
+    }
+    let first = config["outbounds"].as_array()?.first()?;
+    let proxies = !matches!(
+        first["protocol"].as_str(),
+        Some("freedom" | "direct" | "blackhole" | "block" | "dns" | "loopback")
+    );
+    proxies.then(|| first["tag"].as_str().map(|tag| ("outboundTag", tag.to_owned()))).flatten()
 }
 
 fn free_outbound_tag(outbounds: &[Value], preferred: &str) -> String {
@@ -658,6 +729,26 @@ fn retarget_inbound_tags(rule: &mut Value, provider_tags: &[String], our_tags: &
         }
     }
     rule["inboundTag"] = retargeted.into();
+}
+
+/// Whether a provider's config answers names with fake addresses: a
+/// `fakedns` pool, or `fakedns` among its DNS servers.
+fn uses_fakedns(config: &Value) -> bool {
+    let is_fake = |server: &Value| server == "fakedns" || server["address"] == "fakedns";
+    config.get("fakedns").is_some()
+        || config["dns"]["servers"].as_array().is_some_and(|servers| servers.iter().any(is_fake))
+}
+
+/// Our inbounds replace the provider's, which sniffed `fakedns`: without it
+/// a connection to a fake address (198.18.0.0/15) goes to the server as that
+/// address, which leads nowhere, and nothing loads through the TUN. Xray
+/// puts the real name back for `fakedns` even with `routeOnly`.
+fn sniff_fakedns(inbound: &mut Value) {
+    if let Some(overrides) = inbound["sniffing"]["destOverride"].as_array_mut() {
+        if !overrides.iter().any(|value| value == "fakedns") {
+            overrides.insert(0, "fakedns".into());
+        }
+    }
 }
 
 fn inbounds(settings: &Settings, runtime: &Runtime) -> Vec<Value> {
@@ -1218,6 +1309,145 @@ pub fn probe_outbound(server: &Server, tag: &str, settings: &Settings) -> Result
     }
     apply_outbound_dpi_tweaks(&mut outbound, settings);
     Ok(outbound)
+}
+
+/// Whether a delay probe of `server` has to run the provider's whole config
+/// (see [`build_probe_config`]) instead of one outbound of it: a provider's
+/// config is a set of outbounds that depend on each other (dialer chains,
+/// balancers), and its first outbound alone is often not a server at all.
+/// A config that is one server on its own (its first outbound is a proxy that
+/// names no other outbound, and nothing is balanced) still shares a batch
+/// core: most providers' configs are like that, and a core per server makes
+/// a check of hundreds of them several times slower.
+pub fn probe_needs_own_core(server: &Server, all: &[Server], settings: &Settings) -> bool {
+    let ServerSource::Config(config) = &server.source else {
+        return false;
+    };
+    !(settings.advanced_nodes && nodes::chain(server, all).is_ok_and(|links| links.len() > 1))
+        && !config_is_one_server(config)
+}
+
+fn config_is_one_server(config: &Value) -> bool {
+    let balanced = config["routing"]["balancers"].as_array().is_some_and(|balancers| !balancers.is_empty());
+    let Some(first) = config["outbounds"].as_array().and_then(|outbounds| outbounds.first()) else {
+        return false;
+    };
+    let proxy = !matches!(
+        first["protocol"].as_str(),
+        None | Some("freedom" | "direct" | "blackhole" | "block" | "dns" | "loopback")
+    );
+    let chained = first["streamSettings"]["sockopt"]["dialerProxy"].is_string() || first["proxySettings"]["tag"].is_string();
+    !balanced && proxy && !chained
+}
+
+/// The delay probe of a provider-config server: the provider's own outbounds,
+/// balancers, observatory and DNS, so that whatever the config chains or
+/// balances works as it does on a connection, behind one loopback SOCKS
+/// inbound on `port`. Everything goes to the proxy (as on the gateway, see
+/// [`proxy_everything`]): the catch-all rule of the provider's routing if it
+/// has one, else its first proxy outbound. A throwaway config has one server
+/// each, as the tags of two providers' configs would clash.
+pub fn build_probe_config(server: &Server, port: u16, settings: &Settings) -> Result<Value> {
+    let ServerSource::Config(source) = &server.source else {
+        return Err(Error::InvalidConfig("not a provider config".into()));
+    };
+    let mut config = source.clone();
+    let outbounds = config
+        .get_mut("outbounds")
+        .and_then(Value::as_array_mut)
+        .filter(|outbounds| !outbounds.is_empty())
+        .ok_or_else(|| Error::InvalidConfig("no outbounds".into()))?;
+    let mut has_proxy = false;
+    for (index, outbound) in outbounds.iter_mut().enumerate() {
+        if outbound["tag"].as_str().is_none_or(str::is_empty) {
+            outbound["tag"] = format!("out-{index}").into();
+        }
+        let protocol = outbound["protocol"].as_str().unwrap_or_default();
+        if !matches!(protocol, "freedom" | "direct" | "blackhole" | "block" | "loopback" | "dns") {
+            has_proxy = true;
+            if settings.tls_fragment && outbound["streamSettings"]["sockopt"]["dialerProxy"].is_null() {
+                outbound["streamSettings"]["sockopt"]["dialerProxy"] = TAG_FRAGMENT.into();
+            }
+            apply_outbound_dpi_tweaks(outbound, settings);
+        }
+    }
+    if !has_proxy {
+        return Err(Error::InvalidConfig("no proxy outbound".into()));
+    }
+    if settings.tls_fragment && !outbounds.iter().any(|o| o["tag"] == TAG_FRAGMENT) {
+        outbounds.push(fragment_outbound(settings));
+    }
+    // The provider picks its server by its own inbounds ("socks" -> balancer);
+    // those inbounds are gone, so such rules apply to ours, that is, to all.
+    let provider_tags: Vec<String> = config["inbounds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|inbound| inbound["tag"].as_str().map(str::to_owned))
+        .collect();
+    let api_tag = config["api"]["tag"].as_str().map(str::to_owned);
+    if let Some(rules) = config.pointer_mut("/routing/rules").and_then(Value::as_array_mut) {
+        if let Some(api_tag) = api_tag {
+            rules.retain(|rule| rule["outboundTag"] != api_tag);
+        }
+        for rule in rules.iter_mut() {
+            let from_provider = rule["inboundTag"]
+                .as_array()
+                .is_some_and(|tags| !tags.is_empty() && tags.iter().all(|tag| tag.as_str().is_some_and(|tag| provider_tags.iter().any(|t| t == tag))));
+            if from_provider {
+                if let Some(rule) = rule.as_object_mut() {
+                    rule.remove("inboundTag");
+                }
+            }
+        }
+    }
+    proxy_everything(&mut config, &settings.direct_dns);
+    // Xray refuses a rule with nothing to match (what a rule that had only an
+    // inbound is now): "any network" says what it was.
+    if let Some(rules) = config.pointer_mut("/routing/rules").and_then(Value::as_array_mut) {
+        for rule in rules.iter_mut().filter_map(Value::as_object_mut) {
+            if rule.keys().all(|key| matches!(key.as_str(), "type" | "ruleTag" | "outboundTag" | "balancerTag")) {
+                rule.insert("network".into(), "tcp,udp".into());
+            }
+        }
+    }
+
+    // Where the provider sends everything: its unconditional rule, if one is left.
+    let narrowing = ["domain", "ip", "source", "sourcePort", "port", "protocol", "inboundTag", "user", "attrs", "localIP", "localPort"];
+    let catch_all = config["routing"]["rules"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|rule| !narrowing.iter().any(|key| rule.get(*key).is_some()))
+        .filter(|rule| rule.get("balancerTag").is_some() || rule.get("outboundTag").is_some())
+        .map(|rule| {
+            let mut route = json!({ "inboundTag": ["probe-in"] });
+            for key in ["balancerTag", "outboundTag"] {
+                if let Some(tag) = rule.get(key) {
+                    route[key] = tag.clone();
+                }
+            }
+            route
+        });
+    let first_proxy = config["outbounds"].as_array().into_iter().flatten().find(|outbound| {
+        let protocol = outbound["protocol"].as_str().unwrap_or_default();
+        !matches!(protocol, "freedom" | "direct" | "blackhole" | "block" | "loopback" | "dns") && outbound["tag"] != TAG_FRAGMENT
+    });
+    let route = catch_all
+        .or_else(|| first_proxy.map(|outbound| json!({ "inboundTag": ["probe-in"], "outboundTag": outbound["tag"] })))
+        .ok_or_else(|| Error::InvalidConfig("no proxy outbound".into()))?;
+
+    config["inbounds"] = json!([{ "tag": "probe-in", "listen": "127.0.0.1", "port": port, "protocol": "mixed" }]);
+    config["log"] = json!({ "loglevel": "none" });
+    if let Some(object) = config.as_object_mut() {
+        object.remove("api");
+    }
+    let routing = object_entry(&mut config, "routing");
+    let rules = routing.entry("rules").or_insert_with(|| json!([]));
+    if let Some(rules) = rules.as_array_mut() {
+        rules.insert(0, route);
+    }
+    Ok(config)
 }
 
 /// A config that only measures delays: one loopback SOCKS inbound per server,
