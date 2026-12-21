@@ -651,7 +651,11 @@ const en: typeof ru = {
     breaker: "Automatic switching did not help and is stopped. Choose a server yourself",
     noCandidates: "{from} does not answer and no other server does either",
   },
+  notices: {
+    killSwitchTun: "Kill Switch needs TUN mode, so the mode was switched to TUN",
+  },
   errors: {
+    killSwitchNeedsTun: "The Kill Switch works only in TUN mode",
     noCorp: "No corporate network is on",
     update: "Could not update",
     updateManual: "This copy does not update itself: download the new version",
@@ -662,6 +666,8 @@ const en: typeof ru = {
     portBusy: "The local proxy port is used by another program. Change it in settings",
     core: "The Xray core failed to start",
     coreChain: "The Xray core failed to start. A node in the chain {chains} may be unreachable",
+    tunDns: "The server does not answer: could not check DNS through the tunnel. Choose another server or try again",
+    tunDnsChain: "The server does not answer: could not check DNS through the tunnel. A node in the chain {chains} may be unreachable. Choose another server or try again",
     coreStopped: "The connection dropped",
     teardown: "Stealth mode could not undo its network setup",
     network: "Could not reach the subscription server",

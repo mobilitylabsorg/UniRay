@@ -504,6 +504,17 @@ async fn start(app: &AppHandle, with_server: bool, corps: Vec<String>) -> CmdRes
     let mut running = state.running.lock().await;
     crate::monitor::stop(app);
 
+    // The mode may disagree with the Kill Switch (an old state, autoConnect):
+    // fix it before the connect, and say so.
+    let normalized = state
+        .update(|store| store.data.settings.enforce_kill_switch_mode(cfg!(any(target_os = "macos", windows))))
+        .unwrap_or(false);
+    if normalized {
+        logs::push(app, "[Warning] the Kill Switch needs TUN mode: the mode is switched to TUN");
+        let _ = tauri::Emitter::emit(app, "notice", "killSwitchTun");
+        emit_state(app);
+    }
+
     let (server, settings, corps) = {
         let store = state.store.lock().unwrap();
         // Networks deleted meanwhile are left out.

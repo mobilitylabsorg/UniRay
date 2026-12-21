@@ -118,6 +118,10 @@ export const useAppStore = defineStore("app", () => {
       const { t } = i18n.global;
       toast(t(`failover.${notice.kind}`, { from: notice.from, to: notice.to }), notice.kind === "switched" || notice.kind === "recovered" ? "info" : "error");
     });
+    await events.notice((kind) => {
+      const { t, te } = i18n.global;
+      if (te(`notices.${kind}`)) toast(t(`notices.${kind}`), "info");
+    });
     await events.log((line) => {
       logs.value.push(line);
       if (logs.value.length > MAX_LOG_LINES) {
@@ -158,6 +162,7 @@ export const useAppStore = defineStore("app", () => {
       const title = t("errors.coreChain", { chains });
       return detail ? `${title}: ${detail}` : title;
     }
+    if (error.code === "tunDnsChain") return t("errors.tunDnsChain", { chains: error.message });
     const key = `errors.${error.code}`;
     const title = te(key) ? t(key) : t("errors.other");
     const detailed = ["update", "corpVia", "core", "coreStopped", "teardown", "network", "http", "invalidLink", "invalidConfig", "invalidSettings", "other", "io"];

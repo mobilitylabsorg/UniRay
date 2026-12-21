@@ -141,7 +141,7 @@ impl Running {
 
         #[cfg(any(target_os = "macos", windows))]
         let policy = if settings.kill_switch {
-            if !tun { return Err(CmdError::core("Kill Switch requires TUN mode")); }
+            if !tun { return Err(CmdError::new("killSwitchNeedsTun", "Kill Switch requires TUN mode")); }
             let peers = runtime.engines().flat_map(|engine| engine.bypass.iter().map(|bypass| bypass.addr)).collect();
             let hosts: Vec<_> = runtime.corps.iter().filter_map(|corp| {
                 Some((corp.host.clone()?, corp.engine.bypass.first()?.addr.ip()))
@@ -191,6 +191,12 @@ impl Running {
                 Some(path) => tokio::fs::read(path).await.ok().and_then(|bytes| logs::last_error_line(&String::from_utf8_lossy(&bytes))),
                 None => None,
             };
+            // The technical line stays in the log (the helper wrote it there);
+            // the user gets a dedicated, localized code instead of the OS text.
+            let tun_dns = dns_failure.is_some();
+            if let Some(line) = &dns_failure {
+                logs::push(app, &format!("[Error] {line}"));
+            }
             let reason = dns_failure
                 .or(log_failure)
                 .or_else(|| logs::last_problem(&state.logs.lock().unwrap(), log_mark));
@@ -204,7 +210,13 @@ impl Running {
                 }
                 None => Vec::new(),
             };
-            return Err(if chains.is_empty() {
+            return Err(if tun_dns {
+                if chains.is_empty() {
+                    CmdError::new("tunDns", "")
+                } else {
+                    CmdError::new("tunDnsChain", chains.join(", "))
+                }
+            } else if chains.is_empty() {
                 CmdError::core(reason)
             } else {
                 CmdError::new("coreChain", format!("{}\n{reason}", chains.join(", ")))
