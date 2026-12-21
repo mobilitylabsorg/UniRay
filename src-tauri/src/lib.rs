@@ -156,6 +156,8 @@ pub fn run() {
                 // go on proxying and hold the port.
                 #[cfg(unix)]
                 tauri::async_runtime::spawn(async move { core::reap_stale_core(&stale_run_dir).await });
+                #[cfg(unix)]
+                spawn_signal_quit(handle.clone());
             }
             #[cfg(desktop)]
             subscriptions::spawn_auto_update(handle);
@@ -266,6 +268,34 @@ pub fn run() {
             #[cfg(mobile)]
             let _ = (app, event);
         });
+}
+
+/// SIGTERM, SIGINT and SIGHUP (logout, `kill`, a terminal closed) quit the way
+/// the tray's Quit does: `exit` ends in RunEvent::Exit, which stops the core and
+/// restores the system proxy. Without it the proxy stayed on a dead port until
+/// the next launch. The startup restore (sysproxy::reset_if_stale) remains for
+/// SIGKILL and crashes. A second signal during the cleanup ends the process at
+/// once, so a stuck teardown cannot make the app unkillable.
+#[cfg(all(desktop, unix))]
+fn spawn_signal_quit(app: tauri::AppHandle) {
+    use tokio::signal::unix::{signal, SignalKind};
+    tauri::async_runtime::spawn(async move {
+        let (Ok(mut term), Ok(mut int), Ok(mut hup)) =
+            (signal(SignalKind::terminate()), signal(SignalKind::interrupt()), signal(SignalKind::hangup()))
+        else {
+            eprintln!("uniray: cannot listen for termination signals");
+            return;
+        };
+        for attempt in 0..2 {
+            tokio::select! { _ = term.recv() => {}, _ = int.recv() => {}, _ = hup.recv() => {} }
+            if attempt == 0 {
+                eprintln!("uniray: terminating signal, cleaning up");
+                app.exit(0);
+            } else {
+                std::process::exit(1);
+            }
+        }
+    });
 }
 
 /// Path of a bundled sidecar binary: it sits next to the app executable.
