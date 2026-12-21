@@ -1091,7 +1091,7 @@ fn helper_tcp_rtt(
 }
 
 /// Provider configs probed at once: each is a core with its own balancer.
-const OWN_CORE_PROBES_AT_ONCE: usize = 6;
+const OWN_CORE_PROBES_AT_ONCE: usize = 12;
 
 /// The delay of a provider-config server through a core running its whole
 /// config, see [`config::build_probe_config`]. `-1` is reported when the core

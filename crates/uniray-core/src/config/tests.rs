@@ -1202,3 +1202,27 @@ fn provider_config_probe_follows_a_network_catch_all_to_the_balancer() {
     let probe = build_probe_config(&config_server(config), 20001, &Settings::default()).unwrap();
     assert_eq!(probe["routing"]["rules"][0], json!({ "inboundTag": ["probe-in"], "balancerTag": "Balancer_Exp" }));
 }
+
+#[test]
+fn only_a_provider_config_that_is_more_than_one_server_gets_a_core_of_its_own() {
+    let settings = Settings::default();
+    let simple = config_server(json!({
+        "outbounds": [
+            { "tag": "proxy", "protocol": "vless", "settings": {} },
+            { "tag": "direct", "protocol": "freedom" },
+        ],
+    }));
+    assert!(!probe_needs_own_core(&simple, &[], &settings), "one plain server shares a batch core");
+    assert!(probe_needs_own_core(&config_server(provider_balancer_config()), &[], &settings), "a balancer needs the whole config");
+    let direct_first = config_server(json!({
+        "outbounds": [{ "tag": "direct", "protocol": "freedom" }, { "tag": "proxy", "protocol": "vless", "settings": {} }],
+    }));
+    assert!(probe_needs_own_core(&direct_first, &[], &settings));
+    let chained = config_server(json!({
+        "outbounds": [
+            { "tag": "proxy", "protocol": "vless", "settings": {}, "streamSettings": { "sockopt": { "dialerProxy": "relay" } } },
+            { "tag": "relay", "protocol": "vless", "settings": {} },
+        ],
+    }));
+    assert!(probe_needs_own_core(&chained, &[], &settings));
+}
