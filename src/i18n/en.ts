@@ -660,6 +660,8 @@ const en: typeof ru = {
     portBusy: "The local proxy port is used by another program. Change it in settings",
     core: "The Xray core failed to start",
     coreChain: "The Xray core failed to start. A node in the chain {chains} may be unreachable",
+    tunDns: "The server does not answer: could not check DNS through the tunnel. Choose another server or try again",
+    tunDnsChain: "The server does not answer: could not check DNS through the tunnel. A node in the chain {chains} may be unreachable. Choose another server or try again",
     coreStopped: "The connection dropped",
     teardown: "Stealth mode could not undo its network setup",
     network: "Could not reach the subscription server",
