@@ -1202,3 +1202,30 @@ fn provider_config_probe_follows_a_network_catch_all_to_the_balancer() {
     let probe = build_probe_config(&config_server(config), 20001, &Settings::default()).unwrap();
     assert_eq!(probe["routing"]["rules"][0], json!({ "inboundTag": ["probe-in"], "balancerTag": "Balancer_Exp" }));
 }
+
+#[test]
+fn local_and_ru_direct_come_before_the_providers_own_rules() {
+    // The provider's routing sends Russian sites to its proxy (or nowhere
+    // useful): the preset's rules, which the gateway adds as user rules,
+    // have to be ahead of it and name the provider's own freedom outbound.
+    let source = json!({
+        "outbounds": [
+            { "tag": "main", "protocol": "vless", "settings": { "address": "vpn.example.com", "port": 443, "id": "x", "encryption": "none" } },
+            { "tag": "free", "protocol": "freedom" },
+        ],
+        "routing": { "rules": [{ "domain": ["geosite:google"], "outboundTag": "main" }, { "network": "tcp,udp", "outboundTag": "main" }] },
+    });
+    let settings = Settings { custom_rules: crate::routing::local_and_ru_direct_rules(true, true), ..Settings::default() };
+    let built = build(&config_server(source), &settings, &proxy_runtime()).unwrap();
+    let rules = rules_of(&built.config);
+    let at = |needle: &Value| rules.iter().position(|rule| rule == needle);
+    let provider = at(&json!({ "domain": ["geosite:google"], "outboundTag": "main" })).unwrap();
+    for matcher in [
+        json!({ "ip": ["geoip:ru"], "outboundTag": "free" }),
+        json!({ "ip": ["geoip:private"], "outboundTag": "free" }),
+        json!({ "domain": ["geosite:category-ru"], "outboundTag": "free" }),
+        json!({ "domain": ["domain:ru"], "outboundTag": "free" }),
+    ] {
+        assert!(at(&matcher).unwrap_or_else(|| panic!("{matcher} missing")) < provider);
+    }
+}

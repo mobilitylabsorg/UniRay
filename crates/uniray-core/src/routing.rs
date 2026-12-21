@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use serde_json::{json, Value};
 
 use crate::config::{TAG_BLOCK, TAG_DIRECT, TAG_PROXY};
-use crate::model::{RouteAction, Rule, RuleAction, RuleKind, ServiceAction, Settings};
+use crate::model::{new_id, RouteAction, Rule, RuleAction, RuleKind, ServiceAction, Settings};
 
 const RU_DOMAINS: [&str; 4] = ["geosite:category-ru", "domain:ru", "domain:su", "domain:xn--p1ai"];
 
@@ -171,6 +171,42 @@ pub fn provider_rules(settings: &Settings, tags: &ProviderTags) -> Vec<Value> {
         .collect()
 }
 
+/// Private ranges, for when `geoip.dat` (and its `geoip:private`) is absent.
+const PRIVATE_NETS: [&str; 8] =
+    ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "169.254.0.0/16", "100.64.0.0/10", "fc00::/7", "fe80::/10"];
+
+/// The "local and RU directly" preset (`RoutingPreset::BypassRu`: the `local`
+/// and `ru` categories of [`rules`]) as `Direct` user rules, for the places
+/// that have no routes of their own to choose: the gateway, and provider JSON
+/// configs, where only user rules are applied ([`provider_rules`]). Same
+/// matchers as the categories; those that need a geo database are left out
+/// when it is missing (`geo_site`: `geosite.dat`, `geo_ip`: `geoip.dat`), and
+/// the private ranges are then spelled out. `.ru`, `.su` and `.рф` need none.
+pub fn local_and_ru_direct_rules(geo_site: bool, geo_ip: bool) -> Vec<Rule> {
+    let rule = |kind: RuleKind, value: &str| Rule {
+        id: new_id(),
+        kind,
+        value: value.to_owned(),
+        action: RuleAction::Direct,
+        enabled: true,
+        target: None,
+    };
+    let mut rules = Vec::new();
+    if geo_site {
+        rules.push(rule(RuleKind::Domain, "geosite:private"));
+    }
+    if geo_ip {
+        rules.push(rule(RuleKind::Ip, "geoip:private"));
+    } else {
+        rules.extend(PRIVATE_NETS.iter().map(|net| rule(RuleKind::Ip, net)));
+    }
+    rules.extend(RU_DOMAINS.iter().filter(|matcher| geo_site || !matcher.starts_with("geosite:")).map(|matcher| rule(RuleKind::Domain, matcher)));
+    if geo_ip {
+        rules.push(rule(RuleKind::Ip, "geoip:ru"));
+    }
+    rules
+}
+
 fn custom_rule(rule: &Rule, proxy_tag: &str) -> Value {
     let outbound = match rule.action {
         RuleAction::Proxy => proxy_tag,
@@ -233,7 +269,7 @@ pub(crate) fn domain_matcher(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{new_id, RoutingPreset, Routes};
+    use crate::model::{RoutingPreset, Routes};
 
     fn rule(kind: RuleKind, value: &str, action: RuleAction) -> Rule {
         Rule { id: new_id(), kind, value: value.into(), action, enabled: true, target: None }
@@ -478,5 +514,33 @@ mod tests {
         .unwrap();
         assert_eq!(settings.routes().global, RouteAction::Block);
         assert_eq!(settings.routes().ru, RouteAction::Proxy);
+    }
+
+    #[test]
+    fn local_and_ru_direct_follow_the_categories_and_the_geo_files() {
+        let direct = |rules: &[Rule]| rules.iter().map(|r| (r.kind, r.value.clone())).collect::<Vec<_>>();
+        let full = local_and_ru_direct_rules(true, true);
+        assert!(full.iter().all(|rule| rule.action == RuleAction::Direct && rule.enabled));
+        assert_eq!(
+            direct(&full),
+            vec![
+                (RuleKind::Domain, "geosite:private".to_owned()),
+                (RuleKind::Ip, "geoip:private".to_owned()),
+                (RuleKind::Domain, "geosite:category-ru".to_owned()),
+                (RuleKind::Domain, "domain:ru".to_owned()),
+                (RuleKind::Domain, "domain:su".to_owned()),
+                (RuleKind::Domain, "domain:xn--p1ai".to_owned()),
+                (RuleKind::Ip, "geoip:ru".to_owned()),
+            ]
+        );
+        // The same matchers the BypassRu preset itself emits.
+        let preset = rules(&Settings { routing_preset: RoutingPreset::BypassRu, ..Default::default() });
+        assert_eq!(preset[1], json!({ "ip": ["geoip:private"], "outboundTag": "direct" }));
+        assert_eq!(preset[2]["domain"], json!(RU_DOMAINS));
+
+        let bare = direct(&local_and_ru_direct_rules(false, false));
+        assert!(bare.iter().all(|(_, value)| !value.starts_with("geo")), "{bare:?}");
+        assert!(bare.contains(&(RuleKind::Ip, "192.168.0.0/16".to_owned())));
+        assert!(bare.contains(&(RuleKind::Domain, "domain:ru".to_owned())));
     }
 }

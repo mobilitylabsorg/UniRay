@@ -72,6 +72,11 @@
   .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0 8px; }
   .chips button { padding: 6px 12px; border-radius: 999px; font-size: 13px; }
   .chips button[aria-selected="true"] { background: var(--accent); color: var(--accent-ink); }
+  .switch { display: flex; align-items: center; gap: 12px; padding: 12px 16px; margin-top: 12px; cursor: pointer; }
+  .switch input { width: 20px; height: 20px; flex: none; }
+  .row-meta.wrap { white-space: normal; }
+  .add-rule { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
+  .add-rule input { flex: 1; min-width: 180px; font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 9px 12px; }
   .note { padding: 8px 4px; font-size: 12px; color: var(--muted); }
   .warn-box { background: var(--raised); border-radius: 10px; padding: 8px 12px; font-size: 13px; margin: 8px 0; }
   .banner { background: var(--danger-soft); border: 1px solid var(--danger); border-radius: 12px; padding: 10px 14px; margin: 0 0 14px; font-size: 14px; }
@@ -134,6 +139,18 @@
   </div>
 
   <div id="page-connections" hidden>
+    <label class="card switch">
+      <input type="checkbox" id="rud-on">
+      <span class="row-text"><span class="row-name" id="rud-title"></span><span class="row-meta wrap" id="rud-text"></span></span>
+    </label>
+    <div class="warn-box" id="rud-geo" hidden></div>
+    <form class="add-rule" id="rule-form" autocomplete="off">
+      <input type="text" id="rule-host" spellcheck="false" autocapitalize="off">
+      <span class="seg" id="rule-actions" role="group"></span>
+    </form>
+    <p class="note" id="rule-hint"></p>
+    <div id="rule-error" class="error" hidden></div>
+    <div id="rule-list"></div>
     <input type="search" id="conn-search" spellcheck="false" autocapitalize="off">
     <div class="note" id="conn-count"></div>
     <div id="conn-list"></div>
@@ -167,6 +184,12 @@ const T = ru ? {
   route: { proxy: "VPN", direct: "напрямую", block: "блок", corp: "рабочая сеть", other: "другое" },
   act: { direct: "Напрямую", proxy: "VPN", block: "Блок", default: "Авто" },
   ruleSaved: (h, a) => `${h}: ${a}`, applying: "Применяется…",
+  rudTitle: "Локальные сети и RU напрямую",
+  rudText: "Домашняя сеть, сайты и адреса России (geosite:category-ru, geoip:ru, .ru .su .рф) идут мимо VPN, всё остальное через него. Нужно, когда серверы провайдера не достают до российских адресов (Яндекс и т. п.). Ваши правила и выбор сервисов важнее. Работает и для серверов с конфигом провайдера.",
+  rudGeo: "Без баз geosite.dat и geoip.dat напрямую идут только домены .ru, .su, .рф и частные адреса; российские сайты на других доменах и российские IP — нет. Подробности — на вкладке «Сервисы» и в README.",
+  ruleHost: "Домен, IP, подсеть или geoip:/geosite:",
+  ruleHint: "Примеры: example.com, 203.0.113.5, 10.0.0.0/8, 213.180.192.0/19, 2001:db8::/32, geoip:ru, geosite:category-ru. Списки geoip: и geosite: нужны базы (сборка «-geo»). Подстановки regexp:, keyword: и ext: не принимаются: они легко цепляют лишнее. Правило из списка «Подключения» ниже — тот же механизм.",
+  myRules: "Ваши правила", noRules: "Своих правил пока нет",
   cats: { video: "Видео", anime: "Аниме", social: "Соцсети", ai: "ИИ", tools: "Прочее", game: "Игровые лаунчеры", adult: "18+" }, adultAll: "Вся категория 18+",
   svcHint: "«Авто» — сервис идёт так же, как весь остальной трафик (через VPN). Свои правила со страницы «Подключения» важнее.",
   noGeo: dir => `Базы geosite.dat и geoip.dat не установлены, поэтому работают только сервисы с обычными доменами, остальные недоступны. Чтобы включить все, поставьте сборку «-geo» (файлы uniray-gateway-<архитектура>-geo… вместо uniray-gateway-<архитектура>…: для роутеров с достаточной памятью и контейнеров; на слабых роутерах лучше сборка без баз) или положите обе базы в ${dir || "каталог рядом с xray"} и перезапустите шлюз. См. README.`,
@@ -196,6 +219,12 @@ const T = ru ? {
   route: { proxy: "VPN", direct: "direct", block: "blocked", corp: "work network", other: "other" },
   act: { direct: "Direct", proxy: "VPN", block: "Block", default: "Auto" },
   ruleSaved: (h, a) => `${h}: ${a}`, applying: "Applying…",
+  rudTitle: "Local networks and RU direct",
+  rudText: "The home network and Russian sites and addresses (geosite:category-ru, geoip:ru, .ru .su .рф) go around the VPN, everything else through it. Use it when the provider's servers cannot reach Russian addresses (Yandex and the like). Your rules and the services you chose win. It works for servers with a provider's own config too.",
+  rudGeo: "Without geosite.dat and geoip.dat only .ru, .su, .рф domains and private addresses go direct; Russian sites on other domains and Russian IPs do not. See the Services tab and the README.",
+  ruleHost: "Domain, IP, subnet or geoip:/geosite:",
+  ruleHint: "Examples: example.com, 203.0.113.5, 10.0.0.0/8, 213.180.192.0/19, 2001:db8::/32, geoip:ru, geosite:category-ru. geoip: and geosite: lists need the databases (the \"-geo\" build). regexp:, keyword: and ext: are not accepted: they easily catch too much. A choice on a row of the connections list below makes the same kind of rule.",
+  myRules: "Your rules", noRules: "No rules of your own yet",
   cats: { video: "Video", anime: "Anime", social: "Social", ai: "AI", tools: "Tools", game: "Game launchers", adult: "18+" }, adultAll: "The whole 18+ category",
   svcHint: "\"Auto\" means the service goes like the rest of the traffic (through the VPN). Your own rules from the Connections page win.",
   noGeo: dir => `geosite.dat and geoip.dat are not installed, so only services made of plain domains work and the others are unavailable. To enable all of them install the "-geo" build (uniray-gateway-<arch>-geo... instead of uniray-gateway-<arch>...: for routers with enough memory and for containers; on weak routers the build without the databases is the better choice) or put both files in ${dir || "the directory next to xray"} and restart the gateway. See the README.`,
@@ -476,9 +505,60 @@ function renderConnections() {
   list.append(card);
 }
 
+function renderRules() {
+  const data = connections;
+  if (!data) return;
+  const rud = data.ruDirect;
+  $("rud-on").checked = rud.enabled;
+  $("rud-geo").hidden = !(rud.enabled && !(rud.geoSite && rud.geoIp));
+  $("rule-hint").textContent = `${T.ruleHint} ${applyNote()}`;
+  const list = $("rule-list");
+  list.replaceChildren(el("h2", null, T.myRules));
+  if (!data.ruleList.length) { list.append(el("p", "card sub muted", T.noRules)); return; }
+  const card = el("ul", "card");
+  for (const r of data.ruleList) {
+    const item = el("li", "row");
+    const text = el("span", "row-text");
+    text.append(el("span", "row-name mono", r.host));
+    item.append(text, segmented(r.action, ["direct", "proxy", "block"], r.host, action => addRule(r.host, r.action === action ? "default" : action)));
+    card.append(item);
+  }
+  list.append(card);
+}
+
+async function addRule(host, action) {
+  busy = true;
+  $("rule-error").hidden = true;
+  try {
+    await api("/api/rule", { host, action });
+    if (action !== "default") $("rule-host").value = "";
+  } catch (err) { $("rule-error").textContent = err.message; $("rule-error").hidden = false; }
+  busy = false;
+  await loadConnections();
+  refresh();
+}
+
+$("rud-title").textContent = T.rudTitle;
+$("rud-text").textContent = T.rudText;
+$("rud-geo").textContent = T.rudGeo;
+$("rule-host").placeholder = T.ruleHost;
+$("rud-on").addEventListener("change", async event => {
+  busy = true;
+  try { await api("/api/ru-direct", { enabled: event.target.checked }); } catch (err) { alert(err.message); }
+  busy = false;
+  await loadConnections();
+});
+for (const value of ["direct", "proxy", "block"]) {
+  const b = el("button", `t-${value}`, T.act[value]);
+  b.type = "button";
+  b.addEventListener("click", () => { const host = $("rule-host").value.trim(); if (host) addRule(host, value); });
+  $("rule-actions").append(b);
+}
+$("rule-form").addEventListener("submit", event => event.preventDefault());
+
 async function loadConnections() {
   if (tab !== "connections" || busy) return;
-  try { connections = await api("/api/connections"); renderConnections(); } catch (err) { console.warn(err); }
+  try { connections = await api("/api/connections"); renderConnections(); renderRules(); } catch (err) { console.warn(err); }
 }
 
 async function chooseRule(c, action) {
