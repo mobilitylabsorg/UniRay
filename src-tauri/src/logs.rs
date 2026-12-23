@@ -214,7 +214,9 @@ pub fn parse(raw: &str) -> (&'static str, &str) {
 /// it is one of the lines that only report progress or a harmless fallback.
 fn helper_level(message: &str) -> &'static str {
     const INFO: [&str; 3] = ["TUN DNS ready", "the system's DNS goes into", "the Kill Switch was armed before shutdown; idle block restored"];
-    const WARNING: [&str; 4] = [
+    const WARNING: [&str; 6] = [
+        "Xray did not stop in time",
+        "cannot ask Xray to stop",
         "no systemd-resolved",
         "the system's DNS is left as it is",
         "its DNS is not restored",
@@ -342,6 +344,9 @@ mod tests {
         assert_eq!(parse("uniray-helper: utun9 did not appear; the system's DNS is left as it is").0, "warning");
         assert_eq!(parse("uniray-helper: TUN DNS startup failed: no DNS answer through utun9").0, "error");
         assert_eq!(parse("uniray-helper: cannot arm Kill Switch: x").0, "error");
+        // Not why a run ended, only how.
+        assert_eq!(parse("uniray-helper: Xray did not stop in time, killing it").0, "warning");
+        assert_eq!(parse("uniray-helper: cannot ask Xray to stop, killing it: x").0, "warning");
     }
 
     #[test]

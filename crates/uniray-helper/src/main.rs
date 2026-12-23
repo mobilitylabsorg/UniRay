@@ -48,8 +48,13 @@ mod macos_payload;
 #[cfg(target_os = "macos")]
 mod macos_protocol;
 
+#[cfg(any(target_os = "macos", windows, test))]
+mod dns_probe;
 #[cfg(any(target_os = "macos", windows))]
 mod tcp_rtt;
+#[cfg(any(target_os = "macos", windows, test))]
+#[cfg_attr(not(test), allow(dead_code))] // The app reads the lines, the helper writes them.
+mod tun_failure;
 
 #[cfg(unix)]
 fn main() -> std::process::ExitCode {
@@ -283,7 +288,7 @@ mod unix {
                 Ok(true) => eprintln!("uniray-helper: TUN DNS ready"),
                 Ok(false) => {}
                 Err(err) => {
-                    eprintln!("uniray-helper: TUN DNS startup failed: {err}");
+                    eprintln!("{}", err.line());
                     if _kill_switch.is_some() {
                         // Stopping now drops the session into its idle block. The way out is
                         // the Kill Switch toggle in Settings, or `uniray-helper --release-kill-switch` as root.
@@ -399,8 +404,26 @@ mod unix {
         use std::process::{Command, Stdio};
         use std::time::{Duration, Instant};
 
+        use crate::dns_probe;
+        use crate::tun_failure::TunFailure;
+
         /// The same wait the Windows probe gives the tunnel.
         const CHECK_TIMEOUT: Duration = Duration::from_secs(12);
+
+        /// Why the tunnel cannot be used, as the log line reports it.
+        pub struct Failure(TunFailure, String);
+
+        impl Failure {
+            pub fn line(&self) -> String {
+                self.0.line(&self.1)
+            }
+        }
+
+        impl From<io::Error> for Failure {
+            fn from(err: io::Error) -> Self {
+                Self(TunFailure::Other, err.to_string())
+            }
+        }
 
         #[derive(Debug, PartialEq, Eq)]
         enum Wait {
@@ -447,22 +470,25 @@ mod unix {
         /// exited), nothing was changed, and the caller's loop reports why.
         pub fn point_at_tunnel(
             config: &Path, state: &Path, services: &[String], halted: impl FnMut() -> bool,
-        ) -> io::Result<bool> {
+        ) -> Result<bool, Failure> {
             let (name, server) = tun_dns(config).ok_or_else(|| io::Error::other("missing TUN DNS configuration"))?;
             let server_ip: IpAddr = server.parse().map_err(io::Error::other)?;
-            match wait_ready(CHECK_TIMEOUT, halted, || interface_exists(&name) && dns_answers(&name, server_ip)) {
+            match wait_ready(CHECK_TIMEOUT, halted, || {
+                interface_exists(&name) && ask(&name, server_ip, dns_probe::A, dns_probe::resolves)
+            }) {
                 Wait::Ready => {}
                 Wait::Halted => return Ok(false),
                 Wait::TimedOut => {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, format!("no DNS answer through {name}")));
+                    let answered = (0..2).any(|_| ask(&name, server_ip, dns_probe::TXT, dns_probe::answers));
+                    return Err(Failure(TunFailure::of(answered, interface_exists(&name)), format!("no DNS answer through {name}")));
                 }
             }
             if services.is_empty() {
-                return Err(io::Error::other("cannot find active network service for TUN DNS"));
+                return Err(io::Error::other("cannot find active network service for TUN DNS").into());
             }
             let saved: Vec<_> = services.iter().map(|service| dns_servers(service).map(|servers| (service.clone(), servers)))
                 .collect::<io::Result<_>>()?;
-            let text = serde_json::to_vec(&saved)?;
+            let text = serde_json::to_vec(&saved).map_err(io::Error::from)?;
             use std::os::unix::fs::OpenOptionsExt;
             use std::io::Write;
             let mut backup = std::fs::OpenOptions::new().write(true).create_new(true)
@@ -483,7 +509,7 @@ mod unix {
             Ok(true)
         }
 
-        fn dns_answers(name: &str, server: IpAddr) -> bool {
+        fn ask(name: &str, server: IpAddr, kind: u16, accept: fn(&[u8], &[u8]) -> bool) -> bool {
             use std::os::fd::AsRawFd;
 
             let probe = || -> io::Result<bool> {
@@ -508,30 +534,13 @@ mod unix {
                 }
                 socket.set_read_timeout(Some(Duration::from_millis(750)))?;
                 socket.connect((server, 53))?;
-                // One A question for example.com, recursing through Xray's configured resolvers.
-                let query = b"\x52\x19\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
-                socket.send(query)?;
+                let query = dns_probe::query([0x52, 0x19], kind);
+                socket.send(&query)?;
                 let mut answer = [0; 512];
                 let received = socket.recv(&mut answer)?;
-                Ok(valid_dns_answer(&answer[..received], [query[0], query[1]]))
+                Ok(accept(&query, &answer[..received]))
             };
             probe().unwrap_or(false)
-        }
-
-        fn valid_dns_answer(packet: &[u8], id: [u8; 2]) -> bool {
-            packet.len() >= 12 && packet[..2] == id && packet[2] & 0xfa == 0x80 && packet[3] & 0x0f == 0
-                && packet[6..8] != [0, 0]
-        }
-
-        #[cfg(test)]
-        #[test]
-        fn dns_probe_rejects_servfail_timeout_and_unrelated_answer() {
-            let mut answer = [0x52, 0x19, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
-            assert!(valid_dns_answer(&answer, [0x52, 0x19]));
-            assert!(!valid_dns_answer(&answer, [0x52, 0x20]));
-            assert!(!valid_dns_answer(&answer[..4], [0x52, 0x19]));
-            answer[3] = 0x82;
-            assert!(!valid_dns_answer(&answer, [0x52, 0x19]));
         }
 
         /// Puts back the DNS servers `state` kept, if any, and removes it.
@@ -772,6 +781,8 @@ mod unix {
 }
 
 #[cfg(any(windows, test))]
+mod windows_stop;
+#[cfg(any(windows, test))]
 mod windows_tun_dns;
 
 #[cfg(windows)]
@@ -791,9 +802,13 @@ mod windows {
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
-    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, PROCESS_SYNCHRONIZE,
+    };
 
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    use crate::tun_failure::TunFailure;
+    use crate::windows_stop::stop;
+
     const POLL: Duration = Duration::from_millis(200);
     const DNS_TIMEOUT: Duration = Duration::from_secs(12);
 
@@ -850,7 +865,7 @@ mod windows {
         let probe = match super::windows_tun_dns::Probe::from_config(Path::new(config)) {
             Ok(probe) => probe,
             Err(err) => {
-                let _ = writeln!(&output, "uniray-helper: TUN DNS startup failed: {err}");
+                let _ = writeln!(&output, "{}", TunFailure::Other.line(&err.to_string()));
                 return ExitCode::FAILURE;
             }
         };
@@ -878,7 +893,8 @@ mod windows {
             .stdin(Stdio::null())
             .stdout(output)
             .stderr(errors)
-            .creation_flags(CREATE_NO_WINDOW)
+            // A group of its own: see windows_stop.
+            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
             .spawn()
         {
             Ok(child) => child,
@@ -911,10 +927,7 @@ mod windows {
             }
             let engine_gone = engines.iter_mut().any(|engine| !matches!(engine.try_wait(), Ok(None)));
             if engine_gone || stop_file.exists() || !gui_alive() {
-                // Xray has no console to receive Ctrl+Break; Windows removes
-                // the Wintun adapter and its routes when the process ends.
-                let _ = child.kill();
-                let _ = child.wait();
+                stop(&mut child, &helper_log);
                 break u8::from(engine_gone);
             }
             if let Some(pending) = kill_switch.as_mut() {
@@ -926,8 +939,7 @@ mod windows {
                         Ok(false) => {}
                         Err(err) => {
                             let _ = writeln!(&helper_log, "uniray-helper: cannot arm Kill Switch: {err}");
-                            let _ = child.kill();
-                            let _ = child.wait();
+                            stop(&mut child, &helper_log);
                             break 1;
                         }
                     }
@@ -940,9 +952,8 @@ mod windows {
                         dns_ready = true;
                     }
                     Err(err) if Instant::now() >= dns_deadline => {
-                        let _ = writeln!(&helper_log, "uniray-helper: TUN DNS startup failed: Wintun did not answer the DNS probe ({err})");
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        let _ = writeln!(&helper_log, "{}", probe.failure().line(&err.to_string()));
+                        stop(&mut child, &helper_log);
                         break 1;
                     }
                     Err(_) => {}

@@ -9,9 +9,17 @@ use std::path::Path;
 #[cfg(windows)]
 use std::time::Duration;
 
+#[cfg(windows)]
+use crate::dns_probe;
+#[cfg(windows)]
+use crate::tun_failure::TunFailure;
+
 pub struct Probe {
     name: String,
     server: IpAddr,
+    /// The adapter's own address, which the core gives it once it is created.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    address: Option<IpAddr>,
 }
 
 /// The Wintun adapter Xray creates for the tunnel is present.
@@ -39,14 +47,55 @@ impl Probe {
             .as_array()?
             .iter()
             .find_map(|entry| entry.as_str()?.parse().ok())?;
+        let address = settings["gateway"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|entry| entry.as_str()?.split('/').next()?.parse().ok());
         (!name.is_empty() && !name.contains('\0')).then(|| Self {
             name: name.into(),
             server,
+            address,
         })
     }
 
+    /// A name resolves through the tunnel.
     #[cfg(windows)]
     pub fn check(&self) -> io::Result<()> {
+        if self.ask(dns_probe::A, dns_probe::resolves)? {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "DNS did not return a successful answer",
+            ))
+        }
+    }
+
+    /// What is broken, after [`check`](Self::check) kept failing. The error of
+    /// the check does not tell: a silent server and a silent core look alike.
+    #[cfg(windows)]
+    pub fn failure(&self) -> TunFailure {
+        // Twice, as UDP may lose one.
+        let answered = (0..2).any(|_| {
+            self.ask(dns_probe::TXT, dns_probe::answers)
+                .unwrap_or(false)
+        });
+        TunFailure::of(answered, self.configured())
+    }
+
+    /// The adapter exists and has the address of the config.
+    #[cfg(windows)]
+    fn configured(&self) -> bool {
+        let Ok(index) = interface_index(&self.name) else {
+            return false;
+        };
+        self.address
+            .is_none_or(|address| has_address(index, address))
+    }
+
+    #[cfg(windows)]
+    fn ask(&self, kind: u16, accept: fn(&[u8], &[u8]) -> bool) -> io::Result<bool> {
         let index = interface_index(&self.name)?;
         let local = if self.server.is_ipv4() {
             "0.0.0.0:0"
@@ -58,31 +107,39 @@ impl Probe {
         socket.set_read_timeout(Some(Duration::from_millis(650)))?;
         socket.set_write_timeout(Some(Duration::from_millis(250)))?;
         socket.connect((self.server, 53))?;
-        let nonce = socket.local_addr()?.port().to_be_bytes();
-        let mut query = *b"\x00\x00\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
-        query[..2].copy_from_slice(&nonce);
+        let query = dns_probe::query(socket.local_addr()?.port().to_be_bytes(), kind);
         socket.send(&query)?;
         let mut reply = [0; 512];
         let len = socket.recv(&mut reply)?;
-        if valid_answer(&query, &reply[..len]) {
-            Ok(())
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "DNS did not return a successful answer",
-            ))
-        }
+        Ok(accept(&query, &reply[..len]))
     }
 }
 
-fn valid_answer(query: &[u8], reply: &[u8]) -> bool {
-    reply.len() > query.len()
-        && reply[..2] == query[..2]
-        && reply[2] & 0xfa == 0x80 // Response, normal opcode, not truncated.
-        && reply[3] & 0x0f == 0   // NOERROR.
-        && reply[4..6] == [0, 1]
-        && reply[6..8] != [0, 0]
-        && reply[12..query.len()].eq_ignore_ascii_case(&query[12..])
+#[cfg(windows)]
+fn has_address(index: u32, address: IpAddr) -> bool {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetUnicastIpAddressEntry, MIB_UNICASTIPADDRESS_ROW,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+    let mut row = MIB_UNICASTIPADDRESS_ROW {
+        InterfaceIndex: index,
+        ..Default::default()
+    };
+    // The union's IPv4 and IPv6 forms both start with the family; octets are
+    // in network order as they are.
+    match address {
+        IpAddr::V4(ip) => {
+            row.Address.Ipv4.sin_family = AF_INET;
+            row.Address.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(ip.octets());
+        }
+        IpAddr::V6(ip) => {
+            row.Address.Ipv6.sin6_family = AF_INET6;
+            row.Address.Ipv6.sin6_addr.u.Byte = ip.octets();
+        }
+    }
+    // SAFETY: the row lives across the call, its key fields are set.
+    unsafe { GetUnicastIpAddressEntry(&mut row) == 0 }
 }
 
 #[cfg(windows)]
@@ -154,27 +211,12 @@ mod tests {
     fn uses_the_configured_tun_adapter_and_numeric_dns() {
         let config = json!({"inbounds": [
             {"protocol":"mixed", "settings":{"name":"wrong","dns":["8.8.8.8"]}},
-            {"protocol":"tun", "settings":{"name":"UniRay TUN","dns":["not-numeric","1.1.1.1"]}}
+            {"protocol":"tun", "settings":{"name":"UniRay TUN","dns":["not-numeric","1.1.1.1"],"gateway":["172.19.0.1/30","fdfe::1/126"]}}
         ]});
         let probe = Probe::from_value(&config).unwrap();
         assert_eq!(probe.name, "UniRay TUN");
         assert_eq!(probe.server.to_string(), "1.1.1.1");
+        assert_eq!(probe.address.unwrap().to_string(), "172.19.0.1");
         assert!(Probe::from_value(&json!({"inbounds": []})).is_none());
-    }
-
-    #[test]
-    fn dns_readiness_requires_a_matching_successful_response() {
-        let query = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
-        let mut answer = query.to_vec();
-        answer[2..4].copy_from_slice(&[0x81, 0x80]);
-        answer[7] = 1;
-        answer.extend(b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\xc0\x00\x02\x01");
-        assert!(valid_answer(query, &answer));
-        assert!(!valid_answer(query, query));
-        answer[3] = 0x82;
-        assert!(!valid_answer(query, &answer));
-        answer[3] = 0x80;
-        answer[0] ^= 1;
-        assert!(!valid_answer(query, &answer));
     }
 }
