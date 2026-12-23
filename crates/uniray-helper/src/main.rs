@@ -781,6 +781,8 @@ mod unix {
 }
 
 #[cfg(any(windows, test))]
+mod windows_stop;
+#[cfg(any(windows, test))]
 mod windows_tun_dns;
 
 #[cfg(windows)]
@@ -801,10 +803,11 @@ mod windows {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_SYNCHRONIZE,
+        OpenProcess, WaitForSingleObject, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, PROCESS_SYNCHRONIZE,
     };
 
     use crate::tun_failure::TunFailure;
+    use crate::windows_stop::stop;
 
     const POLL: Duration = Duration::from_millis(200);
     const DNS_TIMEOUT: Duration = Duration::from_secs(12);
@@ -890,7 +893,8 @@ mod windows {
             .stdin(Stdio::null())
             .stdout(output)
             .stderr(errors)
-            .creation_flags(CREATE_NO_WINDOW)
+            // A group of its own: see windows_stop.
+            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
             .spawn()
         {
             Ok(child) => child,
@@ -923,10 +927,7 @@ mod windows {
             }
             let engine_gone = engines.iter_mut().any(|engine| !matches!(engine.try_wait(), Ok(None)));
             if engine_gone || stop_file.exists() || !gui_alive() {
-                // Xray has no console to receive Ctrl+Break; Windows removes
-                // the Wintun adapter and its routes when the process ends.
-                let _ = child.kill();
-                let _ = child.wait();
+                stop(&mut child, &helper_log);
                 break u8::from(engine_gone);
             }
             if let Some(pending) = kill_switch.as_mut() {
@@ -938,8 +939,7 @@ mod windows {
                         Ok(false) => {}
                         Err(err) => {
                             let _ = writeln!(&helper_log, "uniray-helper: cannot arm Kill Switch: {err}");
-                            let _ = child.kill();
-                            let _ = child.wait();
+                            stop(&mut child, &helper_log);
                             break 1;
                         }
                     }
@@ -953,8 +953,7 @@ mod windows {
                     }
                     Err(err) if Instant::now() >= dns_deadline => {
                         let _ = writeln!(&helper_log, "{}", probe.failure().line(&err.to_string()));
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        stop(&mut child, &helper_log);
                         break 1;
                     }
                     Err(_) => {}
