@@ -35,6 +35,11 @@ use crate::error::{CmdError, CmdResult};
 use crate::state::write_private;
 use crate::{logs, stats, sysproxy};
 
+#[path = "../../../crates/uniray-helper/src/tun_failure.rs"]
+#[allow(dead_code)] // The helper writes the lines, the app only reads them.
+mod tun_failure;
+use tun_failure::TunFailure;
+
 /// The TUN interface name to pass to Xray, honouring platform rules.
 fn interface_name(configured: &str) -> String {
     let name = configured.trim();
@@ -179,8 +184,7 @@ impl Running {
             let dns_failure = match ready_log.as_deref() {
                 Some(path) => tokio::fs::read(path).await.ok().and_then(|bytes| {
                     String::from_utf8_lossy(&bytes).lines().rev()
-                        .find(|line| line.starts_with("uniray-helper: TUN DNS startup failed:"))
-                        .map(str::to_owned)
+                        .find_map(|line| Some((TunFailure::parse(line)?, line.to_owned())))
                 }),
                 None => None,
             };
@@ -193,11 +197,12 @@ impl Running {
             };
             // The technical line stays in the log (the helper wrote it there);
             // the user gets a dedicated, localized code instead of the OS text.
-            let tun_dns = dns_failure.is_some();
-            if let Some(line) = &dns_failure {
+            let tun_failure = dns_failure.as_ref().map(|(failure, _)| *failure);
+            if let Some((_, line)) = &dns_failure {
                 logs::push(app, &format!("[Error] {line}"));
             }
             let reason = dns_failure
+                .map(|(_, line)| line)
                 .or(log_failure)
                 .or_else(|| logs::last_problem(&state.logs.lock().unwrap(), log_mark));
             let reason = reason.unwrap_or(err);
@@ -210,17 +215,7 @@ impl Running {
                 }
                 None => Vec::new(),
             };
-            return Err(if tun_dns {
-                if chains.is_empty() {
-                    CmdError::new("tunDns", "")
-                } else {
-                    CmdError::new("tunDnsChain", chains.join(", "))
-                }
-            } else if chains.is_empty() {
-                CmdError::core(reason)
-            } else {
-                CmdError::new("coreChain", format!("{}\n{reason}", chains.join(", ")))
-            });
+            return Err(start_error(tun_failure, &chains.join(", "), reason));
         }
 
         let mut system_proxy = false;
@@ -282,6 +277,38 @@ impl Running {
         }
         None
     }
+}
+
+/// What the user is told about a failed start. The chains are worth a look
+/// only when it is the way through the server that does not answer.
+fn start_error(tun: Option<TunFailure>, chains: &str, reason: String) -> CmdError {
+    match tun {
+        Some(TunFailure::Server) if chains.is_empty() => CmdError::new("tunDns", ""),
+        Some(TunFailure::Server) => CmdError::new("tunDnsChain", chains),
+        Some(TunFailure::Tunnel) => CmdError::new("tunSilent", ""),
+        Some(TunFailure::Adapter) => CmdError::new("tunAdapter", ""),
+        Some(TunFailure::Other) => CmdError::core(reason),
+        None if chains.is_empty() => CmdError::core(reason),
+        None => CmdError::new("coreChain", format!("{chains}\n{reason}")),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_failed_start_blames_the_server_only_when_the_tunnel_works() {
+    let told = |tun, chains| {
+        let error = start_error(tun, chains, "why".into());
+        (error.code, error.message)
+    };
+    assert_eq!(told(Some(TunFailure::Server), ""), ("tunDns", String::new()));
+    assert_eq!(told(Some(TunFailure::Server), "A → B"), ("tunDnsChain", "A → B".into()));
+    for chains in ["", "A → B"] {
+        assert_eq!(told(Some(TunFailure::Tunnel), chains), ("tunSilent", String::new()));
+        assert_eq!(told(Some(TunFailure::Adapter), chains), ("tunAdapter", String::new()));
+        assert_eq!(told(Some(TunFailure::Other), chains), ("core", "why".into()));
+    }
+    assert_eq!(told(None, ""), ("core", "why".into()));
+    assert_eq!(told(None, "A → B"), ("coreChain", "A → B\nwhy".into()));
 }
 
 /// The DNS servers the system uses now: the network's, as it gave them.
