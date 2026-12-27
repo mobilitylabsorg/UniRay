@@ -17,6 +17,7 @@ use uniray_core::sniffed::{Line as SniffedLine, Sniffed};
 use uniray_core::engine as core_engine;
 use uniray_core::hwid::{self, Device};
 use uniray_core::model::{new_id, Mode, RoutingPreset, Rule, RuleAction, RuleKind, Server, ServerSource, ServiceAction, Settings, Subscription};
+use uniray_core::failover::Failover;
 use uniray_core::{links, subscription};
 
 use crate::auth::{self, Auth};
@@ -25,6 +26,7 @@ use crate::connections;
 use crate::engine::{self, Engine};
 use crate::net;
 use crate::options::Options;
+use crate::probe;
 
 const LOG_LINES: usize = 300;
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -66,6 +68,11 @@ pub struct State {
     /// Local networks and Russian sites go directly (see
     /// `uniray_core::routing::local_and_ru_direct_rules`).
     pub ru_direct: bool,
+    pub auto_switch: bool,
+    pub auto_recover: bool,
+    /// These two were chosen on the page; until then the options decide, also
+    /// after a restart with other ones.
+    pub auto_chosen: bool,
 }
 
 /// What it takes to build the core's config again with other rules, so that
@@ -74,6 +81,7 @@ struct Hot {
     server: Server,
     settings: Settings,
     runtime: Runtime,
+    probe_port: u16,
     api_port: u16,
     /// The config the core runs, API included.
     config: Value,
@@ -85,6 +93,8 @@ struct Core {
     /// For a server Xray cannot run itself.
     engine: Option<Engine>,
     metrics_port: u16,
+    /// See `probe::add_inbound`.
+    probe_port: u16,
     proxy_tags: Vec<String>,
 }
 
@@ -114,6 +124,9 @@ struct Saved {
     /// The page's choice for "local and RU directly"; absent until it is made,
     /// then `RU_DIRECT` no longer counts.
     ru_direct: Option<bool>,
+    /// The same for `AUTO_SWITCH` and `AUTO_RECOVER`.
+    auto_switch: Option<bool>,
+    auto_recover: Option<bool>,
 }
 
 /// The service map without the entries whose action this build does not know.
@@ -148,6 +161,12 @@ pub struct App {
     /// The physical interface, for probes that must not take the tunnel.
     uplink: Option<String>,
     run_dir: PathBuf,
+    /// The decisions of the automatic switching (see `failover.rs`). Locked
+    /// before `state` where both are needed.
+    pub failover: Mutex<Failover>,
+    /// One restart at a time: the user, the supervisor, the rules, an update
+    /// and the automatic switching all ask for them.
+    restart_lock: Mutex<()>,
 }
 
 impl App {
@@ -161,6 +180,9 @@ impl App {
             rules: saved.rules.clone(),
             services: saved.services.clone(),
             ru_direct: saved.ru_direct.unwrap_or(options.ru_direct),
+            auto_switch: saved.auto_switch.unwrap_or(options.auto_switch),
+            auto_recover: saved.auto_recover.unwrap_or(options.auto_recover),
+            auto_chosen: saved.auto_switch.is_some(),
             ..State::default()
         };
         state.selected = saved
@@ -184,6 +206,8 @@ impl App {
             applied: AtomicBool::new(true),
             uplink,
             run_dir: std::env::temp_dir().join("uniray"),
+            failover: Mutex::new(Failover::new()),
+            restart_lock: Mutex::new(()),
         };
         app.load_links();
         app
@@ -358,6 +382,9 @@ impl App {
             }
             state.selected = Some(id.to_owned());
         }
+        // The user's own choice: forget what a failover remembered and lift a
+        // tripped breaker, so the automation starts fresh from here.
+        self.failover.lock().unwrap().on_user_select();
         self.save();
         self.restart_core();
         Ok(())
@@ -396,6 +423,7 @@ impl App {
     // ---- the core ------------------------------------------------------
 
     pub fn restart_core(&'static self) {
+        let _one_at_a_time = self.restart_lock.lock().unwrap();
         self.stop_core();
         if let Err(err) = self.start_core() {
             self.log(format!("uniray: {err}"));
@@ -406,9 +434,13 @@ impl App {
     }
 
     fn start_core(&'static self) -> Result<(), String> {
+        // A failover's choice (if one is in effect and still exists) runs in
+        // place of the user's saved selection, which stays untouched.
         let server = {
+            let failover = self.failover.lock().unwrap();
             let mut state = self.state.lock().unwrap();
-            let server = state.selected.as_ref().and_then(|id| state.servers.iter().find(|server| &server.id == id)).cloned();
+            let id = running(&failover, &state);
+            let server = id.and_then(|id| state.servers.iter().find(|server| server.id == id).cloned());
             state.status = Status::Starting;
             state.error = None;
             server
@@ -471,6 +503,8 @@ impl App {
             // drops (see uniray_core::sniffed).
             built.config["log"]["loglevel"] = json!("info");
         }
+        let probe_port = free_port()?;
+        probe::add_inbound(&mut built.config, probe_port, &built.proxy_tags);
         let api_port = if self.options.hot_rules { Some(free_port()?) } else { None };
         if let Some(port) = api_port {
             add_api(&mut built.config, port);
@@ -533,8 +567,8 @@ impl App {
             }
         }
         self.log(format!("uniray: connected to {}", server.name));
-        let hot = api_port.map(|api_port| Hot { server: server.clone(), settings, runtime, api_port, config: built.config });
-        *self.core.lock().unwrap() = Some(Core { child, hot, engine, metrics_port, proxy_tags: built.proxy_tags });
+        let hot = api_port.map(|api_port| Hot { server: server.clone(), settings, runtime, probe_port, api_port, config: built.config });
+        *self.core.lock().unwrap() = Some(Core { child, hot, engine, metrics_port, probe_port, proxy_tags: built.proxy_tags });
         let mut state = self.state.lock().unwrap();
         state.status = Status::Running;
         state.since = Some(now_secs());
@@ -791,13 +825,14 @@ impl App {
     }
 
     fn push_rules(&self) -> Result<(), String> {
-        let (server, mut settings, runtime, port, running) = {
+        let (server, mut settings, runtime, probe_port, port, running) = {
             let core = self.core.lock().unwrap();
             let hot = core.as_ref().and_then(|core| core.hot.as_ref()).ok_or("the core is not running")?;
-            (hot.server.clone(), hot.settings.clone(), hot.runtime.clone(), hot.api_port, hot.config.clone())
+            (hot.server.clone(), hot.settings.clone(), hot.runtime.clone(), hot.probe_port, hot.api_port, hot.config.clone())
         };
         settings.custom_rules = self.custom_rules();
         let mut built = config::build(&server, &settings, &runtime).map_err(|err| err.to_string())?;
+        probe::add_inbound(&mut built.config, probe_port, &built.proxy_tags);
         add_api(&mut built.config, port);
         if let Some(part) = beyond_routing(&running, &built.config) {
             return Err(format!("{part} changes"));
@@ -904,9 +939,140 @@ impl App {
         }
     }
 
+    // ---- automatic switching (see failover.rs) --------------------------
+
+    /// Whether it is on, and whether it goes back to the chosen server.
+    pub fn auto_switch(&self) -> (bool, bool) {
+        let state = self.state.lock().unwrap();
+        (state.auto_switch, state.auto_recover)
+    }
+
+    pub fn set_auto_switch(&self, on: bool, back: bool) {
+        {
+            let mut failover = self.failover.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
+            if state.auto_switch && !on {
+                // The replacement in use becomes the choice: turning the
+                // automation off must not interrupt a working connection.
+                if let Some(id) = running(&failover, &state) {
+                    state.selected = Some(id);
+                }
+                failover.reset();
+            }
+            state.auto_switch = on;
+            state.auto_recover = back;
+            state.auto_chosen = true;
+        }
+        self.save();
+    }
+
+    /// The server to judge: the one in use, also when the core could not
+    /// start with it. `None` while the core is stopped or starting.
+    pub fn probed_server(&self) -> Option<String> {
+        let failover = self.failover.lock().unwrap();
+        let state = self.state.lock().unwrap();
+        matches!(state.status, Status::Running | Status::Failed).then(|| running(&failover, &state)).flatten()
+    }
+
+    /// Takes a decision, unless the server is no longer `current`: the user
+    /// may have chosen another one while the probes ran.
+    pub fn decide<T>(&self, current: &str, decision: impl FnOnce(&mut Failover) -> T) -> Option<T> {
+        let mut failover = self.failover.lock().unwrap();
+        let same = {
+            let state = self.state.lock().unwrap();
+            state.auto_switch && running(&failover, &state).as_deref() == Some(current)
+        };
+        same.then(|| decision(&mut failover))
+    }
+
+    pub fn servers(&self) -> Vec<Server> {
+        self.state.lock().unwrap().servers.clone()
+    }
+
+    pub fn server_name(&self, id: &str) -> String {
+        let state = self.state.lock().unwrap();
+        state.servers.iter().find(|server| server.id == id).map_or_else(|| id.to_owned(), |server| server.name.clone())
+    }
+
+    /// Whether the running core gets an answer through its server.
+    pub fn probe_live(&self) -> bool {
+        let port = self.core.lock().unwrap().as_ref().map(|core| core.probe_port);
+        port.is_some_and(|port| probe::request(port).is_some())
+    }
+
+    /// Whether the uplink itself works, asked past the tunnel.
+    pub fn online(&self) -> bool {
+        let uplink = self.probe_uplink();
+        [("77.88.8.8", 443), ("1.1.1.1", 443), ("8.8.8.8", 443)]
+            .iter()
+            .any(|(host, port)| net::tcp_ping(host, *port, uplink.as_deref(), PING_TIMEOUT).is_some())
+    }
+
+    /// The interface for probes past the tunnel. Read again when the routing
+    /// table still names it: the uplink may have come up after the gateway.
+    fn probe_uplink(&self) -> Option<String> {
+        if self.options.tun && self.options.tun_clients.is_empty() {
+            return self.uplink.clone();
+        }
+        net::default_interface().or_else(|| self.uplink.clone())
+    }
+
+    /// Those of `servers` worth a real test, the quickest to accept a
+    /// connection first; UDP servers, which cannot be timed so, come last.
+    /// `None` while the page's own test runs.
+    pub fn reachable(&self, servers: &[Server]) -> Option<Vec<Server>> {
+        if std::mem::replace(&mut self.state.lock().unwrap().pinging, true) {
+            return None;
+        }
+        let uplink = self.probe_uplink();
+        let mut timed = Vec::new();
+        for chunk in servers.chunks(8) {
+            timed.extend(thread::scope(|scope| {
+                let probes: Vec<_> = chunk
+                    .iter()
+                    .map(|server| {
+                        let uplink = uplink.as_deref();
+                        scope.spawn(move || if probe::is_udp(server) { None } else { net::tcp_ping(&server.address, server.port, uplink, PING_TIMEOUT) })
+                    })
+                    .collect();
+                probes.into_iter().map(|probe| probe.join().ok().flatten()).collect::<Vec<_>>()
+            }));
+        }
+        let mut found = Vec::new();
+        for (server, delay) in servers.iter().zip(timed) {
+            let udp = probe::is_udp(server);
+            if !udp {
+                self.set_delay(&server.id, delay);
+            }
+            if delay.is_some() || udp {
+                found.push((delay.unwrap_or(u64::MAX), server.clone()));
+            }
+        }
+        self.state.lock().unwrap().pinging = false;
+        found.sort_by_key(|(delay, _)| *delay);
+        Some(found.into_iter().map(|(_, server)| server).collect())
+    }
+
+    /// Whether `server` carries traffic, by a real request past the tunnel;
+    /// without the memory for one, an open port has to do (see `reachable`).
+    pub fn works(&self, server: &Server) -> bool {
+        if !probe::can_verify(&self.options, server) {
+            return true;
+        }
+        match probe::through(&self.options, server, self.probe_uplink().as_deref(), &self.run_dir) {
+            Ok(_) => true,
+            Err(why) => {
+                self.log(format!("uniray: auto-switch: {}: {why}", server.name));
+                self.set_delay(&server.id, None);
+                false
+            }
+        }
+    }
+
     // ---- views and persistence ------------------------------------------
 
     pub fn view(&self) -> Value {
+        let failover = self.failover.lock().unwrap();
         let state = self.state.lock().unwrap();
         let servers: Vec<Value> = state
             .servers
@@ -937,11 +1103,20 @@ impl App {
                 })
             })
             .collect();
+        // `selected` stays the user's choice; `active` is the server that
+        // stands in for it, if one does.
+        let auto_switch = json!({
+            "enabled": state.auto_switch,
+            "recover": state.auto_recover,
+            "active": running(&failover, &state).filter(|id| state.selected.as_ref() != Some(id)),
+            "tripped": failover.tripped(),
+        });
         json!({
             "status": state.status,
             "error": state.error,
             "since": state.since,
             "selected": state.selected,
+            "autoSwitch": auto_switch,
             "updating": state.updating,
             "pinging": state.pinging,
             "servers": servers,
@@ -984,6 +1159,8 @@ impl App {
                 rules: state.rules.clone(),
                 services: state.services.clone(),
                 ru_direct: Some(state.ru_direct),
+                auto_switch: state.auto_chosen.then_some(state.auto_switch),
+                auto_recover: state.auto_chosen.then_some(state.auto_recover),
             }
         };
         write_saved(&self.options, &saved);
@@ -1058,6 +1235,13 @@ fn api_replace_rules(xray: &Path, port: u16, rules: &Path) -> Result<(), String>
     Err(format!("the routing API refused ({status}): {}", message.trim()))
 }
 
+/// The server the core runs, or is to run: the automatic switching's
+/// replacement while it exists, else the user's choice.
+fn running(failover: &Failover, state: &State) -> Option<String> {
+    let replacement = failover.active().filter(|id| state.servers.iter().any(|server| server.id == *id));
+    replacement.map(str::to_owned).or_else(|| state.selected.clone())
+}
+
 fn saved_path(options: &Options) -> PathBuf {
     options.data_dir.join("uniray.json")
 }
@@ -1115,7 +1299,7 @@ fn runnable(source: &ServerSource, engine: &Path, naive: &Path) -> bool {
 }
 
 /// SIGTERM, which lets Xray remove its routes and interface, then a kill.
-fn terminate(child: &mut Child) {
+pub fn terminate(child: &mut Child) {
     if matches!(child.try_wait(), Ok(None)) {
         // SAFETY: the pid is our child, not yet reaped.
         unsafe {
@@ -1130,7 +1314,7 @@ fn terminate(child: &mut Child) {
     let _ = child.wait();
 }
 
-fn free_port() -> Result<u16, String> {
+pub fn free_port() -> Result<u16, String> {
     TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .and_then(|listener| listener.local_addr())
         .map(|addr| addr.port())
@@ -1148,7 +1332,7 @@ fn access_line(line: &str) -> Option<&str> {
     let at = line.find("from ")?;
     let (prefix, text) = line.split_at(at);
     // Only a timestamp may come before: `2026/10/07 00:59:53.168212 from ...`.
-    if prefix.len() > 32 || prefix.contains('[') || !text.contains(" accepted ") || text.contains(config::TAG_METRICS_IN) {
+    if prefix.len() > 32 || prefix.contains('[') || !text.contains(" accepted ") || text.contains(config::TAG_METRICS_IN) || text.contains(probe::TAG_IN) {
         return None;
     }
     Some(text.trim_end())

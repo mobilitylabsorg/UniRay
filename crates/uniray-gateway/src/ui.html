@@ -129,6 +129,14 @@
   </div>
 
   <div id="page-servers">
+    <label class="card switch">
+      <input type="checkbox" id="auto-on">
+      <span class="row-text"><span class="row-name" id="auto-title"></span><span class="row-meta wrap" id="auto-text"></span></span>
+    </label>
+    <label class="card switch" id="back-row" hidden>
+      <input type="checkbox" id="back-on">
+      <span class="row-text"><span class="row-name" id="back-title"></span><span class="row-meta wrap" id="back-text"></span></span>
+    </label>
     <div id="groups"></div>
 
     <h2 id="logs-title"></h2>
@@ -184,6 +192,10 @@ const T = ru ? {
   route: { proxy: "VPN", direct: "напрямую", block: "блок", corp: "рабочая сеть", other: "другое" },
   act: { direct: "Напрямую", proxy: "VPN", block: "Блок", default: "Авто" },
   ruleSaved: (h, a) => `${h}: ${a}`, applying: "Применяется…",
+  autoTitle: "Автопереключение при сбое",
+  autoText: "Если сервер не отвечает около полутора минут, шлюз сам перейдёт на рабочий: сначала из той же подписки, затем из остальных. При переходе сеть прервётся на 2–3 секунды.",
+  backTitle: "Возвращаться на выбранный сервер", backText: "Когда выбранный сервер снова заработает, шлюз вернётся на него.",
+  standIn: (now, chosen) => `${now} — временно вместо «${chosen}»`, autoPaused: "Автопереключение не помогло и на полчаса приостановлено. Можно выбрать сервер вручную.",
   rudTitle: "Локальные сети и RU напрямую",
   rudText: "Домашняя сеть, сайты и адреса России (geosite:category-ru, geoip:ru, .ru .su .рф) идут мимо VPN, всё остальное через него. Нужно, когда серверы провайдера не достают до российских адресов (Яндекс и т. п.). Ваши правила и выбор сервисов важнее. Работает и для серверов с конфигом провайдера.",
   rudGeo: "Без баз geosite.dat и geoip.dat напрямую идут только домены .ru, .su, .рф и частные адреса; российские сайты на других доменах и российские IP — нет. Подробности — на вкладке «Сервисы» и в README.",
@@ -219,6 +231,10 @@ const T = ru ? {
   route: { proxy: "VPN", direct: "direct", block: "blocked", corp: "work network", other: "other" },
   act: { direct: "Direct", proxy: "VPN", block: "Block", default: "Auto" },
   ruleSaved: (h, a) => `${h}: ${a}`, applying: "Applying…",
+  autoTitle: "Switch automatically on failure",
+  autoText: "When the server has not answered for about a minute and a half, the gateway moves to one that works: from the same subscription first, then from the others. The network drops for 2-3 seconds during a switch.",
+  backTitle: "Go back to the chosen server", backText: "Once the chosen server works again, the gateway returns to it.",
+  standIn: (now, chosen) => `${now}, standing in for ${chosen}`, autoPaused: "Automatic switching did not help and is paused for half an hour. You can choose a server yourself.",
   rudTitle: "Local networks and RU direct",
   rudText: "The home network and Russian sites and addresses (geosite:category-ru, geoip:ru, .ru .su .рф) go around the VPN, everything else through it. Use it when the provider's servers cannot reach Russian addresses (Yandex and the like). Your rules and the services you chose win. It works for servers with a provider's own config too.",
   rudGeo: "Without geosite.dat and geoip.dat only .ru, .su, .рф domains and private addresses go direct; Russian sites on other domains and Russian IPs do not. See the Services tab and the README.",
@@ -282,7 +298,12 @@ function render(state) {
   $("status-text").textContent = T[state.status] || state.status;
 
   const current = state.servers.find(s => s.id === state.selected);
-  $("status-server").textContent = current ? current.name : T.none;
+  const auto = state.autoSwitch;
+  const standIn = state.servers.find(s => s.id === auto.active);
+  $("status-server").textContent = standIn ? T.standIn(standIn.name, current ? current.name : "?") : current ? current.name : T.none;
+  $("auto-on").checked = auto.enabled;
+  $("back-on").checked = auto.recover;
+  $("back-row").hidden = !auto.enabled;
 
   let traffic = "";
   if (state.traffic) {
@@ -302,8 +323,9 @@ function render(state) {
   $("status-traffic").textContent = parts.filter(Boolean).join("  ·  ");
 
   const error = $("status-error");
-  error.hidden = !state.error;
-  error.textContent = state.error || "";
+  const problem = state.error || (auto.tripped ? T.autoPaused : "");
+  error.hidden = !problem;
+  error.textContent = problem;
 
   $("update").textContent = state.updating ? T.updating : T.update;
   $("update").disabled = state.updating || !state.subscriptions.length;
@@ -411,11 +433,23 @@ async function refresh() {
 }
 
 async function select(id) {
-  if (last && id === last.selected) return;
-  if (last) render({ ...last, selected: id, status: "starting", error: null });
+  // The chosen server is worth a click while another one stands in for it.
+  if (last && id === last.selected && !last.autoSwitch.active && !last.autoSwitch.tripped) return;
+  if (last) render({ ...last, selected: id, autoSwitch: { ...last.autoSwitch, active: null, tripped: false }, status: "starting", error: null });
   try { await api("/api/select", { id }); } catch (err) { alert(err.message); }
   refresh();
 }
+
+async function setAuto() {
+  try { await api("/api/auto-switch", { enabled: $("auto-on").checked, recover: $("back-on").checked }); } catch (err) { alert(err.message); }
+  refresh();
+}
+$("auto-title").textContent = T.autoTitle;
+$("auto-text").textContent = T.autoText;
+$("back-title").textContent = T.backTitle;
+$("back-text").textContent = T.backText;
+$("auto-on").addEventListener("change", setAuto);
+$("back-on").addEventListener("change", setAuto);
 
 async function action(path) {
   try { await api(path, {}); } catch (err) { alert(err.message); }

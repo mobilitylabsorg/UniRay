@@ -12,8 +12,10 @@ mod auth;
 mod catalog;
 mod connections;
 mod engine;
+mod failover;
 mod net;
 mod options;
+mod probe;
 mod web;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -71,6 +73,7 @@ fn main() {
     app.restart_core();
     app.spawn_supervisor();
     app.spawn_updater();
+    failover::spawn(app);
 
     if let Err(err) = web::serve(app) {
         app.log(format!("uniray: {err}"));
