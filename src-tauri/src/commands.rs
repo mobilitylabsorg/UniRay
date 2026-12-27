@@ -211,6 +211,7 @@ fn affects_core(settings: &Settings) -> Settings {
         send_hwid: false,
         locale: None,
         theme: Default::default(),
+        custom_style: Default::default(),
         color_mode: Default::default(),
         mascot: Default::default(),
         selected_server: None,

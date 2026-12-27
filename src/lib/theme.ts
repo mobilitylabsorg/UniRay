@@ -7,7 +7,8 @@
 
 import { ref } from "vue";
 
-import { api, type ColorMode, type ColorTokens, type SystemColors, type Theme } from "./api";
+import { api, type ColorMode, type ColorTokens, type CustomStyle, type SystemColors, type Theme } from "./api";
+import { DEFAULT_STYLE, normalizeStyle, styleVars } from "./customStyle";
 
 /** The tokens the system palette may replace; status colors keep their meaning. */
 const TOKENS = ["bg", "surface", "raised", "line", "ink", "muted", "accent", "accent-ink", "accent-soft"];
@@ -18,12 +19,15 @@ let palette: SystemColors | null = null;
 /** The look chosen in the settings: the theme and day, night or the system's. */
 let theme: Theme = "classic";
 let colorMode: ColorMode = "system";
+let style: CustomStyle = DEFAULT_STYLE;
+/** The properties the user's own theme has set on <html>. */
+let styled: string[] = [];
 
 /** Whether the night palette is on, for what must follow it (the mascot). */
 export const dark = ref(false);
 
 /** The themes in the list. */
-export const THEMES: Theme[] = ["classic", "gamer", "anime"];
+export const THEMES: Theme[] = ["classic", "gamer", "anime", "custom"];
 /** Every theme there is: the hidden one works once chosen, found or not. */
 const ALL_THEMES: Theme[] = [...THEMES, "zebra"];
 export const COLOR_MODES: ColorMode[] = ["system", "light", "dark"];
@@ -34,7 +38,8 @@ export function isDark(mode: ColorMode = colorMode): boolean {
 }
 
 /** Sets the theme and the day/night on <html>; unknown values fall back to the defaults. */
-export function setAppearance(nextTheme: Theme | undefined, nextMode: ColorMode | undefined) {
+export function setAppearance(nextTheme: Theme | undefined, nextMode: ColorMode | undefined, nextStyle?: CustomStyle) {
+  style = normalizeStyle(nextStyle);
   theme = ALL_THEMES.includes(nextTheme as Theme) ? (nextTheme as Theme) : "classic";
   colorMode = COLOR_MODES.includes(nextMode as ColorMode) ? (nextMode as ColorMode) : "system";
   apply();
@@ -46,6 +51,15 @@ function apply() {
   dark.value = isDark();
   html.setAttribute("data-mode", dark.value ? "dark" : "light");
   const root = html.style;
+  for (const name of styled) root.removeProperty(name);
+  styled = [];
+  if (theme === "custom") {
+    const vars = styleVars(style, dark.value);
+    for (const [name, value] of Object.entries(vars)) root.setProperty(name, value);
+    root.setProperty("color-scheme", dark.value ? "dark" : "light");
+    styled = [...Object.keys(vars), "color-scheme"];
+    return;
+  }
   // The system's own palette (Material You) belongs to the default theme
   // following the system; any other choice has its own colors.
   const own = theme === "classic" && colorMode === "system";

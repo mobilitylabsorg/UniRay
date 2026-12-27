@@ -5,6 +5,7 @@ import { RouterLink } from "vue-router";
 
 import { corpKindName, type Mode } from "../lib/api";
 import { formatDuration, formatSpeed } from "../lib/format";
+import { hasCustomMascot } from "../lib/customMascot";
 import { mascotState, resolveMascot } from "../lib/mascot";
 import { dark } from "../lib/theme";
 import { dedupeParts, parseServerName, protocolName } from "../lib/serverName";
@@ -72,7 +73,7 @@ const subtitle = computed(() => {
   return dedupeParts([...name.value.details, kind, current.transport, current.security]).join(" · ");
 });
 const error = computed(() => (store.connection?.error ? store.describe(store.connection.error) : null));
-const mascot = computed(() => resolveMascot(store.settings?.mascot, store.settings?.theme));
+const mascot = computed(() => resolveMascot(store.settings?.mascot, store.settings?.theme, hasCustomMascot.value));
 const mascotLook = computed(() => mascotState(store.status, error.value !== null));
 /** Where the traffic goes, in a word: the profile of the routes. */
 const profile = computed(() => t(`routing.${store.settings?.routingPreset ?? "bypassLan"}`));

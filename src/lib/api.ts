@@ -74,9 +74,18 @@ export interface RunningApp {
 }
 export type RuleAction = "proxy" | "direct" | "block";
 export type PerAppMode = "off" | "allow" | "disallow";
-export type Theme = "classic" | "gamer" | "anime" | "zebra";
+export type Theme = "classic" | "gamer" | "anime" | "zebra" | "custom";
+/** The user's own theme (src/lib/customStyle.ts). */
+export type CustomTint = "none" | "soft" | "strong";
+export type CustomShape = "sharp" | "medium" | "round";
+export interface CustomStyle {
+  /** `#rrggbb`. */
+  accent: string;
+  tint: CustomTint;
+  shape: CustomShape;
+}
 /** The illustration on the connection screen; "auto" goes with the theme. */
-export type Mascot = "auto" | "none" | "cyber" | "chibi" | "zebra";
+export type Mascot = "auto" | "none" | "cyber" | "chibi" | "zebra" | "custom";
 export type ColorMode = "system" | "light" | "dark";
 export type DelayTestMode = "http" | "tcp";
 
@@ -134,6 +143,8 @@ export interface Settings {
   locale: string | null;
   /** The colour set of the UI and day, night or the system's. */
   theme: Theme;
+  /** Empty values until the user sets it: read it through `normalizeStyle`. */
+  customStyle: CustomStyle;
   colorMode: ColorMode;
   mascot: Mascot;
   delayTestMode: DelayTestMode;
@@ -492,6 +503,10 @@ export const api = {
   resizeWindow: (width: number, height: number) => invoke<void>("resize_window", { width, height }),
   exportBackup: () => invoke<string>("export_backup"),
   importBackup: (json: string, mode: "merge" | "replace") => invoke<void>("import_backup", { json, mode }),
+  /** The user's own mascot: state -> data URL, for the pictures there are. */
+  customMascot: () => invoke<Partial<Record<"offline" | "connecting" | "connected", string>>>("custom_mascot"),
+  /** A null image removes the state's picture. */
+  setCustomMascot: (state: string, image: string | null) => invoke<void>("set_custom_mascot", { state, image }),
   probeService: (url: string) => invoke<ServiceProbeResult>("probe_service", { url }),
   speedTestDownload: (bytes: number) => invoke<SpeedTestResult>("speed_test_download", { bytes }),
   speedTestUpload: (bytes: number) => invoke<SpeedTestResult>("speed_test_upload", { bytes }),
@@ -546,6 +561,8 @@ export const events = {
     listen<{ id: string; name: string; on: boolean }>("corp-touch", (event) => handler(event.payload)),
   /** A uniray:// link arrived; take it with `api.takeDeepLinks`. */
   deepLink: (handler: () => void): Promise<UnlistenFn> => listen("deep-link", () => handler()),
+  /** The user's own mascot changed. */
+  customMascot: (handler: () => void): Promise<UnlistenFn> => listen("custom-mascot", () => handler()),
   /** A background check found a new version. */
   updateAvailable: (handler: (info: UpdateInfo) => void): Promise<UnlistenFn> =>
     listen<UpdateInfo>("update-available", (event) => handler(event.payload)),

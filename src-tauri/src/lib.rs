@@ -9,6 +9,7 @@ mod error;
 mod failover;
 mod handoff;
 mod logs;
+mod mascot;
 #[cfg(desktop)]
 mod logfile;
 mod monitor;
@@ -246,6 +247,8 @@ pub fn run() {
             commands::clear_logs,
             commands::export_backup,
             commands::import_backup,
+            mascot::custom_mascot,
+            mascot::set_custom_mascot,
             commands::probe_service,
             processes::list_processes,
             commands::speed_test_download,

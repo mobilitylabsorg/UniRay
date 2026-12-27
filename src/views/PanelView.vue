@@ -8,6 +8,7 @@ import CorpReconnectButton from "../components/CorpReconnectButton.vue";
 import MascotImage from "../components/MascotImage.vue";
 import ToggleSwitch from "../components/ToggleSwitch.vue";
 import { api } from "../lib/api";
+import { hasCustomMascot } from "../lib/customMascot";
 import { mascotState, resolveMascot } from "../lib/mascot";
 import ServerTitle from "../components/ServerTitle.vue";
 import { parseServerName } from "../lib/serverName";
@@ -32,7 +33,7 @@ const server = computed(() => {
 const error = computed(() => (store.connection?.error ? store.describe(store.connection.error) : null));
 /** The panel always has a face: the chosen mascot, else the cyber girl. */
 const mascot = computed(() => {
-  const chosen = resolveMascot(store.settings?.mascot, store.settings?.theme);
+  const chosen = resolveMascot(store.settings?.mascot, store.settings?.theme, hasCustomMascot.value);
   return chosen === "none" ? "cyber" : chosen;
 });
 const look = computed(() => mascotState(store.status, error.value !== null));
