@@ -35,6 +35,8 @@ const PING_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_UPDATE_HOURS: u32 = 12;
 /// The user's own rules: a router's page is not a place for thousands.
 const MAX_RULES: usize = 500;
+/// Subscriptions and pasted servers the user may add on the page (`usub-*`).
+const MAX_SUBS: usize = 20;
 /// A change of the rules is applied (pushed to the core, or the core is
 /// restarted) once the changes stop coming: those made within this time of
 /// each other (a row of clicks) share one.
@@ -264,24 +266,24 @@ impl App {
             }
             state.updating = true;
         }
-        let urls = self.options.subscriptions.clone();
+        let sources = self.sources();
         let mut failed_while_running = Vec::new();
-        for (index, url) in urls.iter().enumerate() {
-            if let Err(err) = self.update_one(index, url) {
+        for (id, url, label) in &sources {
+            if let Err(err) = self.update_one(id, url, label) {
                 let running = self.state.lock().unwrap().status == Status::Running;
                 if running && err.network {
-                    failed_while_running.push((index, url.clone()));
+                    failed_while_running.push((id.clone(), url.clone(), label.clone()));
                 } else {
-                    self.log(format!("uniray: subscription {}: {}", index + 1, err.message));
+                    self.log(format!("uniray: subscription {label}: {}", err.message));
                 }
             }
         }
         if !failed_while_running.is_empty() {
             self.log("uniray: subscription unreachable through the tunnel, retrying directly");
             self.stop_core();
-            for (index, url) in &failed_while_running {
-                if let Err(err) = self.update_one(*index, url) {
-                    self.log(format!("uniray: subscription {}: {}", index + 1, err.message));
+            for (id, url, label) in &failed_while_running {
+                if let Err(err) = self.update_one(id, url, label) {
+                    self.log(format!("uniray: subscription {label}: {}", err.message));
                 }
             }
             self.restart_core();
@@ -291,8 +293,28 @@ impl App {
         self.save();
     }
 
-    fn update_one(&self, index: usize, url: &str) -> Result<(), FetchError> {
-        let id = format!("sub-{}", index + 1);
+    /// Every subscription to fetch, as `(id, url, label)`: those set in the
+    /// environment (`sub-1`...), then the ones added on the page that have a
+    /// URL (`usub-*`; a pasted server has none and is not fetched).
+    fn sources(&self) -> Vec<(String, String, String)> {
+        let mut sources: Vec<(String, String, String)> = self
+            .options
+            .subscriptions
+            .iter()
+            .enumerate()
+            .map(|(index, url)| (format!("sub-{}", index + 1), url.clone(), (index + 1).to_string()))
+            .collect();
+        let state = self.state.lock().unwrap();
+        for sub in &state.subscriptions {
+            if sub.id.starts_with("usub-") && !sub.url.is_empty() {
+                sources.push((sub.id.clone(), sub.url.clone(), sub.name.clone()));
+            }
+        }
+        sources
+    }
+
+    fn update_one(&self, id: &str, url: &str, label: &str) -> Result<(), FetchError> {
+        let id = id.to_owned();
         let result = self.fetch(url);
         let mut state = self.state.lock().unwrap();
         if !state.subscriptions.iter().any(|sub| sub.id == id) {
@@ -308,7 +330,7 @@ impl App {
             }
         };
         for error in &parsed.errors {
-            self.log(format!("uniray: skipped an entry of subscription {}: {error}", index + 1));
+            self.log(format!("uniray: skipped an entry of subscription {label}: {error}"));
         }
         let sub = state.subscriptions.iter_mut().find(|sub| sub.id == id).expect("inserted above");
         parsed.meta.apply(sub, now_secs() as i64);
@@ -325,7 +347,90 @@ impl App {
         let count = new.len();
         state.servers.splice(position..position, new);
         drop(state);
-        self.log(format!("uniray: subscription {} updated, {count} servers", index + 1));
+        self.log(format!("uniray: subscription {label} updated, {count} servers"));
+        Ok(())
+    }
+
+    /// Adds a subscription (an `http(s)` URL) or one or more servers (share
+    /// links or a JSON config) from the page, under a new `usub-*` id. A URL
+    /// is fetched at once; a bad one is not kept.
+    pub fn add_source(&'static self, text: &str) -> Result<(), String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("nothing to add".into());
+        }
+        if self.state.lock().unwrap().subscriptions.iter().filter(|sub| sub.id.starts_with("usub-")).count() >= MAX_SUBS {
+            return Err(format!("at most {MAX_SUBS} added sources"));
+        }
+        let id = format!("usub-{}", new_id());
+        let as_url = (text.starts_with("http://") || text.starts_with("https://")) && !links::is_link(text);
+        if as_url {
+            let label = host_of(text);
+            self.state.lock().unwrap().subscriptions.push(Subscription { id: id.clone(), name: label.clone(), url: text.to_owned(), ..Default::default() });
+            let running = self.state.lock().unwrap().status == Status::Running;
+            let mut result = self.update_one(&id, text, &label).map_err(|err| (err.message, err.network));
+            // Through a dead tunnel the fetch cannot get out: retry past it.
+            if matches!(&result, Err((_, true))) && running {
+                self.stop_core();
+                result = self.update_one(&id, text, &label).map_err(|err| (err.message, err.network));
+                self.restart_core();
+            }
+            if let Err((message, _)) = result {
+                self.state.lock().unwrap().subscriptions.retain(|sub| sub.id != id);
+                return Err(message);
+            }
+        } else {
+            let (servers, errors) = subscription::parse_body(text);
+            for error in &errors {
+                self.log(format!("uniray: skipped an entry: {error}"));
+            }
+            let mut servers = self.supported(servers);
+            if servers.is_empty() {
+                return Err("no server, subscription or config in the text".into());
+            }
+            let name = servers.iter().find(|server| !server.name.is_empty()).map_or_else(|| "Added".into(), |server| server.name.clone());
+            for server in &mut servers {
+                server.subscription_id = Some(id.clone());
+            }
+            let mut state = self.state.lock().unwrap();
+            state.subscriptions.push(Subscription { id: id.clone(), name, url: String::new(), ..Default::default() });
+            state.servers.extend(servers);
+        }
+        self.ensure_selection();
+        self.save();
+        // Nothing ran before the first source: bring the core up now.
+        if self.state.lock().unwrap().status != Status::Running {
+            self.restart_core();
+        }
+        Ok(())
+    }
+
+    /// Removes a source added on the page (`usub-*`) and its servers. The
+    /// environment's own (`sub-*`, `SRV`) cannot be removed here.
+    pub fn remove_source(&'static self, id: &str) -> Result<(), String> {
+        if !id.starts_with("usub-") {
+            return Err("only sources added on the page can be removed".into());
+        }
+        let on_it = {
+            let mut state = self.state.lock().unwrap();
+            if !state.subscriptions.iter().any(|sub| sub.id == id) {
+                return Err("no such source".into());
+            }
+            let selected_group = state
+                .selected
+                .as_ref()
+                .and_then(|sel| state.servers.iter().find(|server| &server.id == sel))
+                .and_then(|server| server.subscription_id.clone());
+            state.subscriptions.retain(|sub| sub.id != id);
+            state.servers.retain(|server| server.subscription_id.as_deref() != Some(id));
+            selected_group.as_deref() == Some(id)
+        };
+        self.ensure_selection();
+        self.save();
+        if on_it {
+            self.failover.lock().unwrap().on_user_select();
+            self.restart_core();
+        }
         Ok(())
     }
 
@@ -400,8 +505,9 @@ impl App {
             let check = || {
                 let state = self.state.lock().unwrap();
                 let now = now_secs() as i64;
-                let never = state.subscriptions.iter().any(|sub| sub.updated_at.is_none());
-                let due = state.subscriptions.iter().any(|sub| {
+                let fetchable = || state.subscriptions.iter().filter(|sub| !sub.url.is_empty());
+                let never = fetchable().any(|sub| sub.updated_at.is_none());
+                let due = fetchable().any(|sub| {
                     let hours = self.options.update_hours.or(sub.update_interval_hours).unwrap_or(DEFAULT_UPDATE_HOURS);
                     sub.updated_at.is_none_or(|at| now - at >= i64::from(hours) * 3600)
                 });
@@ -1100,6 +1206,7 @@ impl App {
                     "userInfo": sub.user_info,
                     "lastError": sub.last_error,
                     "supportUrl": sub.support_url,
+                    "removable": sub.id.starts_with("usub-"),
                 })
             })
             .collect();

@@ -75,6 +75,8 @@
   .switch { display: flex; align-items: center; gap: 12px; padding: 12px 16px; margin-top: 12px; cursor: pointer; }
   .switch input { width: 20px; height: 20px; flex: none; }
   .row-meta.wrap { white-space: normal; }
+  .group-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+  .link-btn { background: none; border: none; color: var(--accent); font-size: 13px; cursor: pointer; padding: 4px; }
   .add-rule { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
   .add-rule input { flex: 1; min-width: 180px; font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 9px 12px; }
   .note { padding: 8px 4px; font-size: 12px; color: var(--muted); }
@@ -137,6 +139,12 @@
       <input type="checkbox" id="back-on">
       <span class="row-text"><span class="row-name" id="back-title"></span><span class="row-meta wrap" id="back-text"></span></span>
     </label>
+    <form class="add-rule" id="source-form" autocomplete="off">
+      <input type="text" id="source-text" spellcheck="false" autocapitalize="off">
+      <button class="primary" id="source-add" type="submit"></button>
+    </form>
+    <p class="note" id="source-hint"></p>
+    <div id="source-error" class="error" hidden></div>
     <div id="groups"></div>
 
     <h2 id="logs-title"></h2>
@@ -192,6 +200,10 @@ const T = ru ? {
   route: { proxy: "VPN", direct: "напрямую", block: "блок", corp: "рабочая сеть", other: "другое" },
   act: { direct: "Напрямую", proxy: "VPN", block: "Блок", default: "Авто" },
   ruleSaved: (h, a) => `${h}: ${a}`, applying: "Применяется…",
+  addSource: "Добавить", adding: "Добавление…",
+  sourcePlaceholder: "Ссылка на подписку или сервер (vless://, wireguard://…)",
+  sourceHint: "Вставьте ссылку на подписку (https://…), на сервер (vless://, vmess://, trojan://, ss://, hysteria2://, wireguard://, naive+https://) или JSON-конфиг. Добавленное сохраняется на роутере; из переменных окружения — только чтение.",
+  fromEnv: "из окружения", removeSource: "Удалить", removeSourceAsk: name => `Удалить «${name}» и её серверы?`,
   autoTitle: "Автопереключение при сбое",
   autoText: "Если сервер не отвечает около полутора минут, шлюз сам перейдёт на рабочий: сначала из той же подписки, затем из остальных. При переходе сеть прервётся на 2–3 секунды.",
   backTitle: "Возвращаться на выбранный сервер", backText: "Когда выбранный сервер снова заработает, шлюз вернётся на него.",
@@ -231,6 +243,10 @@ const T = ru ? {
   route: { proxy: "VPN", direct: "direct", block: "blocked", corp: "work network", other: "other" },
   act: { direct: "Direct", proxy: "VPN", block: "Block", default: "Auto" },
   ruleSaved: (h, a) => `${h}: ${a}`, applying: "Applying…",
+  addSource: "Add", adding: "Adding…",
+  sourcePlaceholder: "Subscription or server link (vless://, wireguard://…)",
+  sourceHint: "Paste a subscription link (https://…), a server link (vless://, vmess://, trojan://, ss://, hysteria2://, wireguard://, naive+https://) or a JSON config. What you add is kept on the router; sources from the environment are read-only.",
+  fromEnv: "from the environment", removeSource: "Remove", removeSourceAsk: name => `Remove "${name}" and its servers?`,
   autoTitle: "Switch automatically on failure",
   autoText: "When the server has not answered for about a minute and a half, the gateway moves to one that works: from the same subscription first, then from the others. The network drops for 2-3 seconds during a switch.",
   backTitle: "Go back to the chosen server", backText: "Once the chosen server works again, the gateway returns to it.",
@@ -392,7 +408,17 @@ function renderGroups(state) {
     sections.push({ title: sub.name, sub, servers: state.servers.filter(s => s.group === sub.id) });
   }
   for (const section of sections) {
-    groups.append(el("h2", null, section.title));
+    const head = el("h2", "group-head");
+    head.append(el("span", null, section.title));
+    if (section.sub && section.sub.removable) {
+      const rm = el("button", "link-btn", T.removeSource);
+      rm.type = "button";
+      rm.addEventListener("click", () => removeSource(section.sub));
+      head.append(rm);
+    } else if (section.sub && !section.sub.removable || (!section.sub && section.title === T.manual)) {
+      head.append(el("span", "row-meta", T.fromEnv));
+    }
+    groups.append(head);
     const card = el("section", "card");
     if (section.sub) {
       const info = el("div", "sub");
@@ -450,6 +476,32 @@ $("back-title").textContent = T.backTitle;
 $("back-text").textContent = T.backText;
 $("auto-on").addEventListener("change", setAuto);
 $("back-on").addEventListener("change", setAuto);
+
+async function addSource(event) {
+  if (event) event.preventDefault();
+  const text = $("source-text").value.trim();
+  if (!text) return;
+  $("source-error").hidden = true;
+  $("source-add").disabled = true;
+  $("source-add").textContent = T.adding;
+  try {
+    await api("/api/source", { text });
+    $("source-text").value = "";
+  } catch (err) { $("source-error").textContent = err.message; $("source-error").hidden = false; }
+  $("source-add").disabled = false;
+  $("source-add").textContent = T.addSource;
+  refresh();
+}
+
+async function removeSource(sub) {
+  if (!confirm(T.removeSourceAsk(sub.name))) return;
+  try { await api("/api/source/remove", { id: sub.id }); } catch (err) { alert(err.message); }
+  refresh();
+}
+$("source-text").placeholder = T.sourcePlaceholder;
+$("source-add").textContent = T.addSource;
+$("source-hint").textContent = T.sourceHint;
+$("source-form").addEventListener("submit", addSource);
 
 async function action(path) {
   try { await api(path, {}); } catch (err) { alert(err.message); }

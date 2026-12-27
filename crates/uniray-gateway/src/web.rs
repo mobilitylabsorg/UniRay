@@ -12,6 +12,8 @@
 //! POST /api/rule      {"host": "...", "action": "proxy"|"direct"|"block"|"default"}
 //! POST /api/ru-direct {"enabled": true|false}   local networks and RU directly
 //! POST /api/auto-switch {"enabled": true|false, "recover": true|false}
+//! POST /api/source     {"text": "https://... | vless://... | {config}"}  add
+//! POST /api/source/remove {"id": "usub-..."}
 //! GET  /api/services  the services catalog with the choices made
 //! POST /api/service   {"id": "...", "action": "default"|"proxy"|"direct"|"block"}
 //! POST /api/password  {"action": "generate"|"dismiss"}
@@ -82,6 +84,14 @@ fn handle(app: &'static App, mut request: Request) {
                 None => Err("missing id".to_owned()),
             },
             None => Err("bad request".to_owned()),
+        },
+        (Method::Post, "/api/source") => match read_json(&mut request).and_then(|body| body["text"].as_str().map(str::to_owned)) {
+            Some(text) => app.add_source(&text).map(|()| json!({ "ok": true })),
+            None => Err("missing text".to_owned()),
+        },
+        (Method::Post, "/api/source/remove") => match read_json(&mut request).and_then(|body| body["id"].as_str().map(str::to_owned)) {
+            Some(id) => app.remove_source(&id).map(|()| json!({ "ok": true })),
+            None => Err("missing id".to_owned()),
         },
         (Method::Post, "/api/update") => {
             thread::spawn(move || app.update_subscriptions());
