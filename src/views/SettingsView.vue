@@ -15,6 +15,10 @@ import ToggleSwitch from "../components/ToggleSwitch.vue";
 import UpdateCard from "../components/UpdateCard.vue";
 import { LOCALES } from "../i18n";
 import { api, type ColorMode, type DelayTestMode, type Mode, type PerAppMode, type PrivilegeState, type Settings } from "../lib/api";
+import CustomMascot from "../components/CustomMascot.vue";
+import CustomStyleEditor from "../components/CustomStyleEditor.vue";
+import { hasCustomMascot } from "../lib/customMascot";
+import { normalizeStyle, styleVars } from "../lib/customStyle";
 import { MASCOT_CHOICES, resolveMascot } from "../lib/mascot";
 import { unlocked } from "../lib/secret";
 import { COLOR_MODES, isDark, THEMES } from "../lib/theme";
@@ -338,10 +342,17 @@ onBeforeUnmount(() => observer?.disconnect());
 // The hidden theme and mascot join the lists once found, or once chosen.
 const THEME_OPTIONS = computed<Theme[]>(() => (unlocked.value || store.settings?.theme === "zebra" ? [...THEMES, "zebra"] : THEMES));
 const modeOptions = computed(() => COLOR_MODES.map((value) => ({ value, label: t(`settings.colorMode${value[0].toUpperCase()}${value.slice(1)}`) })));
-const mascotOptions = computed(() => (unlocked.value || store.settings?.mascot === "zebra" ? [...MASCOT_CHOICES, "zebra" as const] : MASCOT_CHOICES).map((value) => ({ value, label: t(`settings.mascot${value[0].toUpperCase()}${value.slice(1)}`) })));
-const mascotNow = computed(() => resolveMascot(store.settings?.mascot, store.settings?.theme));
+const mascotOptions = computed(() => {
+  const kinds = unlocked.value || store.settings?.mascot === "zebra" ? [...MASCOT_CHOICES, "zebra" as const] : [...MASCOT_CHOICES];
+  // A TV has no file picker: only a mascot that is there already.
+  if (!store.isTv || hasCustomMascot.value) kinds.push("custom");
+  return kinds.map((value) => ({ value, label: t(`settings.mascot${value[0].toUpperCase()}${value.slice(1)}`) }));
+});
+// "Your own" stays chosen while there is no picture yet: that is where it is added.
+const mascotNow = computed(() => (store.settings?.mascot === "custom" ? "custom" : resolveMascot(store.settings?.mascot, store.settings?.theme)));
 /** The swatches show each theme in the day or night in use now. */
 const swatchMode = computed(() => (isDark(store.settings?.colorMode) ? "dark" : "light"));
+const customSwatch = computed(() => styleVars(normalizeStyle(store.settings?.customStyle), swatchMode.value === "dark"));
 
 const proxyAddress = computed(() => `socks5://127.0.0.1:${store.settings?.mixedPort ?? ""}`);
 </script>
@@ -442,13 +453,14 @@ const proxyAddress = computed(() => `socks5://127.0.0.1:${store.settings?.mixedP
                   :aria-checked="store.settings.theme === theme"
                   @click="save({ theme })"
                 >
-                  <span class="swatch" :data-theme="theme" :data-mode="swatchMode" aria-hidden="true">
+                  <span class="swatch" :data-theme="theme" :data-mode="swatchMode" :style="theme === 'custom' ? customSwatch : undefined" aria-hidden="true">
                     <span class="sw-power" />
                     <span class="sw-lines"><i /><i /></span>
                   </span>
                   <span class="theme-name">{{ t(`settings.theme${theme[0].toUpperCase()}${theme.slice(1)}`) }}</span>
                 </button>
               </div>
+              <CustomStyleEditor v-if="store.settings.theme === 'custom'" class="mt-4" />
             </div>
             <div class="px-4 py-3">
               <div class="row-label mb-2">{{ t("settings.colorMode") }}</div>
@@ -470,6 +482,7 @@ const proxyAddress = computed(() => `socks5://127.0.0.1:${store.settings?.mixedP
                 block
                 @update:model-value="(mascot: Exclude<Mascot, 'auto'>) => save({ mascot })"
               />
+              <CustomMascot v-if="store.settings.mascot === 'custom' && !store.isTv" class="mt-4" />
             </div>
           </div>
         </section>
@@ -1019,9 +1032,14 @@ const proxyAddress = computed(() => `socks5://127.0.0.1:${store.settings?.mixedP
 
 .themes {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(5.5rem, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0.625rem;
   margin-top: 0.75rem;
+}
+@media (min-width: 40rem) {
+  .themes {
+    grid-template-columns: repeat(auto-fit, minmax(6.25rem, 1fr));
+  }
 }
 .theme {
   display: flex;

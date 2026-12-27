@@ -16,6 +16,14 @@ describe("resolveMascot", () => {
   });
 });
 
+describe("the user's own mascot", () => {
+  it("needs a picture", () => {
+    expect(resolveMascot("custom", "classic", true)).toBe("custom");
+    expect(resolveMascot("custom", "classic", false)).toBe("none");
+    expect(resolveMascot("custom", "anime")).toBe("cyber");
+  });
+});
+
 describe("mascotState", () => {
   it("follows the connection", () => {
     expect(mascotState("disconnected", false)).toBe("offline");

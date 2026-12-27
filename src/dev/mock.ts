@@ -81,6 +81,7 @@ const settings = {
   locale: params.get("lang"),
   theme: params.get("theme") ?? "classic",
   colorMode: params.get("mode") ?? "system",
+  customStyle: { accent: params.has("accent") ? `#${params.get("accent")}` : "", tint: params.get("tint") ?? "", shape: params.get("shape") ?? "" },
   mascot: params.get("mascot") ?? "auto",
   delayTestMode: "http",
   probeUrl: "http://cp.cloudflare.com/generate_204",
@@ -123,6 +124,9 @@ const corp = (id: string, name: string) => ({
   via: { kind: "direct" },
   learned: { routes: [id === "office" ? "10.8.0.0/16" : "172.20.0.0/16"], dns: [], domains: [] },
 });
+
+/** The user's own mascot. */
+const pictures: Record<string, string> = {};
 
 const connected = params.get("off") === null;
 const snapshot = {
@@ -178,11 +182,19 @@ export async function installMock() {
               "from 127.0.0.1:51551 accepted tcp:www.youtube.com:443 [mixed -> proxy]",
             ].map((text, index) => ({ id: 10 + index, time: Date.now() - (9 - index) * 4000, level: "access", text })),
           ];
+        case "take_notices":
         case "take_deep_links":
           return [];
         case "save_settings":
           snapshot.settings = a.settings;
           push();
+          return null;
+        case "custom_mascot":
+          return { ...pictures };
+        case "set_custom_mascot":
+          if (a.image) pictures[a.state] = a.image;
+          else delete pictures[a.state];
+          void emit("custom-mascot");
           return null;
         case "select_server":
           snapshot.settings.selectedServer = a.id;

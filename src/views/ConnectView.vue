@@ -10,6 +10,7 @@ import PresetCards from "../components/PresetCards.vue";
 import RouteSummary from "../components/RouteSummary.vue";
 import ServerList from "../components/ServerList.vue";
 import ServerPreview from "../components/ServerPreview.vue";
+import { hasCustomMascot } from "../lib/customMascot";
 import { resolveMascot } from "../lib/mascot";
 import { useAppStore } from "../stores/app";
 
@@ -23,7 +24,7 @@ import { useAppStore } from "../stores/app";
 const store = useAppStore();
 const { t } = useI18n();
 
-const hasMascot = computed(() => resolveMascot(store.settings?.mascot, store.settings?.theme) !== "none");
+const hasMascot = computed(() => resolveMascot(store.settings?.mascot, store.settings?.theme, hasCustomMascot.value) !== "none");
 const phone = computed(() => !store.wide && !store.isTv);
 /** A computer keeps the screen it has always had: the dial over the list. */
 const classic = computed(() => store.isDesktop && !store.isTv);

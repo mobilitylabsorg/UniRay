@@ -245,6 +245,26 @@ pub enum Theme {
     Anime,
     /// Not in the list until it is found.
     Zebra,
+    /// The user's own, see [`CustomStyle`].
+    Custom,
+}
+
+/// The user's own theme: the colour as `#rrggbb`, how much of it the
+/// backgrounds take (`none`, `soft`, `strong`) and the corners (`sharp`,
+/// `medium`, `round`). Only the frontend reads it (src/lib/customStyle.ts),
+/// which puts its defaults in place of an unknown or an empty value.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CustomStyle {
+    pub accent: String,
+    pub tint: String,
+    pub shape: String,
+}
+
+/// A hand edit must not make the whole state unreadable.
+fn lenient_style<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<CustomStyle, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 /// Day, night, or whatever the system is set to.
@@ -269,6 +289,8 @@ pub enum Mascot {
     Cyber,
     Chibi,
     Zebra,
+    /// The user's own pictures, kept apart from the settings.
+    Custom,
 }
 
 impl<'de> Deserialize<'de> for Mascot {
@@ -279,6 +301,7 @@ impl<'de> Deserialize<'de> for Mascot {
             Some("cyber") => Self::Cyber,
             Some("chibi") => Self::Chibi,
             Some("zebra") => Self::Zebra,
+            Some("custom") => Self::Custom,
             _ => Self::Auto,
         })
     }
@@ -293,6 +316,7 @@ impl<'de> Deserialize<'de> for Theme {
             Some("gamer") => Self::Gamer,
             Some("anime") => Self::Anime,
             Some("zebra") => Self::Zebra,
+            Some("custom") => Self::Custom,
             _ => Self::Classic,
         })
     }
@@ -468,6 +492,9 @@ pub struct Settings {
     pub locale: Option<String>,
     /// The colour set of the UI.
     pub theme: Theme,
+    /// What the `Custom` theme looks like (kept while another is picked).
+    #[serde(deserialize_with = "lenient_style")]
+    pub custom_style: CustomStyle,
     /// Day, night or the system's.
     pub color_mode: ColorMode,
     /// The illustration on the connection screen.
@@ -616,6 +643,7 @@ impl Default for Settings {
             selected_server: None,
             locale: None,
             theme: Theme::default(),
+            custom_style: CustomStyle::default(),
             color_mode: ColorMode::default(),
             mascot: Mascot::default(),
             delay_test_mode: DelayTestMode::Http,
@@ -666,6 +694,16 @@ mod theme_tests {
         assert_eq!(settings.mascot, Mascot::Auto);
         assert_eq!(settings.theme, Theme::Classic);
         assert_eq!(settings.color_mode, ColorMode::System);
+    }
+
+    #[test]
+    fn custom_style_round_trips_and_a_broken_one_is_dropped() {
+        let style = CustomStyle { accent: "#1f6feb".into(), tint: "soft".into(), shape: "round".into() };
+        let settings = Settings { theme: Theme::Custom, mascot: Mascot::Custom, custom_style: style, ..Settings::default() };
+        let back: Settings = serde_json::from_value(serde_json::to_value(&settings).unwrap()).unwrap();
+        assert_eq!((back.theme, back.mascot, back.custom_style), (Theme::Custom, Mascot::Custom, settings.custom_style));
+        let broken: Settings = serde_json::from_str(r#"{"theme":"custom","customStyle":{"accent":7}}"#).unwrap();
+        assert_eq!((broken.theme, broken.custom_style), (Theme::Custom, CustomStyle::default()));
     }
 
     #[test]

@@ -3,6 +3,7 @@ import { computed, ref, shallowRef } from "vue";
 
 import { i18n, resolveLocale } from "../i18n";
 import { loadCollapsed, type Collapsed } from "../lib/serverGroups";
+import { followCustomMascot } from "../lib/customMascot";
 import { setAppearance } from "../lib/theme";
 import {
   api,
@@ -92,7 +93,7 @@ export const useAppStore = defineStore("app", () => {
   function apply(next: Snapshot) {
     snapshot.value = next;
     i18n.global.locale.value = resolveLocale(next.settings.locale);
-    setAppearance(next.settings.theme, next.settings.colorMode);
+    setAppearance(next.settings.theme, next.settings.colorMode, next.settings.customStyle);
     if (next.connection.status !== "connected") {
       traffic.value = NO_TRAFFIC;
     }
@@ -141,6 +142,7 @@ export const useAppStore = defineStore("app", () => {
     });
     await events.updateAvailable((info) => (update.value = info));
     apply(await api.getState());
+    void followCustomMascot();
     logs.value = await api.getLogs();
     update.value = await api.updateStatus().catch(() => null);
   }

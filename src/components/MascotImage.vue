@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 
+import { mascotImages, pictureFor } from "../lib/customMascot";
 import type { MascotKind, MascotState } from "../lib/mascot";
 
 /**
@@ -16,7 +17,9 @@ const ZEBRA = import.meta.glob<string>("../assets/mascots/zebra-*.webp", { eager
 const CHIBI = import.meta.glob<string>("../assets/mascots/chibi-*.webp", { eager: true, query: "?url", import: "default" });
 
 const src = computed(() =>
-  props.kind === "zebra"
+  props.kind === "custom"
+    ? pictureFor(mascotImages.value, props.state)
+    : props.kind === "zebra"
     ? ZEBRA[`../assets/mascots/zebra-${props.state}.webp`]
     : props.kind === "cyber"
     ? CYBER[`../assets/mascots/cyber-${props.state}.webp`]
