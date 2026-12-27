@@ -58,6 +58,13 @@ pub struct Options {
     /// `RU_DIRECT`: the initial state of the "local and RU directly" switch
     /// (the page's choice, once made, is kept in `DATA_DIR` and wins).
     pub ru_direct: bool,
+    /// `AUTO_SWITCH`: move to a working server when the connection stops
+    /// answering. Off by default, so that an update changes nothing by itself.
+    /// The page's choice, once made, wins, as for `ru_direct`.
+    pub auto_switch: bool,
+    /// `AUTO_RECOVER`: after an automatic switch, go back to the chosen server
+    /// once it works again.
+    pub auto_recover: bool,
 }
 
 impl Options {
@@ -113,6 +120,8 @@ impl Options {
             asset_dir: var("XRAY_LOCATION_ASSET").map(PathBuf::from),
             hot_rules: flag("HOT_RULES", true),
             ru_direct: flag("RU_DIRECT", false),
+            auto_switch: flag("AUTO_SWITCH", false),
+            auto_recover: flag("AUTO_RECOVER", true),
             direct_dns: var("DIRECT_DNS").unwrap_or_else(|| "localhost".into()),
         }
     }

@@ -11,6 +11,9 @@
 //! GET  /api/connections   recent connections, one row per address
 //! POST /api/rule      {"host": "...", "action": "proxy"|"direct"|"block"|"default"}
 //! POST /api/ru-direct {"enabled": true|false}   local networks and RU directly
+//! POST /api/auto-switch {"enabled": true|false, "recover": true|false}
+//! POST /api/source     {"text": "https://... | vless://... | {config}"}  add
+//! POST /api/source/remove {"id": "usub-..."}
 //! GET  /api/services  the services catalog with the choices made
 //! POST /api/service   {"id": "...", "action": "default"|"proxy"|"direct"|"block"}
 //! POST /api/password  {"action": "generate"|"dismiss"}
@@ -82,6 +85,14 @@ fn handle(app: &'static App, mut request: Request) {
             },
             None => Err("bad request".to_owned()),
         },
+        (Method::Post, "/api/source") => match read_json(&mut request).and_then(|body| body["text"].as_str().map(str::to_owned)) {
+            Some(text) => app.add_source(&text).map(|()| json!({ "ok": true })),
+            None => Err("missing text".to_owned()),
+        },
+        (Method::Post, "/api/source/remove") => match read_json(&mut request).and_then(|body| body["id"].as_str().map(str::to_owned)) {
+            Some(id) => app.remove_source(&id).map(|()| json!({ "ok": true })),
+            None => Err("missing id".to_owned()),
+        },
         (Method::Post, "/api/update") => {
             thread::spawn(move || app.update_subscriptions());
             Ok(json!({ "ok": true }))
@@ -112,6 +123,13 @@ fn handle(app: &'static App, mut request: Request) {
                 Ok(json!({ "ok": true }))
             }
             None => Err("missing enabled".to_owned()),
+        },
+        (Method::Post, "/api/auto-switch") => match read_json(&mut request).and_then(|body| Some((body["enabled"].as_bool()?, body["recover"].as_bool()?))) {
+            Some((on, back)) => {
+                app.set_auto_switch(on, back);
+                Ok(json!({ "ok": true }))
+            }
+            None => Err("missing enabled or recover".to_owned()),
         },
         (Method::Get, "/api/services") => Ok(app.services()),
         (Method::Post, "/api/service") => match read_json(&mut request) {

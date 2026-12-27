@@ -260,3 +260,14 @@ fn landing_on_the_chosen_server_forgets_the_original() {
     assert_eq!(f.active(), None);
     assert!(!f.recover_due(s(400)));
 }
+
+#[test]
+fn a_lifted_breaker_keeps_the_original_and_counts_anew() {
+    let mut f = Failover::new();
+    f.switch_to(Duration::ZERO, "a", Some("b".into()));
+    f.tripped = true;
+    f.lift_breaker();
+    assert!(!f.tripped());
+    assert_eq!((f.original(), f.active()), (Some("a"), Some("b")));
+    assert_eq!(fail_three(&mut f, 1000), Probe::FindReplacement);
+}

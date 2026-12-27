@@ -121,6 +121,14 @@ impl Failover {
         *self = Self::default();
     }
 
+    /// The pause after a tripped breaker is over (the gateway, which nobody
+    /// watches): start counting again, on the server in use now.
+    pub fn lift_breaker(&mut self) {
+        self.tripped = false;
+        self.failures = 0;
+        self.switches.clear();
+    }
+
     /// The user picked a server: the "original" is no longer ours to restore
     /// and a tripped breaker is lifted.
     pub fn on_user_select(&mut self) {
