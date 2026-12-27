@@ -25,6 +25,29 @@ export interface ServerName {
 }
 
 export function parseServerName(raw: string): ServerName {
+  return placeAfterBar(raw) ?? parseLeading(raw);
+}
+
+/**
+ * "Мобильная сеть | 🇬🇧 United Kingdom | [*CIDR]": some providers begin
+ * hundreds of names with the same words and put the place after a bar. The
+ * place is the name then, and the words lead the details. Null when the name
+ * begins with a mark itself or no later part is a flag (or 🌐) with a name.
+ */
+function placeAfterBar(raw: string): ServerName | null {
+  const parts = raw.split("|").map((part) => part.trim()).filter(Boolean);
+  if (parts.length < 2 || [FLAG, GLOBE, TAG].some((mark) => mark.test(parts[0]))) return null;
+  const index = parts.findIndex((part, at) => {
+    const mark = part.match(FLAG) ?? part.match(GLOBE);
+    return at > 0 && mark !== null && /[\p{L}\p{N}]/u.test(part.slice(mark[0].length));
+  });
+  if (index < 0) return null;
+  const place = parseLeading(parts[index]);
+  const after = parts.filter((_, at) => at > 0 && at !== index).join(" | ");
+  return { ...place, details: [...place.details, parts[0], ...(after ? [after] : [])] };
+}
+
+function parseLeading(raw: string): ServerName {
   let rest = raw.trim();
   let country: string | null = null;
   let globe = false;
